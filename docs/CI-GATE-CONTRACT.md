@@ -23,29 +23,40 @@
 > 这个 artifact 里有逐条 skip、`empty_modules`、`fully_skipped_modules`，
 > 两个必检 job 都带 `if: always()` 上传，红了也拿得到。
 
-## 二、全 skip 的白名单：例外可见、有人签过字
+## 二、全 skip 的豁免：谁要的、为什么、到什么时候
 
 有些模块的用例**本来**就只在特定平台或特定外部依赖下才有意义（例如必须在 POSIX 上跑的
-权限位契约、需要真实 symlink 的用例）。这类模块允许整模块全 skip，但必须写进
-`tools/skip_allowlist.json`：
+权限位契约、需要真实 symlink 的用例）。这类模块允许整模块全 skip，但必须在
+`tools/skip_allowlist.json` 登记豁免：
 
 ```json
 {
-  "server.tests.test_example_posix_only": {
-    "reason": "断言的是 POSIX 权限位；Windows 上 chmod 只切只读位，mode 恒为 0o666",
-    "platform": "ubuntu-24.04（quality.yml 的 manager / gateway job）"
-  }
+  "schema": 1,
+  "exemptions": [
+    {
+      "module": "server.tests.test_example_posix_only",
+      "reason": "断言的是 POSIX 权限位；Windows 上 chmod 只切只读位，mode 恒为 0o666",
+      "pr": "#82",
+      "expires_on": "2027-02-26"
+    }
+  ]
 }
 ```
 
 规则：
 
-1. 每条必须有 `reason`（为什么整模块不能跑）与 `platform`（谁来兜这个模块）。
-2. **没有白名单条目就是红的**，不存在「默认容忍」。白名单的意义是让例外出现在 diff 里、
-   有人为它签字，不是把口子换个地方藏。
-3. 放行时会打印一行 `全 skip 但已签名放行：<模块>（<原因>；兜底：<平台>）`——
-   这行必须能在门禁日志里搜到，否则等于没放行记录。
-4. 新增条目要问一句：「这个模块真的没有 Windows/Linux 之外的第三种兜底吗？」
+1. **四样齐全，缺一即红**：`module`（模块名）、`reason`（为什么整模块不能跑）、
+   `pr`（谁要的，PR 号或 issue 号，必须带编号）、`expires_on`（到期日 `YYYY-MM-DD`）。
+2. **`reason` 必须是字符串且至少 12 个字符**，只查真值不够：一个空格、一个非空 dict
+   都能骗过「`if entry.get('reason')`」这种写法，而那样等于没写理由。
+3. **到期日不得超过 90 天，过期即红**：豁免是「这次先这样」，不是「永远这样」。
+   到期没处理，门禁自己会说出来。
+4. **没有豁免条目就是红的**，不存在「默认容忍」。豁免的意义是让例外出现在 diff 里、
+   带着理由和期限，不是把口子换个地方藏。
+5. 放行时打印一行 `已登记豁免（PR #N，到期 YYYY-MM-DD）：<模块>（<reason>）`——
+   这行必须能在门禁日志里搜到，否则等于没有放行记录。
+6. 不叫「签字／签名」：这里没有任何审批动作发生过，别用会让人以为「有人批过」的说法。
+7. 登记前先问一句：「这个模块真的没有 Windows/Linux 之外的第三种兜底吗？」
 
 ## 三、新增测试文件必须登记
 

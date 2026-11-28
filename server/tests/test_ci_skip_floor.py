@@ -1,4 +1,4 @@
-"""skip 下限判据：整模块一条都没跑必须红，白名单例外要签字。
+"""skip 下限判据：整模块一条都没跑必须红；豁免要写清谁要的、为什么、到什么时候。
 
 为什么这个文件存在：`unittest.TestResult.wasSuccessful()` 对 skip 返回 True，
 所以「一个模块的用例全被 skip 掉」在门禁看来和「全跑通」一模一样。2026-11-28
@@ -8,13 +8,15 @@ unittest 只看 `wasSuccessful()`。这里把判据的四种形态各钉一条�
 * 整模块全 skip → 红
 * 一条用例都没加载出来（import 失败 / 清单名字写错）→ 红，且报错要说清是哪种
 * 单条 skip → 绿（那是用例自己的事，不该连坐整个模块）
-* 白名单里写了 reason → 放行，并打印一行可读的签字说明
+* 登记了合规豁免（`module` / `reason` / `pr` / `expires_on`）→ 放行，并打印一行可读的
+  豁免说明；缺字段、已过期、超 90 天、`reason` 不是字符串或只有空白 → 红
 
 另外两条守「计数来自真实执行」：`_CountingResult` 必须真的看到用例进过
 `startTest` / `addSkip`，否则「tests 数对了」可能来自一个根本没跑的路径。
 """
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
@@ -69,20 +71,32 @@ class ModuleAttributionTests(unittest.TestCase):
 class SkipFloorTests(unittest.TestCase):
     MODULES = ('server.tests.test_alpha',)
 
-    def _floor(self, per_module, allowlist):
+    def _floor(self, per_module, exemptions):
+        """按 `{"schema": 1, "exemptions": [...]}` 写一份清单再跑判据。"""
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'skip_allowlist.json'
-            path.write_text(json.dumps(allowlist), encoding='utf-8')
+            path.write_text(json.dumps({'schema': 1, 'exemptions': exemptions}),
+                            encoding='utf-8')
             with mock.patch.object(gate, 'SKIP_ALLOWLIST', path):
                 return gate._skip_floor(per_module, self.MODULES, track='unittest')
 
+    def _exemption(self, **overrides):
+        entry = {
+            'module': 'server.tests.test_alpha',
+            'reason': '断言的是 POSIX 权限位；Windows 上 chmod 只切只读位',
+            'pr': '#82',
+            'expires_on': (datetime.date.today() + datetime.timedelta(days=30)).isoformat(),
+        }
+        entry.update(overrides)
+        return entry
+
     def test_fully_skipped_module_is_red(self):
-        violations = self._floor({'server.tests.test_alpha': {'tests': 3, 'skipped': 3}}, {})
+        violations = self._floor({'server.tests.test_alpha': {'tests': 3, 'skipped': 3}}, [])
         self.assertEqual(len(violations), 1)
         self.assertEqual(violations[0]['module'], 'server.tests.test_alpha')
 
     def test_zero_loaded_cases_is_red(self):
-        violations = self._floor({}, {})
+        violations = self._floor({}, [])
         self.assertEqual(len(violations), 1)
         self.assertEqual(violations[0]['tests'], 0)
 
@@ -90,20 +104,17 @@ class SkipFloorTests(unittest.TestCase):
         self.assertEqual(self._floor({'server.tests.test_alpha': {'tests': 5, 'skipped': 1}}, []),
                          [])
 
-    def test_allowlisted_module_is_waived_with_a_visible_line(self):
-        allowlist = {'server.tests.test_alpha': {'reason': '仅 Linux 可用', 'platform': 'gateway'}}
+    def test_exempted_module_is_waived_with_a_readable_line(self):
         stdout = io.StringIO()
         with mock.patch('sys.stdout', stdout):
             violations = self._floor({'server.tests.test_alpha': {'tests': 2, 'skipped': 2}},
-                                     allowlist)
+                                     [self._exemption()])
         self.assertEqual(violations, [])
-        self.assertIn('已签名放行', stdout.getvalue())
-        self.assertIn('仅 Linux 可用', stdout.getvalue())
-
-    def test_allowlist_entry_without_reason_does_not_count(self):
-        violations = self._floor({'server.tests.test_alpha': {'tests': 2, 'skipped': 2}},
-                                 {'server.tests.test_alpha': {'platform': 'gateway'}})
-        self.assertEqual(len(violations), 1)
+        line = stdout.getvalue()
+        self.assertIn('已登记豁免', line)
+        self.assertIn('PR #82', line)
+        self.assertIn('到期', line)
+        self.assertIn('POSIX 权限位', line)
 
     def test_allowlist_must_be_valid_json(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -112,6 +123,98 @@ class SkipFloorTests(unittest.TestCase):
             with mock.patch.object(gate, 'SKIP_ALLOWLIST', path):
                 with self.assertRaises(SystemExit):
                     gate._skip_allowlist()
+
+
+class SkipExemptionSchemaTests(unittest.TestCase):
+    """豁免必须写清「谁要的、为什么、到什么时候」，缺一样就不许放行。
+
+    其中两条在旧实现里是**放行**的：判据只查 `entry.get('reason')` 的真值，一个空格
+    和一个非空 dict 都能过（实测见 PR 里的复现输出）。这里把它们钉成红。
+    """
+
+    def _raw(self, document):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'skip_allowlist.json'
+            if isinstance(document, str):
+                path.write_text(document, encoding='utf-8')
+            else:
+                path.write_text(json.dumps(document), encoding='utf-8')
+            with mock.patch.object(gate, 'SKIP_ALLOWLIST', path):
+                return gate._skip_allowlist()
+
+    def _entry(self, **overrides):
+        entry = {
+            'module': 'server.tests.test_alpha',
+            'reason': '断言的是 POSIX 权限位；Windows 上 chmod 只切只读位',
+            'pr': '#82',
+            'expires_on': (datetime.date.today() + datetime.timedelta(days=30)).isoformat(),
+        }
+        entry.update(overrides)
+        return entry
+
+    def _load(self, **overrides):
+        return self._raw({'schema': 1, 'exemptions': [self._entry(**overrides)]})
+
+    def _assert_rejected(self, needle, **overrides):
+        with self.assertRaises(SystemExit) as caught:
+            self._load(**overrides)
+        self.assertIn(needle, str(caught.exception))
+
+    def test_missing_expires_on_is_red(self):
+        entry = self._entry()
+        del entry['expires_on']
+        with self.assertRaises(SystemExit) as caught:
+            self._raw({'schema': 1, 'exemptions': [entry]})
+        self.assertIn('expires_on', str(caught.exception))
+
+    def test_missing_pr_is_red(self):
+        entry = self._entry()
+        del entry['pr']
+        with self.assertRaises(SystemExit) as caught:
+            self._raw({'schema': 1, 'exemptions': [entry]})
+        self.assertIn('pr', str(caught.exception))
+
+    def test_expired_exemption_is_red(self):
+        self._assert_rejected(
+            '过期',
+            expires_on=(datetime.date.today() - datetime.timedelta(days=1)).isoformat())
+
+    def test_reason_that_is_only_whitespace_is_red(self):
+        self._assert_rejected('reason', reason=' ')
+
+    def test_reason_that_is_a_dict_is_red(self):
+        self._assert_rejected('字符串', reason={'note': 'x'})
+
+    def test_short_reason_is_red(self):
+        self._assert_rejected('reason', reason='Linux')
+
+    def test_expires_beyond_ninety_days_is_red(self):
+        self._assert_rejected(
+            '90',
+            expires_on=(datetime.date.today() + datetime.timedelta(days=91)).isoformat())
+
+    def test_pr_without_a_number_is_red(self):
+        self._assert_rejected('pr', pr='later')
+
+    def test_expires_on_that_is_not_a_date_is_red(self):
+        self._assert_rejected('ISO', expires_on='2026/12/31')
+
+    def test_unknown_field_is_red(self):
+        self._assert_rejected('未知字段', platform='gateway')
+
+    def test_duplicate_module_is_red(self):
+        with self.assertRaises(SystemExit) as caught:
+            self._raw({'schema': 1, 'exemptions': [self._entry(), self._entry()]})
+        self.assertIn('重复', str(caught.exception))
+
+    def test_wrong_schema_version_is_red(self):
+        with self.assertRaises(SystemExit):
+            self._raw({'schema': 2, 'exemptions': []})
+
+    def test_compliant_exemption_is_allowed(self):
+        allowlist = self._load()
+        self.assertEqual(list(allowlist), ['server.tests.test_alpha'])
+        self.assertEqual(allowlist['server.tests.test_alpha']['pr'], '#82')
 
 
 class CountingComesFromRealExecutionTests(unittest.TestCase):
