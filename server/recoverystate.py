@@ -68,6 +68,20 @@ def exclusion_reason(relative, family, patterns):
     return None
 
 
+def file_kind(mode):
+    """`st_mode` 的人类可读类型，用在「无法归类」的理由里。
+
+    只说「不是普通文件」不够：运维要能一眼看出是 FIFO 还是 socket，
+    否则他去现场还得再猜一次。
+    """
+    for predicate, label in ((stat.S_ISFIFO, 'fifo'), (stat.S_ISSOCK, 'socket'),
+                             (stat.S_ISCHR, 'char device'), (stat.S_ISBLK, 'block device'),
+                             (stat.S_ISDIR, 'directory'), (stat.S_ISLNK, 'symlink')):
+        if predicate(mode):
+            return label
+    return 'unknown'
+
+
 def collect_state_entries(manager_root, gateway_root, paired):
     """把每个数据根解析成「进包 / 带理由排除 / 无法归类」。
 
@@ -99,8 +113,10 @@ def collect_state_entries(manager_root, gateway_root, paired):
             # **阻塞**而不是异常 —— 当晚备份会一直挂住，没有异常、没有退出码，
             # 第二天只能靠人发现「备份没跑完」。挂住比失败更难发现，而备份是保护
             # 数据的那条线。所以这里按 `lstat` 判类型（不跟随链接，链接上面已经挡掉）。
-            if not stat.S_ISREG(path.lstat().st_mode):
-                unexpected.append({'path': name, 'reason': '不是普通文件（FIFO/socket/设备节点）'})
+            mode = path.lstat().st_mode
+            if not stat.S_ISREG(mode):
+                unexpected.append({'path': name,
+                                   'reason': '不是普通文件（%s）' % file_kind(mode)})
                 continue
             reason = exclusion_reason(relative, family, patterns)
             if reason:
@@ -134,8 +150,10 @@ def add_state_file(archive, name, path):
         os.close(descriptor)
         raise
     if not stat.S_ISREG(metadata.st_mode):
+        kind = file_kind(metadata.st_mode)
         os.close(descriptor)
-        raise RuntimeError('state file is not a regular file: ' + name)
+        raise RuntimeError(
+            'state file is not a regular file (%s): %s' % (kind, name))
     info = tarfile.TarInfo(name)
     info.size = metadata.st_size
     info.mode = 0o600

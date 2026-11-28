@@ -280,6 +280,8 @@ class NonRegularStateEntryTest(unittest.TestCase):
         entries, _excluded, unexpected = recoverystate.collect_state_entries(
             self.manager, self.gateway, paired=False)
         self.assertEqual([item['path'] for item in unexpected], ['manager/data/logpipe'])
+        self.assertIn('fifo', unexpected[0]['reason'],
+                      '理由要说清是哪一条，运维现场不用再猜一遍')
         self.assertNotIn('manager/data/logpipe', {name for name, _path in entries},
                          'FIFO 被当成普通文件收进包，备份就会卡在 open 上')
 
@@ -289,11 +291,42 @@ class NonRegularStateEntryTest(unittest.TestCase):
 
         def call():
             with tarfile.open(archive_path, 'w') as archive:
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(RuntimeError) as caught:
                     recoverystate.add_state_file(
                         archive, 'manager/data/logpipe', self.pipe)
+                message = str(caught.exception)
+                self.assertIn('fifo', message, '错误信息要带实际类型')
+                self.assertIn('manager/data/logpipe', message, '错误信息要带路径')
 
         self.timed(call)
+
+
+class FileKindLabelTest(unittest.TestCase):
+    """类型标签本身（纯函数，任何平台都能验）。判据「什么算非普通文件」由
+    `NonRegularStateEntryTest` 在 Linux CI 上用真 FIFO 覆盖。
+    """
+
+    def test_labels_name_the_actual_kind(self):
+        import stat
+        self.assertEqual(recoverystate.file_kind(stat.S_IFIFO | 0o600), 'fifo')
+        self.assertEqual(recoverystate.file_kind(stat.S_IFSOCK | 0o600), 'socket')
+        self.assertEqual(recoverystate.file_kind(stat.S_IFCHR | 0o600), 'char device')
+        self.assertEqual(recoverystate.file_kind(stat.S_IFREG | 0o600), 'unknown',
+                         '普通文件不该走到这条路径上；返回 unknown 就说明调用方判错了')
+
+
+class MkfifoAvailabilityTest(unittest.TestCase):
+    """POSIX 上拿不到 `mkfifo` 必须**红**，不是 skip。
+
+    否则 `NonRegularStateEntryTest` 会在 CI 上被静默跳过，而整套仍然是绿的 ——
+    那正是「永远绿的牌子」。
+    """
+
+    def test_posix_can_create_fifos(self):
+        if os.name != 'posix':
+            self.skipTest('Windows 没有 FIFO；本机只能靠 Linux CI 覆盖')
+        self.assertTrue(hasattr(os, 'mkfifo'),
+                        'POSIX 上没有 os.mkfifo：FIFO 判据在 CI 上会被 skip，等于没验')
 
 
 class DisabledAuthFileKeepsRawBytesTest(unittest.TestCase):
