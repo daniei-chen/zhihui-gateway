@@ -14,7 +14,11 @@ class ReaderCompatibilityContracts(unittest.TestCase):
         with db._lock:db._close_connection_locked()
         config.DB_PATH=Path(self.tmp.name)/'rollback.db'
         self.addCleanup(self.cleanup_db)
-        self.v8_steps=tuple(s for s in migrations.MANAGER_STEPS if s.version!=9)
+        # 造的是「v8 的世界」：v9（认证）与 v10（SWO-86 的纯增量列）都必须排除，
+        # 否则 fixture 里会躺着一行 version=10，`schema_compat.certify` 当场判
+        # 「unknown or destructive migration」。v10 自己的读者下限由
+        # `test_swo86_unpriced_billing` 守。
+        self.v8_steps=tuple(s for s in migrations.MANAGER_STEPS if s.version not in (9, 10))
         with patch.object(migrations,'MANAGER_STEPS',self.v8_steps), patch.object(migrations,'CODE_SCHEMA_VERSION',8):db.connect()
         self.conn=db.connect()
 
@@ -24,7 +28,9 @@ class ReaderCompatibilityContracts(unittest.TestCase):
         self.tmp.cleanup()
 
     def upgrade(self):
-        return migrations.ensure(self.conn,app_version='lossless-test')
+        steps=tuple(s for s in migrations.MANAGER_STEPS if s.version<=9 or s.version==90)
+        with patch.object(migrations,'MANAGER_STEPS',steps), patch.object(migrations,'CODE_SCHEMA_VERSION',9):
+            return migrations.ensure(self.conn,app_version='lossless-test')
 
     def test_v8_to_v9_permits_exact_v7_reader_without_rewinding_user_version(self):
         with self.assertRaises(schemaver.ReaderTooOld):schemaver.assert_readable(self.conn,7)

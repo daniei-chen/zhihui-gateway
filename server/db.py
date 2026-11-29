@@ -1339,6 +1339,95 @@ def add_audit_log(actor: str, action: str, target: str = '',
     ledger.admin(actor, action, _clean(target, 128), request_id=state.request_id if state else None)
 
 
+def unpriced_recent(window_seconds: int = 900, *, platform: str | None = None,
+                    limit: int = 10) -> dict:
+    """最近 *window_seconds* 内「该收钱却成交 0」的成交汇总（SWO-86）。
+
+    返回值是**健康端点与告警共用的唯一读数**：告警文本里的模型名、端点里的
+    `models` 必须来自同一份查询，否则两边会各说各话（一个说 X、一个说 Y）。
+    模型名**必须**带上：没有模型名的告警等于没告警，运维不知道去补哪一行价。
+    """
+    window = max(1, int(window_seconds))
+    cutoff = int(time.time()) - window
+    clause = ' AND coalesce(actual_platform, platform)=?' if platform else ''
+    args = (cutoff, platform) if platform else (cutoff,)
+    rows = query(
+        "SELECT coalesce(nullif(mapped_model,''), model) AS name,"
+        " count(*) AS n, max(ts) AS last_ts,"
+        " sum(CASE WHEN credit IS NULL THEN 1 ELSE 0 END) AS missing_credit"
+        " FROM request_logs WHERE billing_unpriced=1 AND ts>=?" + clause +
+        " GROUP BY name ORDER BY n DESC, last_ts DESC LIMIT ?",
+        (*args, max(1, int(limit))))
+    total = query_one("SELECT count(*) AS n FROM request_logs WHERE billing_unpriced=1"
+                      " AND ts>=?" + clause, args)
+    return {
+        'window_seconds': window,
+        'count': int(total['n'] if total else 0),
+        'models': [{'model': row['name'], 'count': int(row['n'] or 0),
+                    'last_ts': int(row['last_ts'] or 0),
+                    'missing_credit': int(row['missing_credit'] or 0)} for row in rows],
+    }
+
+
+def oldest_unknown(archive_prefix: str = '') -> dict:
+    """最老的一条「仍在人工队列里」的 unknown（SWO-86 / A1 第 4 件）。
+
+    A1 的第 4 件要求：把 `budget.unresolved_summary` 的**最老 unknown 年龄**接到
+    同一个健康端点。理由是人工队列「只进不出」，而这多半是因为**没人看得见它有多
+    老**——只报条数、不报年龄，积压 6 小时和积压 6 天长得一样。
+
+    只做**一次聚合查询**（`count` + `min(created_at)`）：`/api/health/alerts` 会被
+    巡检反复拉，不能为了一个年龄去逐行 JOIN 请求日志（`unresolved_summary` 干的是
+    那件事，它适合交互式面板，不适合被轮询的端点）。
+
+    口径：`state='unknown'` 且**没有归档留痕**（`resolution` 不以
+    `ARCHIVE_RESOLUTION_PREFIX` 开头）——即 `needs_human` 描述的那条队列。
+
+    已知差异（写清楚，别让人误读成全等）：有零用量证据、可自动结清的
+    `auto_reconcilable` 行在这里**仍被计入** `count`。判定它要 JOIN
+    `request_logs`，正是这里刻意不做的事。
+    """
+    # `budget_reservations` 是 `budget.initialize()` 懒建的（第一次用到预算时）。
+    # 健康端点可能在任何请求之前被巡检拉起来，那时表还不存在 —— 那不是错误，
+    # 是「还没有任何预算活动」，所以先看表在不在，别让监控探针吃 500。
+    if not query_one("SELECT 1 AS ok FROM sqlite_master"
+                     " WHERE type='table' AND name='budget_reservations'"):
+        return {'count': 0, 'oldest_created_at': 0, 'oldest_age_seconds': 0,
+                'initialized': False}
+    clause = " AND coalesce(resolution,'') NOT LIKE ?" if archive_prefix else ''
+    args = ((archive_prefix + '%',) if archive_prefix else ())
+    row = query_one(
+        "SELECT count(*) AS n, min(created_at) AS oldest FROM budget_reservations"
+        " WHERE state='unknown'" + clause, args)
+    count = int((row['n'] if row else 0) or 0)
+    oldest = int((row['oldest'] if row else 0) or 0)
+    return {
+        'count': count,
+        'oldest_created_at': oldest,
+        'oldest_age_seconds': (max(0, int(time.time()) - oldest) if oldest else 0),
+        'initialized': True,
+    }
+
+
+def model_was_unpriced(model: str, *, platform: str | None = None,
+                       window_seconds: int = 900) -> bool:
+    """该模型在窗口内是否出现过无价成交（`reject` 模式的判据，SWO-86）。
+
+    只回答「有没有」，用 `LIMIT 1`；不要为了布尔问题去聚合。
+    """
+    if not model:
+        return False
+    cutoff = int(time.time()) - max(1, int(window_seconds))
+    clause = ' AND coalesce(actual_platform, platform)=?' if platform else ''
+    args = [cutoff, model, model]
+    if platform:
+        args.append(platform)
+    row = query_one(
+        "SELECT 1 FROM request_logs WHERE billing_unpriced=1 AND ts>=?"
+        " AND (model=? OR mapped_model=?)" + clause + " LIMIT 1", tuple(args))
+    return row is not None
+
+
 def list_audit_logs(limit: int = 200, offset: int = 0) -> list[dict]:
     rows = query(
         'SELECT * FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?',
@@ -1452,6 +1541,11 @@ def prune_if_pending() -> None:
         pass
 
 
+# `billing_unpriced` 是 `NOT NULL DEFAULT 0` 的列，而这里写日志走 `INSERT OR IGNORE`：
+# 调用方没传这个字段时它是 None，NOT NULL 违反让**整行被静默丢掉** —— 写日志看起来
+# 成功、查询却一行没有。不经 gateway `facts` 的调用点（`test_access_log_reason` 这类
+# 直接调 `add_request_log` 的）在 Linux CI 上就是这样炸出 61 failures + 19 errors 的，
+# 所以缺省值必须在这里补成 0。
 def add_request_log(**fields: object) -> int:
     """落一行请求日志。返回受影响行数（0 = 这一行本来就存在，幂等命中）。
 
@@ -1473,7 +1567,12 @@ def add_request_log(**fields: object) -> int:
              # RV01：调用方关联 ID（X-Request-ID，校验过）。可空：NULL = 未提供/不合法，
              # 且**绝不**用服务端 request_id 回填。它不是主键，只用于跨系统相关性。
              'client_request_id',
-             'effort','channel','session_key','compatibility_version','compatibility_rules')
+             'effort','channel','session_key','compatibility_version','compatibility_rules',
+             # SWO-86（第一笔）：平台声明按上游 credit 计费，却拿不到正数 credit。
+             # 0/1，NULL 不会出现（老行由迁移回填 0）。**故意不复用 usage_source**
+             # —— 那列说的是「上游给没给 usage」，这列说的是「该收钱却没金额」。
+             'billing_unpriced')
+    fields['billing_unpriced'] = 1 if fields.get('billing_unpriced') else 0
     if not fields.get('platform'):
         try:
             from .routers import gateway as _gw

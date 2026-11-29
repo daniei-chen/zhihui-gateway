@@ -634,6 +634,12 @@ MODULES = (
     # （`<base>#e<n>`）。口径只算账号侧失败、排除 output_budget_exhausted。
     # 两把刀：拿掉释放分支死 3 条、删 error_code 排除死 2 条，见 PR 证据。
     "server.tests.test_swo85_sticky_release",
+    # SWO-86（2026-11-29）：无价模型留痕，不默认拒单。平台级开关默认 record，
+    # 只有显式 reject 才会 400；留痕写在自己的 `billing_unpriced` 列（不复用
+    # usage_source，免得「该收钱却没金额」和「上游给没给 usage」混成一件事）。
+    # 告警与 /api/health/alerts 的 unpriced 块必须带模型名；同一个端点还接
+    # `budget.unresolved_summary` 的最老 unknown 年龄（人工队列没人看才会只进不出）。
+    "server.tests.test_swo86_unpriced_billing",
 )
 
 

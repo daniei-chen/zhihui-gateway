@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, Response
 
 from .. import config, db, iputil, keysvc, upstreamsvc, platformpolicy
 from .. import observability, requestperf, metering, traffic, protocolerrors
+from .. import billingunpriced
 from ..outputlimits import OutputLimitExceeded
 from ..requestbody import (BodyReadTimeout, BodyReadWindow, BodyEncodingError,
                           BodySizeExceeded, body_frames, content_encoding)
@@ -1012,6 +1013,46 @@ def _defer_ledger_row(terminal: str | None, pt: int, ct: int, credit: object,
     return not getattr(state, 'config_hash', None)
 
 
+def _billing_platform_of(state) -> str:
+    """这次请求「按谁的价格计费」——优先实际路由到的平台，其次入口平台。"""
+    return (getattr(state, 'actual_platform', None) if state is not None else None)         or forced_platform.get() or 'workbuddy'
+
+
+def _unpriced_model_rejection(key: dict | None, body: object,
+                             request: Request | None) -> JSONResponse | None:
+    """`billing_unpriced='reject'`（显式 opt-in）时，拒绝**已知**无价的模型。
+
+    ## 语义边界（别读成「无价模型一律拒单」）
+
+    价格随上游响应到达（`usage.credit`），所以**第一笔无法在转发前判定**。这里拒
+    的是「窗口内出现过无价成交的同一个模型」：第一笔照常放行并留痕，之后才 400。
+    默认模式是 `record`（只留痕 + 告警）—— 默认拒单会把上游目录里还没收录的新模型
+    全变成 400，那是可用性事故。
+
+    ## 位置
+
+    调用点在 `_prepare_forward_async` 的 `validate_dispatch` 里、`budget.forwarded()`
+    之前 —— 也就是说**在 `budget.prepare` 之后**。预算是判定、记账是事实，把计费
+    判定挪到准备阶段之前会让「拒单」和「预留」的顺序反掉。
+    """
+    if request is None:
+        return None
+    state = observability.current.get()
+    platform = _billing_platform_of(state)
+    from .. import billingunpriced
+    if billingunpriced.mode(platform) != billingunpriced.MODE_REJECT:
+        return None
+    model = db._clean(getattr(state, 'requested_model', None)
+                      or (body.get('model') if isinstance(body, dict) else None), 128)
+    if not billingunpriced.known_unpriced(platform, model):
+        return None
+    observability.mark_error(billingunpriced.REJECT_CODE)
+    _record(key, iputil.client_ip(request), model or '', model or '', 400, 0, 0, 0,
+            request.headers.get('user-agent'), billingunpriced.REJECT_MESSAGE, False)
+    return _oai_error(billingunpriced.REJECT_MESSAGE, 400, 'invalid_request_error',
+                      billingunpriced.REJECT_CODE)
+
+
 def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, usage: dict | None = None, effort: str | None = None, session_key: str | None = None) -> None:
     # Raw usage is the authority. Caller-side legacy integer coercion must not
     # turn invalid/absent supplier values into complete zero-valued evidence.
@@ -1102,6 +1143,16 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
     # 失败时可以直接落 spool；重放写的是同一组列（见 db.add_request_log 的列元组）。
     model_clean = db._clean(model, 128)
     realm = db.realm_of_model(db._clean(mapped, 128) or model_clean)
+    # SWO-86（A1）：这一笔「平台声明按上游 credit 计费，却没有拿到正数 credit」。
+    # 口径集中在 `billingunpriced.is_unpriced`，这里只负责把事实交给记账。
+    usage_source = ('not_applicable'
+                    if state and state.endpoint in metering.NON_BILLABLE_PATHS
+                    else 'upstream' if measured.observed
+                    else 'unknown' if stream else 'not_reported')
+    billing_unpriced = 1 if billingunpriced.is_unpriced(
+        _billing_platform_of(state),
+        prompt_tokens=max(0, pt), completion_tokens=max(0, ct), credit=credit,
+        billable=(usage_source != 'not_applicable')) else 0
     facts = {
         'ts': int(time.time()), 'key_id': key['id'] if key else None,
         'ip': db._clean(ip, 64), 'model': model_clean,
@@ -1135,7 +1186,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         # （= 平台级单账号），也不要记一个错误的人。
         'account': (None if _account_is_foreign(getattr(state, 'actual_platform', None))
                     else (state.account if state else None)),
-        'usage_source': 'not_applicable' if state and state.endpoint in metering.NON_BILLABLE_PATHS else 'upstream' if measured.observed else 'unknown' if stream else 'not_reported',
+        'usage_source': usage_source,
         'usage_complete': int(measured.complete),
         'first_byte_ms': state.first_byte_ms if state else None,
         # K27：实际路由到的平台/上游。NULL = 本请求没有记录到路由结果
@@ -1151,6 +1202,8 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         # （服务端执行 ID）是两个字段：这里记的只是「调用方说自己是
         # 谁」，不参与主键，也不能用来反推执行归属。
         'client_request_id': state.client_request_id if state else None,
+        # SWO-86（A1）：落**自己的列**，不复用 `usage_source`（见上方计算处注释）。
+        'billing_unpriced': billing_unpriced,
     }
     try:
         with db.transaction():
@@ -3075,6 +3128,11 @@ async def _prepare_forward_async(key, body, *, request=None):
             if reason:
                 observability.mark_error(reason.code)
                 return _oai_error(reason, reason.status, reason.err_type, reason.code)
+        # SWO-86：`billing_unpriced='reject'`（显式 opt-in）时拒绝已知无价的模型。
+        # 放在这里而不是更前面：必须**在 `budget.prepare` 之后**（见 `_unpriced_model_rejection`）。
+        unpriced_err = _unpriced_model_rejection(key, body, request)
+        if unpriced_err is not None:
+            return unpriced_err
         check_cancelled()
         if not isinstance(result, JSONResponse):
             from .. import budget
