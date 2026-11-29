@@ -1567,6 +1567,13 @@ def add_request_log(**fields: object) -> int:
              # 0/1，NULL 不会出现（老行由迁移回填 0）。**故意不复用 usage_source**：
              # 那一列描述「上游给没给 usage」，这一列描述「该收钱却没给金额」。
              'billing_unpriced')
+    # `billing_unpriced` 是 `NOT NULL DEFAULT 0` 的列，而这里的 INSERT 用的是
+    # `OR IGNORE`：调用方没传（或传 None）时若原样塞 NULL，整行会被**静默丢掉**
+    # —— 落库看起来成功、查询却一行没有。这个坑在本地小批量回归里没露头，是
+    # Linux CI 上 61 条 + 19 条报错暴露的（`test_access_log_reason` 等模块直接
+    # 调 `add_request_log`，不经过 gateway 的 `facts`）。缺失即 0，不传就是「不是
+    # 无价成交」。
+    fields['billing_unpriced'] = 1 if fields.get('billing_unpriced') else 0
     if not fields.get('platform'):
         try:
             from .routers import gateway as _gw

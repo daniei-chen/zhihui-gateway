@@ -355,6 +355,23 @@ class MigrationTests(_BillingCase):
             "SELECT * FROM request_logs WHERE model='glm-5.3-legacy'"))
         self.assertEqual(row['billing_unpriced'], 0)
 
+    def test_missing_marker_kwarg_writes_zero_instead_of_dropping_the_row(self):
+        """回归：不传 `billing_unpriced` 时整行会被 `INSERT OR IGNORE` 静默丢掉。
+
+        这一列是 `NOT NULL DEFAULT 0`，而 `add_request_log` 用的是 `OR IGNORE`：
+        传 None 就是约束冲突，SQLite 把整行咽下去、不报错。Linux CI 上 61 条失败
+        + 19 条报错全出自这一条（`test_access_log_reason` 等模块直接调
+        `add_request_log`，不走 gateway 的 `facts`）。
+        """
+        db.add_request_log(ts=self.now, key_id=None, ip='1.1.1.1', model='m',
+                           mapped_model='m', status=200, prompt_tokens=1,
+                           completion_tokens=1, latency_ms=1, ua='UA',
+                           request_id='req-no-marker')
+        row = db.query_one('SELECT * FROM request_logs WHERE request_id=?',
+                           ('req-no-marker',))
+        self.assertIsNotNone(row, '不传 billing_unpriced 的行被整行丢掉了')
+        self.assertEqual(row['billing_unpriced'], 0)
+
 
 class FalsificationTests(_BillingCase):
     """大队长的三条证伪：(a)(b)(c) 在**同一条用例**里连着走一遍。"""
