@@ -81,6 +81,17 @@ class _BillingCase(unittest.TestCase):
             'SELECT * FROM request_logs WHERE request_id=?', (request_id,)))
 
 
+    def _unknown_row(self, request_id='req-unknown', *, age_seconds=7200,
+                     resolution=None):
+        from server import budget
+        budget.initialize()   # `budget_reservations` 是懒建的
+        db.execute(
+            'INSERT INTO budget_reservations(request_id,key_id,created_at,state,'
+            'reserved_tokens,reserved_credit,charged_tokens,charged_credit,updated_at,'
+            'resolution) VALUES(?,?,?,?,?,?,?,?,?,?)',
+            (request_id, 1, self.now - age_seconds, 'unknown', 100, 0, 0, 0,
+             self.now - age_seconds, resolution))
+
 class UnpricedRecordTests(_BillingCase):
     """① 判定说「有价」而成交 0 → 留痕（真实走 `_record`）。"""
 
@@ -203,6 +214,35 @@ class VisibleAlertTests(_BillingCase):
         self.assertTrue(active, '判定说有价而成交 0，却没有告警')
         self.assertIn('glm-5.3-alert', detail, '告警里没有模型名：运维不知道补哪一行价')
 
+    def test_health_endpoint_exposes_the_oldest_unknown_age(self):
+        """A1 第 4 件：最老 unknown 年龄接在**同一个端点**上，不只报条数。"""
+        from fastapi.testclient import TestClient
+        from server.main import app
+
+        self._unknown_row(age_seconds=7200)
+        response = TestClient(app, client=('127.0.0.1', 12345)).get('/api/health/alerts')
+
+        self.assertEqual(response.status_code, 200, response.text)
+        block = response.json().get('budget_unknown') or {}
+        self.assertEqual(block.get('count'), 1, '人工队列里的 unknown 端点看不见')
+        self.assertGreaterEqual(
+            block.get('oldest_age_seconds', 0), 7000,
+            '端点上没有「最老 unknown 有多老」—— 积压 2 小时和积压 2 天长得一样')
+        self.assertIn('review_deadline_days', block)
+
+    def test_archived_unknown_stops_aging_the_human_queue(self):
+        """已归档待核对的行不再压低「最老 unknown」：否则补完证据也灭不掉。"""
+        from server import budget
+
+        self._unknown_row('req-archived', age_seconds=99999,
+                          resolution=budget.ARCHIVE_RESOLUTION_PREFIX + '超过期限仍查不清')
+        self._unknown_row('req-live', age_seconds=3600)
+        block = db.oldest_unknown(budget.ARCHIVE_RESOLUTION_PREFIX)
+
+        self.assertEqual(block['count'], 1, '已归档的行又被算回人工队列了')
+        self.assertLessEqual(block['oldest_age_seconds'], 3600 + 5,
+                             '最老的那条是已归档的：它不该继续压低年龄')
+
     def test_window_excludes_old_rows(self):
         """窗口外的不再报：补完价之后告警要能自己灭。"""
         self._unpriced_row('glm-5.3-old', ts=self.now - 3600)
@@ -313,6 +353,38 @@ class MigrationTests(_BillingCase):
         row = dict(db.query_one(
             "SELECT * FROM request_logs WHERE model='glm-5.3-legacy'"))
         self.assertEqual(row['billing_unpriced'], 0)
+
+
+class FalsificationTests(_BillingCase):
+    """大队长的三条证伪：(a)(b)(c) 在**同一条用例**里连着走一遍。"""
+
+    def test_unpriced_model_is_visible_three_ways(self):
+        """价目目录里没有、但请求成功的模型：成交 0/NULL、端点有模型名、告警有模型名。
+
+        这条的行是**用例自己造的**（fixture）：它证明「三条判据都咬得住」，不证明
+        「生产数据就是这么写入的」——后者要生产形态的写入路径，是另一条证据。
+        """
+        from fastapi.testclient import TestClient
+        from server import operational
+        from server.main import app
+
+        row = self._record(self._key(), credit=None, request_id='req-falsify-3')
+
+        # (a) 成交额是 NULL，而不是被编造成一个数字
+        self.assertIsNone(row['credit'], '「没数据」被写成了数字')
+        self.assertEqual(row['billing_unpriced'], 1, '无价成交没留痕')
+
+        # (b) 健康端点里出现该模型名
+        block = (TestClient(app, client=('127.0.0.1', 12345))
+                 .get('/api/health/alerts').json().get('unpriced') or {})
+        self.assertGreaterEqual(block.get('count', 0), 1, '端点里看不到这笔无价成交')
+        self.assertIn(row['model'], [item['model'] for item in block.get('models', [])],
+                      '端点里有计数但没有模型名')
+
+        # (c) 告警文本含该模型名
+        active, detail = operational.billing_unpriced_alert(billingunpriced.recent())
+        self.assertTrue(active, '判定说有价而成交 0，却没有告警')
+        self.assertIn(row['model'], detail, '告警里没有模型名：运维不知道补哪一行价')
 
 
 if __name__ == '__main__':  # pragma: no cover

@@ -1369,6 +1369,46 @@ def unpriced_recent(window_seconds: int = 900, *, platform: str | None = None,
     }
 
 
+def oldest_unknown(archive_prefix: str = '') -> dict:
+    """最老的一条「仍在人工队列里」的 unknown（SWO-86 / A1 第 4 件）。
+
+    A1 的第 4 件要求：把 `budget.unresolved_summary` 的**最老 unknown 年龄**接到
+    同一个健康端点。理由是人工队列「只进不出」，而这多半是因为**没人看得见它有多
+    老**——只报条数、不报年龄，积压 6 小时和积压 6 天长得一样。
+
+    只做**一次聚合查询**（`count` + `min(created_at)`）：`/api/health/alerts` 会被
+    巡检反复拉，不能为了一个年龄去逐行 JOIN 请求日志（`unresolved_summary` 干的是
+    那件事，它适合交互式面板，不适合被轮询的端点）。
+
+    口径：`state='unknown'` 且**没有归档留痕**（`resolution` 不以
+    `ARCHIVE_RESOLUTION_PREFIX` 开头）——即 `needs_human` 描述的那条队列。
+
+    已知差异（写清楚，别让人误读成全等）：有零用量证据、可自动结清的
+    `auto_reconcilable` 行在这里**仍被计入** `count`。判定它要 JOIN
+    `request_logs`，正是这里刻意不做的事。
+    """
+    # `budget_reservations` 是 `budget.initialize()` 懒建的（第一次用到预算时）。
+    # 健康端点可能在任何请求之前被巡检拉起来，那时表还不存在 —— 那不是错误，
+    # 是「还没有任何预算活动」，所以先看表在不在，别让监控探针吃 500。
+    if not query_one("SELECT 1 AS ok FROM sqlite_master"
+                     " WHERE type='table' AND name='budget_reservations'"):
+        return {'count': 0, 'oldest_created_at': 0, 'oldest_age_seconds': 0,
+                'initialized': False}
+    clause = " AND coalesce(resolution,'') NOT LIKE ?" if archive_prefix else ''
+    args = ((archive_prefix + '%',) if archive_prefix else ())
+    row = query_one(
+        "SELECT count(*) AS n, min(created_at) AS oldest FROM budget_reservations"
+        " WHERE state='unknown'" + clause, args)
+    count = int((row['n'] if row else 0) or 0)
+    oldest = int((row['oldest'] if row else 0) or 0)
+    return {
+        'count': count,
+        'oldest_created_at': oldest,
+        'oldest_age_seconds': (max(0, int(time.time()) - oldest) if oldest else 0),
+        'initialized': True,
+    }
+
+
 def model_was_unpriced(model: str, *, platform: str | None = None,
                        window_seconds: int = 900) -> bool:
     """该模型在窗口内是否出现过无价成交（`reject` 模式的判据，SWO-86）。

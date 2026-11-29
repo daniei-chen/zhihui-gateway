@@ -654,7 +654,7 @@ def health_alerts(request: Request):
         loopback = False
     if not loopback:
         return JSONResponse({'error': 'loopback only'}, status_code=403)
-    from . import billingunpriced, notify, operational
+    from . import billingunpriced, budget, notify, operational
     now = int(time.time())
     active = [{'name': name, 'age_seconds': max(0, now - int(item.get('since') or now))}
               for name, item in sorted(operational.alerts.items())]
@@ -671,6 +671,15 @@ def health_alerts(request: Request):
         # 与 `billing_unpriced` 告警共用 `billingunpriced.recent()` 这一份读数，
         # 两边不会各说各话。
         'unpriced': billingunpriced.recent(),
+        # SWO-86 / A1 第 4 件（大队长口径）：`budget.unresolved_summary` 的「最老
+        # unknown 年龄」接到**同一个端点**。人工队列只进不出，多半是因为没人看得
+        # 见它有多老 —— 只报条数时，积压 6 小时和积压 6 天长得一样。
+        # 只做一次聚合查询（`db.oldest_unknown`），不逐行 JOIN 请求日志：这个端点
+        # 会被巡检反复拉，交互式面板那一套（`GET /api/budgets/review`）不适合这里。
+        'budget_unknown': {
+            **db.oldest_unknown(budget.ARCHIVE_RESOLUTION_PREFIX),
+            'review_deadline_days': int(budget.review_deadline_days()),
+        },
     }, headers={'Cache-Control': 'no-store'})
 
 
