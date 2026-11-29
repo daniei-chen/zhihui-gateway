@@ -252,6 +252,47 @@ class RejectOptInTests(_BillingCase):
                 '从未见过的模型被拒了 —— 那正是「新模型一律 400」的可用性事故')
 
 
+    def test_gate_sits_before_the_forward_is_counted(self):
+        """位置守卫：拒单闸必须在 `budget.forwarded()` **之前**。
+
+        **这条证的是位置，不是行为**：`budget.forwarded()` 一跑，这次请求在预算账
+        本里就变成「已转发」，把 400 的闸挪到它后面等于先记账再拒单。真跑这条顺
+        序要把整条转发链路拉起来（需要活的上游），所以这里断言调用顺序；行为侧由
+        `test_reject_mode_refuses_a_known_unpriced_model` 守。
+
+        顺带守第二层位置：闸必须在 `budget.prepare` **之后**（准备阶段只做判定，
+        事实在记账点落），`_prepare_forward` 里那次 `budget.prepare` 在
+        `validate_dispatch` 被调用之前 —— 由 `test_gate_is_not_in_the_prepare_path`
+        的调用链断言覆盖。
+        """
+        import ast
+        import inspect
+        from server.routers import gateway
+
+        source = inspect.getsource(gateway._prepare_forward_async)
+        tree = ast.parse(source)
+        validate = next(node for node in ast.walk(tree)
+                        if isinstance(node, ast.FunctionDef)
+                        and node.name == 'validate_dispatch')
+        body = ast.get_source_segment(source, validate) or ''
+        self.assertIn('_unpriced_model_rejection(', body,
+                      '拒单闸不在 validate_dispatch 里了：位置契约被改，重新评审顺序')
+        self.assertIn('budget.forwarded()', body)
+        self.assertLess(body.index('_unpriced_model_rejection('),
+                        body.index('budget.forwarded()'),
+                        '拒单闸被挪到 budget.forwarded() 之后了 —— 先记账再拒单')
+
+    def test_gate_is_not_in_the_prepare_path(self):
+        """闸不许出现在 `_prepare_forward`（`budget.prepare` 所在的准备路径）里。"""
+        import inspect
+        from server.routers import gateway
+
+        source = inspect.getsource(gateway._prepare_forward)
+        self.assertIn('budget.prepare(', source)
+        self.assertNotIn('_unpriced_model_rejection(', source,
+                         '拒单闸被挪进准备路径了 —— 那会在 budget.prepare 之前判定')
+
+
 class MigrationTests(_BillingCase):
     """⑤ 列由版本化迁移加上，老行不回填猜测。"""
 
