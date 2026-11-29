@@ -1894,9 +1894,10 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     # 会话键注入（A2 / SWO-85）：与 `anthropic.py:1332` 同一个位置口径 ——
     # 转换之后、发上游之前。Responses 路由此前**完全没有注入**，同会话在这个
     # 协议上每请求随机换号，上游会话粘性与前缀缓存都用不上。
-    # 记账键由注入按「先算键、后写入」算好并放进请求状态，`gateway._record`
-    # 从那里取，所以本文件 16 个记账调用点不用各传一遍。
-    gateway._inject_session_key(payload, request)
+    # 注入返回的就是**注入前**客户端原值的摘要；下面每个记账调用点都显式传它，
+    # 与 Chat / Messages 两条协议同一形态。不要退回「靠注入写 state + `_record`
+    # 兜底」：那条链上少一环，本协议就会静默不计数（不报错、也不红）。
+    session_key = gateway._inject_session_key(payload, request)
 
     if not payload.get('messages'):
         return _failed('input 为空：Responses 请求必须带 input 或 instructions',
@@ -1962,7 +1963,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     await gateway._record_async(key, ip, model, mapped or '', 400,
                                     _as_int(usage.get('prompt_tokens')),
                                     _as_int(usage.get('completion_tokens')), latency,
-                                    ua, message, False, usage=usage)
+                                    ua, message, False, usage=usage, session_key=session_key)
                     return _failed(message, 400, 'invalid_request_error', 'output_budget_exhausted')
                 try:
                     if not gateway._valid_chat_response(data):
@@ -1974,7 +1975,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     await gateway._record_async(key, ip, model, mapped or '', 502,
                                     _as_int(usage.get('prompt_tokens')),
                                     _as_int(usage.get('completion_tokens')), latency,
-                                    ua, str(exc), False, usage=usage)
+                                    ua, str(exc), False, usage=usage, session_key=session_key)
                     code = ('upstream_output_limit' if isinstance(exc,OutputLimitExceeded)
                             else 'invalid_tool_arguments' if isinstance(exc, ToolArgumentsError)
                             else 'invalid_tool_search_arguments' if isinstance(exc, ToolSearchArgumentsError)
@@ -1987,21 +1988,20 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 key, ip, model, mapped or '', resp.status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
-                usage=usage,
-            )
+                usage=usage, session_key=session_key)
             if resp.status_code >= 400:
                 return gateway._upstream_error_response(data, resp, fallback=resp.text[:4096])
             return converted
         except deadline_mod.RetainedMemoryExceeded:
             await gateway._record_async(key, ip, model, mapped or '', 503, 0, 0,
                             int((time.time() - started) * 1000), ua,
-                            'response memory capacity full', False)
+                            'response memory capacity full', False, session_key=session_key)
             return gateway._response_capacity_error()
         except OutputLimitExceeded:
             gateway._mark_output_limit_failure()
             message='Upstream output exceeds the configured byte limit'
             await gateway._record_async(key, ip, model, mapped or '', 502, 0, 0,
-                            int((time.time() - started) * 1000), ua, message, False)
+                            int((time.time() - started) * 1000), ua, message, False, session_key=session_key)
             return _failed(message, 502, 'api_error', 'upstream_output_limit')
         except (CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
             return _failed(
@@ -2015,11 +2015,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             gateway._mark_pre_stream_failure(exc)
             latency = int((time.time() - started) * 1000)
             await gateway._record_async(key, ip, model, mapped or '', 502, 0, 0, latency, ua,
-                            failure.message, False)
+                            failure.message, False, session_key=session_key)
             return _failed(failure.message, 502, 'api_error', 'upstream_timeout')
         except Exception as exc:  # noqa: BLE001
             latency = int((time.time() - started) * 1000)
-            await gateway._record_async(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False)
+            await gateway._record_async(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False, session_key=session_key)
             return gateway._oai_error_with_blip(gateway._public_upstream_error(upstream), 502, exc)
 
     # ── 流式 ──
@@ -2035,7 +2035,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         gateway._mark_pre_stream_failure(exc)
         await gateway._close_pending_response(resp, client, budgets)
         await gateway._record_async(key, ip, model, mapped or '', 499, 0, 0,
-                        int((time.time() - started) * 1000), ua, 'client cancelled before stream', True)
+                        int((time.time() - started) * 1000), ua, 'client cancelled before stream', True, session_key=session_key)
         raise
     except deadline_mod.BudgetExceeded as exc:
         await gateway._close_pending_response(resp, client, budgets)
@@ -2043,12 +2043,12 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         gateway._mark_pre_stream_failure(exc)
         latency = int((time.time() - started) * 1000)
         await gateway._record_async(key, ip, model, mapped or '', 502, 0, 0, latency, ua,
-                        failure.message, True)
+                        failure.message, True, session_key=session_key)
         return _failed(failure.message, 502, 'api_error', 'upstream_timeout')
     except Exception as exc:  # noqa: BLE001
         await gateway._close_pending_response(resp, client, budgets)
         latency = int((time.time() - started) * 1000)
-        await gateway._record_async(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True)
+        await gateway._record_async(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True, session_key=session_key)
         return gateway._oai_error_with_blip(gateway._public_upstream_error(upstream), 502, exc)
 
     # 上游直接报错：**开流之前**用真实状态码回掉。
@@ -2063,12 +2063,12 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         except (asyncio.CancelledError, GeneratorExit) as exc:
             gateway._mark_pre_stream_failure(exc)
             await gateway._record_async(key, ip, model, mapped or '', 499, 0, 0,
-                            int((time.time() - started) * 1000), ua, 'client cancelled before stream', True)
+                            int((time.time() - started) * 1000), ua, 'client cancelled before stream', True, session_key=session_key)
             raise
         except (deadline_mod.BudgetExceeded, deadline_mod.ErrorBodyTooLarge) as exc:
             gateway._mark_pre_stream_failure(exc)
             await gateway._record_async(key, ip, model, mapped or '', 502, 0, 0,
-                            int((time.time() - started) * 1000), ua, str(exc), True)
+                            int((time.time() - started) * 1000), ua, str(exc), True, session_key=session_key)
             code = 'upstream_timeout' if isinstance(exc, deadline_mod.BudgetExceeded) else 'upstream_invalid_body'
             return _failed(str(exc), 502, 'api_error', code)
         except Exception:  # noqa: BLE001
@@ -2085,7 +2085,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         usage = gateway._response_usage(parsed)
         await gateway._record_async(key, ip, model, mapped or '', resp.status_code,
                         _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
-                        latency, ua, text, True, usage=usage)
+                        latency, ua, text, True, usage=usage, session_key=session_key)
         return gateway._upstream_error_response(parsed, resp, fallback=text)
 
     # U13：流中失败的帧要带上游请求 ID。开流之后状态码已定，ID 是客户端唯一
@@ -2223,7 +2223,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     await gateway._record_async(key,ip,model,mapped or '',resp.status_code,
                         _as_int(usage.get('prompt_tokens')),_as_int(usage.get('completion_tokens')),
                         int((time.time()-started)*1000),ua,error_text,True,
-                        usage=usage,first_token=first_token_ms)
+                        usage=usage,first_token=first_token_ms, session_key=session_key)
 
     return observability.ManagedStreamingResponse(gen(),cleanup=lambda:observability.close_stream(resp,client,timeout=deadline_mod.close_timeout(budgets)), status_code=200, media_type='text/event-stream')
 

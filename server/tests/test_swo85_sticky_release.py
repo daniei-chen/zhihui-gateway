@@ -358,6 +358,61 @@ class StickyReleaseTests(_Fixture):
                          '只写顶层 conversation_id 的话引擎仍读 metadata 的旧值')
 
 
+    def test_release_and_apply_both_log_warnings(self):
+        """两条 warn 都必须真的打出来：删掉任一行，这条必须红。
+
+        「注释里写了要打 warn」不等于有测试守它 —— 这仓库今晚已经吃过一次
+        「写了但没人守」的教训。断言的是**日志本身**，不是「函数返回了什么」。
+        """
+        respond, ids = _responder(fail_times=3)
+        with mock.patch.object(config, 'http_client', _http_client(respond, ids)):
+            for _ in range(2):
+                self._chat()
+            with self.assertLogs(gateway.logger, level='WARNING') as release_logs:
+                self.assertEqual(self._chat().status_code, 502)
+            released = [line for line in release_logs.output if 'session pin released' in line]
+            self.assertEqual(len(released), 1, release_logs.output)
+            self.assertIn('failures=3', released[0])
+            self.assertIn('epoch=1', released[0])
+            with self.assertLogs(gateway.logger, level='WARNING') as apply_logs:
+                self.assertEqual(self._chat().status_code, 200)
+        applied = [line for line in apply_logs.output if 'session pin applied' in line]
+        self.assertEqual(len(applied), 1, apply_logs.output)
+        self.assertIn('epoch=1', applied[0])
+        # 第二条分支（客户端自带会话键）也必须留痕：只守一条等于「有一半的换键
+        # 在库里默默发生」，而这条分支才是最容易被漏掉的那一半。
+        respond2, ids2 = _responder(fail_times=3)
+        with mock.patch.object(config, 'http_client', _http_client(respond2, ids2)):
+            for _ in range(3):
+                self._chat(fields={'conversation_id': 'client-log-key'})
+            with self.assertLogs(gateway.logger, level='WARNING') as slot_logs:
+                self._chat(fields={'conversation_id': 'client-log-key'})
+        slot_applied = [line for line in slot_logs.output if 'session pin applied' in line]
+        self.assertEqual(len(slot_applied), 1, slot_logs.output)
+        self.assertIn('epoch=1', slot_applied[0])
+
+    def test_responses_passes_the_key_explicitly_to_record(self):
+        """Responses 与另两条协议同形态：记账调用显式带上注入返回的键。
+
+        它此前只靠 `state.session_key` + `_record` 的兜底取键 —— 功能是活的，
+        但三条协议里只有这一条这样：哪天有人删掉那个兜底，本协议会**静默**
+        不计数。这里把「调用点传了键」写成断言，删掉那个必须红。
+        """
+        captured: list[object] = []
+
+        async def _capture(*args, **kwargs):
+            captured.append(kwargs.get('session_key'))
+
+        respond, ids = _responder(stream_ok=_TEXT_STOP)
+        with mock.patch.object(gateway, '_record_async', _capture), \
+                mock.patch.object(config, 'http_client', _http_client(respond, ids)):
+            resp = self._responses(stream=True)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(captured,
+                         [gateway._session_key_digest({'conversation_id': SESSION})],
+                         'Responses 的记账调用必须显式带上注入返回的键')
+
+
 class StickyNotReleasedTests(_Fixture):
     """反向：不该算在账号头上的失败，一次都不许换键、也不许涨计数。"""
 

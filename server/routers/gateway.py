@@ -2604,14 +2604,14 @@ def _session_key_source(body: dict) -> str:
 #: 四五次请求。这条值写进 PR，改它等于改线上行为。
 SESSION_FAILURE_LIMIT = 3
 
-#: 计入连败的终态。**不要**加 `output_budget_exhausted`：那是用户自己的
-#: max_tokens/思考占满，按它换键等于按用户参数惩罚账号（见 `anthropic.py:775`
-#: 同口径的说明）。`rejected`（调用方参数错）与 `client_cancelled`（调用方走了）
-#: 同样不计。
+#: 计入连败的终态。`rejected`（调用方参数错）与 `client_cancelled`（调用方走了）
+#: 不计。**预算耗尽不在这两个清单里** —— 它根本不进 `terminal_state`，只出现在
+#: `audit.error_code` 上，所以排除逻辑写在 `_session_account_failure` 的活守卫那句
+#: （见那里的注释）。别在这里加 `output_budget_exhausted`：那是个永远不匹配的
+#: 死字符串，后人照着改会以为守卫生效在清单上。
 _ACCOUNT_FAILURE_TERMINALS = frozenset({'upstream_error', 'transport_error',
                                         'protocol_incomplete'})
-_NOT_ACCOUNT_FAILURE_TERMINALS = frozenset({'rejected', 'client_cancelled',
-                                            'output_budget_exhausted'})
+_NOT_ACCOUNT_FAILURE_TERMINALS = frozenset({'rejected', 'client_cancelled'})
 
 #: 会话键上的释放后缀：`<base>#e<n>`。上游只认 `conversation_id` 的字节，
 #: 没有解绑接口，换键是唯一无侵入的等价做法（客户端看不到这个值）。
@@ -2760,6 +2760,9 @@ def _note_session_outcome(session_key: str | None, *, failed: bool, model: str =
 def _session_account_failure(terminal: str | None, state, stream: bool) -> bool:
     """这一次失败能不能归因到**账号**（而不是调用方或用户参数）。"""
     code = getattr(state, 'error_code', None) if state is not None else None
+    # 预算耗尽：用户自己的 max_tokens / 思考把这一轮吃满，按它换键等于按用户参数
+    # 惩罚账号（同口径见 `anthropic.py:775`）。**守卫必须在这里**：它只出现在
+    # `error_code` 上，永远不会是 `terminal_state`，写进终态清单就是死代码。
     if code == 'output_budget_exhausted' or terminal in _NOT_ACCOUNT_FAILURE_TERMINALS:
         return False
     if terminal in _ACCOUNT_FAILURE_TERMINALS:
@@ -2822,6 +2825,11 @@ def _inject_session_key(body: 'dict', request: Request) -> str | None:
         session_key = _session_key_digest({'conversation_id': base})
         epoch = _session_epoch(session_key)
         body['conversation_id'] = f'{base}#e{epoch}' if epoch else base
+        if epoch:
+            # 两条分支都要留痕：释放对客户端自带的键和兜底键同样生效，
+            # 只记其中一条等于「有一半的换键在库里默默发生」。
+            logger.warning('session pin applied session_key=%s model=%s epoch=%d',
+                           str(session_key or '')[:8], str(body.get('model') or '-'), epoch)
     state = observability.current.get()
     if state is not None:
         state.session_key = session_key
