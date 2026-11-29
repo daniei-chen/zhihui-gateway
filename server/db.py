@@ -1541,6 +1541,11 @@ def prune_if_pending() -> None:
         pass
 
 
+# `billing_unpriced` 是 `NOT NULL DEFAULT 0` 的列，而这里写日志走 `INSERT OR IGNORE`：
+# 调用方没传这个字段时它是 None，NOT NULL 违反让**整行被静默丢掉** —— 写日志看起来
+# 成功、查询却一行没有。不经 gateway `facts` 的调用点（`test_access_log_reason` 这类
+# 直接调 `add_request_log` 的）在 Linux CI 上就是这样炸出 61 failures + 19 errors 的，
+# 所以缺省值必须在这里补成 0。
 def add_request_log(**fields: object) -> int:
     """落一行请求日志。返回受影响行数（0 = 这一行本来就存在，幂等命中）。
 
@@ -1563,16 +1568,10 @@ def add_request_log(**fields: object) -> int:
              # 且**绝不**用服务端 request_id 回填。它不是主键，只用于跨系统相关性。
              'client_request_id',
              'effort','channel','session_key','compatibility_version','compatibility_rules',
-             # SWO-86：这一笔「平台声明按上游 credit 计费，却没有拿到正数 credit」。
-             # 0/1，NULL 不会出现（老行由迁移回填 0）。**故意不复用 usage_source**：
-             # 那一列描述「上游给没给 usage」，这一列描述「该收钱却没给金额」。
+             # SWO-86（第一笔）：平台声明按上游 credit 计费，却拿不到正数 credit。
+             # 0/1，NULL 不会出现（老行由迁移回填 0）。**故意不复用 usage_source**
+             # —— 那列说的是「上游给没给 usage」，这列说的是「该收钱却没金额」。
              'billing_unpriced')
-    # `billing_unpriced` 是 `NOT NULL DEFAULT 0` 的列，而这里的 INSERT 用的是
-    # `OR IGNORE`：调用方没传（或传 None）时若原样塞 NULL，整行会被**静默丢掉**
-    # —— 落库看起来成功、查询却一行没有。这个坑在本地小批量回归里没露头，是
-    # Linux CI 上 61 条 + 19 条报错暴露的（`test_access_log_reason` 等模块直接
-    # 调 `add_request_log`，不经过 gateway 的 `facts`）。缺失即 0，不传就是「不是
-    # 无价成交」。
     fields['billing_unpriced'] = 1 if fields.get('billing_unpriced') else 0
     if not fields.get('platform'):
         try:
