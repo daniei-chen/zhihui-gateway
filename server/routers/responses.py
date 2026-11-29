@@ -1894,6 +1894,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     # 会话键注入（A2 / SWO-85）：与 `anthropic.py:1332` 同一个位置口径 ——
     # 转换之后、发上游之前。Responses 路由此前**完全没有注入**，同会话在这个
     # 协议上每请求随机换号，上游会话粘性与前缀缓存都用不上。
+    # 记账键由注入按「先算键、后写入」算好并放进请求状态，`gateway._record`
+    # 从那里取，所以本文件 16 个记账调用点不用各传一遍。
     gateway._inject_session_key(payload, request)
 
     if not payload.get('messages'):
