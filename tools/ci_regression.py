@@ -9,6 +9,7 @@ deployment artifacts or a different operating system retain explicit skip reason
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -638,19 +639,91 @@ MODULES = (
 # 单条 skip 仍然允许（那是用例自己的事），但**整个模块一条都没跑**必须红：
 # 那时这个模块等于不存在，而门禁看起来是绿的。
 SKIP_ALLOWLIST = ROOT / 'tools' / 'skip_allowlist.json'
+SKIP_EXEMPTION_FIELDS = ('module', 'reason', 'pr', 'expires_on')
+SKIP_REASON_MIN_CHARS = 12
+SKIP_EXEMPTION_MAX_DAYS = 90
+
+
+def _skip_exemption_error(where: str, message: str) -> SystemExit:
+    return SystemExit(f'skip 豁免不合规（{where}）：{message}；文件：{SKIP_ALLOWLIST}')
 
 
 def _skip_allowlist() -> dict:
-    """全 skip 模块的白名单：每条要写 reason 与兜底平台，例外可见、有人签过字。
+    """全 skip 模块的豁免清单：`{"schema": 1, "exemptions": [...]}`，逐条校验。
 
-    故意不做「默认容忍」：没写进这个文件的模块一条用例都没跑就是红的。
+    每条豁免四样齐全，缺一即红：
+
+    * `module`：模块名；
+    * `reason`：为什么整模块不能跑。必须是**字符串**且至少 12 个字符 —— 只查真值挡不住
+      一个空格，也挡不住一个 dict，那正是「形似有理由」的绕过；
+    * `pr`：谁要的（PR 号或 issue 号，必须带编号）；
+    * `expires_on`：到期日（`YYYY-MM-DD`），不得超过 90 天，过期即红。
+
+    故意不做「默认容忍」：没登记豁免的模块一条用例都没跑就是红的。
     """
     try:
-        return json.loads(SKIP_ALLOWLIST.read_text(encoding='utf-8'))
+        raw = SKIP_ALLOWLIST.read_text(encoding='utf-8')
     except FileNotFoundError:
         return {}
+    try:
+        document = json.loads(raw)
     except ValueError as exc:
         raise SystemExit(f'skip 白名单不是合法 JSON：{SKIP_ALLOWLIST}：{exc}') from exc
+    if not isinstance(document, dict):
+        raise SystemExit(f'skip 白名单必须是对象：{SKIP_ALLOWLIST}')
+    unknown_top = sorted(set(document) - {'schema', 'exemptions'})
+    if unknown_top or document.get('schema') != 1 or not isinstance(document.get('exemptions'), list):
+        raise SystemExit('skip 白名单必须是 {"schema": 1, "exemptions": [...]}：'
+                         f'{SKIP_ALLOWLIST}（顶层未知字段：{unknown_top or "无"}）')
+    today = datetime.date.today()
+    latest = today + datetime.timedelta(days=SKIP_EXEMPTION_MAX_DAYS)
+    allowlist = {}
+    for index, entry in enumerate(document['exemptions']):
+        where = f'exemptions[{index}]'
+        if not isinstance(entry, dict):
+            raise _skip_exemption_error(where, '必须是对象')
+        missing = [name for name in SKIP_EXEMPTION_FIELDS if name not in entry]
+        if missing:
+            raise _skip_exemption_error(where, f'缺少字段 {missing}')
+        unknown = sorted(set(entry) - set(SKIP_EXEMPTION_FIELDS))
+        if unknown:
+            raise _skip_exemption_error(where, f'有未知字段 {unknown}')
+        module = entry['module']
+        if not isinstance(module, str) or not module.strip():
+            raise _skip_exemption_error(where, f'module 必须是非空字符串，实际 {module!r}')
+        module = module.strip()
+        where = module
+        if module in allowlist:
+            raise _skip_exemption_error(where, '同一模块重复登记')
+        reason = entry['reason']
+        if not isinstance(reason, str):
+            raise _skip_exemption_error(
+                where, f'reason 必须是字符串，实际 {type(reason).__name__}：{reason!r}')
+        if len(reason.strip()) < SKIP_REASON_MIN_CHARS:
+            raise _skip_exemption_error(
+                where, f'reason 至少 {SKIP_REASON_MIN_CHARS} 个字符且不能只有空白：{reason!r}')
+        pr = entry['pr']
+        if not isinstance(pr, str) or not pr.strip() or not any(ch.isdigit() for ch in pr):
+            raise _skip_exemption_error(
+                where, f'pr 必须是带编号的字符串（如 "#82"、"SWO-90"）：{pr!r}')
+        expires = entry['expires_on']
+        if not isinstance(expires, str):
+            raise _skip_exemption_error(
+                where, f'expires_on 必须是 "YYYY-MM-DD" 字符串：{expires!r}')
+        try:
+            expires_on = datetime.date.fromisoformat(expires)
+        except ValueError:
+            raise _skip_exemption_error(
+                where, f'expires_on 不是 ISO 日期（YYYY-MM-DD）：{expires!r}') from None
+        if expires_on < today:
+            raise _skip_exemption_error(
+                where, f'豁免已于 {expires} 过期，请重新评估或让它真跑')
+        if expires_on > latest:
+            raise _skip_exemption_error(
+                where, f'到期日 {expires} 超过 {SKIP_EXEMPTION_MAX_DAYS} 天上限'
+                       f'（最多到 {latest.isoformat()}）')
+        allowlist[module] = entry
+    return allowlist
 
 
 def _module_of(test_id: str, modules) -> str:
@@ -662,7 +735,7 @@ def _module_of(test_id: str, modules) -> str:
 
 
 def _skip_floor(per_module: dict, modules, *, track: str) -> list:
-    """整模块「执行条数 = 0」判失败；白名单里的放行并打印一行说明。
+    """整模块「执行条数 = 0」判失败；登记了豁免的放行并打印一行说明。
 
     两条赛道（unittest / pytest）共用这一套判据与同一份白名单 —— 此前 pytest
     要求 `passed > 0`、unittest 只看 `wasSuccessful()`，同一个门禁两种标准。
@@ -673,10 +746,10 @@ def _skip_floor(per_module: dict, modules, *, track: str) -> list:
         row = per_module.get(name) or {'tests': 0, 'skipped': 0}
         if row['tests'] - row['skipped'] > 0:
             continue
-        entry = allowlist.get(name) or {}
-        if entry.get('reason'):
-            print(f'  {track} 全 skip 但已签名放行：{name}'
-                  f'（{entry["reason"]}；兜底：{entry.get("platform", "未写")}）')
+        entry = allowlist.get(name)
+        if entry:
+            print(f'  {track} 全 skip，已登记豁免（PR {entry["pr"]}，到期 {entry["expires_on"]}）：'
+                  f'{name}（{entry["reason"]}）')
             continue
         violations.append({'module': name, 'tests': row['tests'], 'skipped': row['skipped']})
     if violations:
@@ -687,8 +760,8 @@ def _skip_floor(per_module: dict, modules, *, track: str) -> list:
                       '（import 失败，或清单里的模块名写错）', file=sys.stderr)
             else:
                 print(f'  ✗ {item["module"]}：{item["tests"]} 条全部 skip', file=sys.stderr)
-        print('  要么让它真跑；要么在 tools/skip_allowlist.json 写 reason 与兜底平台。',
-              file=sys.stderr)
+        print('  要么让它真跑；要么在 tools/skip_allowlist.json 登记豁免'
+              '（module / reason / pr / expires_on，到期不超过 90 天）。', file=sys.stderr)
     return violations
 
 

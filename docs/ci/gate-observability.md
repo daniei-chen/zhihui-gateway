@@ -47,7 +47,7 @@ skipped_tests    = 11 条，全部在 server.tests.test_k36_security_headers
                        test_edge_uses_report_only_so_app_csp_is_authoritative | ops/nginx 不在服务器视图内
 ```
 
-两条读法：
+三条读法：
 
 1. **`skips=11` 且 `fully_skipped_modules=[]`** —— 没有模块靠整块 skip 蒙过关，这 11 条是
    用例自己声明的（CSP 断言需要在含 `ops/nginx` 的部署树上跑）。
@@ -55,6 +55,13 @@ skipped_tests    = 11 条，全部在 server.tests.test_k36_security_headers
    `test_reviewed_patch_files_match_current_source`：分支基线旧、`main` 改过
    `tools/ci_regression.py`，受保护哈希对不上。**看到这一条先怀疑基线旧，再怀疑改坏了**，
    处置是 `git merge origin/main` + `python tools/bump_version.py`。
+3. **`skips` 只在同一个 `tests` 基数下可比 —— 这份样本的 11 已经不是现在的读数了。**
+   `test_k36_security_headers` 现在的条目是 14 个（11 条真断言 + 3 条夹具，其中 2 条靠
+   装饰器 skip、按「照实计入」的规矩算进 `skips`），所以同一份配置下 `skips` 从 11 变成
+   13。**看到 `skips` 变了，先看 `tests` 变没变、`skipped_tests` 里是哪几条**，再谈
+   「是不是有人新加了 skip」。而且基数是**环境相关**的：同一份代码在本机（Windows，隔离
+   视图里没有 `ops/nginx`、`src/three-platform`）跑该模块是 `6 passed, 6 skipped`，
+   与 CI 的 11/13 不是一回事——**两边的 `skips` 不能直接对比**。
 
 ## 别把它当成的两件事
 

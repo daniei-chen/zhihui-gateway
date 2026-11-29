@@ -1,5 +1,5 @@
 {
-  "base_commit": "2d944041add0da0688326a020119ed1937c5dd29",
+  "base_commit": "f16607146bd1d8d00201e037bc74523c27e97d83",
   "base_release": "v1.6.28",
   "candidate_only": true,
   "database_rollback": false,
@@ -233,7 +233,7 @@
     "server/writer-capabilities.json": "bad9d01ffc964c4f45501ed853f410dbd06180a64d928605ee1e6d7789df0859",
     "tools/bump_version.py": "55a1b54ce5fbfea09aa539358489fef9c5b4dc920c45780cccb76bdc4a4cfb35",
     "tools/ci_artifacts.py": "a1ab06c969835d3fd635e1591df5db3bc63c3d275d07189d07f7ec4fdb12de40",
-    "tools/ci_regression.py": "6c2a7f7531b4846f6c716799684a17291e82cb6723a00bcd7cdda337ae020040",
+    "tools/ci_regression.py": "f2ca1a8feb61d08218d14946953a2a0b351436a3498676068112f497a9c2e19d",
     "tools/promote_images.py": "549907e811f45b6dde3dc168777cc44bb612f14fe7e5f38050ddb444dbbf4442",
     "tools/release_policy.py": "45dc7003328744a3d1e24ab4e10c83ffd5be96a34d1228d4783b99b31f5c7ca9",
     "tools/requirements-ci.txt": "1223c02de70f5b3461879223b78c17f5138025bfcdf6c40dbb45d584791ec5cd",
