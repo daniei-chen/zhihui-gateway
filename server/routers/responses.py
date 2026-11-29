@@ -1891,6 +1891,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         await gateway._record_async(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False)
         return _failed(f'请求转换失败：{exc}', 400)
 
+    # 会话键注入（A2 / SWO-85）：与 `anthropic.py:1332` 同一个位置口径 ——
+    # 转换之后、发上游之前。Responses 路由此前**完全没有注入**，同会话在这个
+    # 协议上每请求随机换号，上游会话粘性与前缀缓存都用不上。
+    gateway._inject_session_key(payload, request)
+
     if not payload.get('messages'):
         return _failed('input 为空：Responses 请求必须带 input 或 instructions',
                        400, 'invalid_request_error', 'empty_input')

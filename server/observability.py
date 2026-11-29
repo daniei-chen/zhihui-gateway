@@ -829,6 +829,10 @@ class StreamAudit:
         self.finish_reason = None
         self.saw_visible_text = False
         self.saw_tool_delta = False
+        # 会话键摘要（sha256 前 16 位，注入后由 gateway._inject_session_key 写）。
+        # `_record` 从这里取，省掉 18 个调用点各传一遍；也让 Responses 路由的
+        # request_logs.session_key 从此不再恒为 NULL。
+        self.session_key = None
         self.error = None
         self.error_stage = None
         self.error_hint = None
