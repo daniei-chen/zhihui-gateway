@@ -386,6 +386,16 @@ class FalsificationTests(_BillingCase):
         self.assertTrue(active, '判定说有价而成交 0，却没有告警')
         self.assertIn(row['model'], detail, '告警里没有模型名：运维不知道补哪一行价')
 
+    def test_migration_step_does_not_raise_the_reader_floor(self):
+        """纯增量列不许抬高读者下限：抬高会让滚动发布期间的旧实例拒绝启动。
+
+        第一版写成了 `required_reader=9`，`test_schema_reader_compatibility` 的
+        v8 读者用例当场把它抓下来（`ReaderTooOld: 库需要至少 v9 的读代码`）。
+        """
+        step = next(s for s in migrations.MANAGER_STEPS if s.version == 10)
+        self.assertEqual(step.name, 'billing_unpriced')
+        self.assertEqual(step.required_reader, 7,
+                         'v10 抬高了读者下限 —— 滚动发布期间旧实例会拒绝启动')
 
 if __name__ == '__main__':  # pragma: no cover
     unittest.main()

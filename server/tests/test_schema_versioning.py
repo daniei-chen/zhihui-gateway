@@ -52,7 +52,7 @@ class FreshDatabaseTest(_TempDB):
     def test_version_is_stamped_and_registry_filled(self) -> None:
         self.assertEqual(schemaver.user_version(db._conn), migrations.CODE_SCHEMA_VERSION)
         rows = {int(r['version']): r for r in db.query('SELECT * FROM schema_migrations')}
-        self.assertEqual(sorted(rows), [1, 2, 3, 4, 5, 6, 7, 8, 9, 90])
+        self.assertEqual(sorted(rows), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 90])
         for version in (1, 2, 3, 4, 5, 6, 7, 8, 9):
             self.assertEqual(rows[version]['state'], 'applied',
                              f'v{version} 应为 applied')

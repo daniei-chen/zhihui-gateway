@@ -369,9 +369,10 @@ MANAGER_STEPS: tuple[Step, ...] = (
          run=_instance_reader_compatibility, required_reader=7,
          detail='Audited v8 additive lease layout is compatible with v7; no data restore or user_version rewind'),
     Step(version=10, name='billing_unpriced', phase=EXPAND, run=_billing_unpriced,
-         # required_reader=9：新列是纯增量且带默认值，v9 读者读写既有列完全不受影响，
-         # 所以不抬高读者下限 —— 抬高会让滚动发布期间的旧实例拒绝启动。
-         required_reader=9,
+         # required_reader=7（不抬高）：新列是纯增量、带默认值，v7/v8 读者读写既有
+         # 列完全不受影响。抬到 9 会让滚动发布期间的旧实例直接拒绝启动 ——
+         # `test_schema_reader_compatibility` 的 v8 读者用例当场抓到过这一版。
+         required_reader=7,
          detail='SWO-86: request_logs.billing_unpriced marks billed-at-zero rows; additive, '
                 'no backfill of historical rows'),
     Step(version=90, name='contract_units_only', phase=CONTRACT, run=_contract_units_only,
