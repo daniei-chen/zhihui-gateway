@@ -100,3 +100,39 @@ def test_host_serving_gates_are_repository_sources():
         path = root / 'deploy' / name
         assert path.is_file()
         assert 'manifest.sha256' in path.read_text(encoding='utf-8')
+
+
+def build_id_tree(tmp_path, top=(), static=(), embedded=None):
+    root = tmp_path / 'web'
+    root.mkdir()
+    comment = '<!--%s-->' % embedded if embedded else ''
+    (root / 'index.html').write_text('<html>%s</html>' % comment)
+    next_dir = root / '_next'
+    (next_dir / 'static').mkdir(parents=True)
+    for name in top:
+        (next_dir / name).mkdir()
+    for name in static:
+        (next_dir / 'static' / name).mkdir()
+    return root
+
+
+def test_build_id_found_under_next_static_export_layout(tmp_path):
+    module = load('web_preflight')
+    build_id = 'FhxeUqBsOXx5ltSyBqkVM'
+    root = build_id_tree(tmp_path, static=('chunks', 'css', 'media', build_id), embedded=build_id)
+    assert module.check_build_id(root) == build_id
+
+
+def test_build_id_shared_by_both_layouts_is_one_tree(tmp_path):
+    module = load('web_preflight')
+    build_id = 'SameBuildId001'
+    root = build_id_tree(tmp_path, top=(build_id,), static=(build_id,), embedded=build_id)
+    assert module.check_build_id(root) == build_id
+
+
+def test_build_id_mixed_layouts_are_rejected(tmp_path):
+    module = load('web_preflight')
+    root = build_id_tree(tmp_path, top=('LegacyBuildId01',), static=('StaticBuildId02',))
+    with pytest.raises(SystemExit) as raised:
+        module.check_build_id(root)
+    assert raised.value.code == 4
