@@ -629,6 +629,11 @@ MODULES = (
     # 返回 True，这就是此前「看起来绿」的来源）。
     "server.tests.test_ci_skip_floor",
     "server.tests.test_g09_backup_state_coverage",
+    # SWO-85 / A2（2026-11-29）：粘性会话只注入、从不释放。三面注入（Chat /
+    # Messages / Responses）+ `session_pin_state` 连败计数 + 连败 3 次换键
+    # （`<base>#e<n>`）。口径只算账号侧失败、排除 output_budget_exhausted。
+    # 两把刀：拿掉释放分支死 3 条、删 error_code 排除死 2 条，见 PR 证据。
+    "server.tests.test_swo85_sticky_release",
 )
 
 

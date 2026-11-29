@@ -194,6 +194,15 @@ def day_start_ts(day: str | None = None) -> int:
 SCHEMA = """
 -- 登录防爆破计数的持久化镜像（2026-10-27 F2）：security 层写穿透缓存，
 -- 重启后回载窗口内的计数，锁定不再因发布重启被清零。旁路表：读不到不影响登录。
+-- 粘性会话的连败计数（A2 / SWO-85）。上游没有解绑接口，连败到阈值只能换会话键。
+-- 独立小表而不是进程内 dict：重启后坏账号不能重新粘上；也不查 request_logs
+-- （`session_key` 只有列、没有索引，见本文件 request_logs 的定义）。
+CREATE TABLE IF NOT EXISTS session_pin_state (
+  session_key TEXT    PRIMARY KEY,
+  failures    INTEGER NOT NULL DEFAULT 0,
+  epoch       INTEGER NOT NULL DEFAULT 0,
+  updated_at  INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS login_fails_ip (
   ip      TEXT PRIMARY KEY,
   fails   INTEGER NOT NULL,

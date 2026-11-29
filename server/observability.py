@@ -829,6 +829,14 @@ class StreamAudit:
         self.finish_reason = None
         self.saw_visible_text = False
         self.saw_tool_delta = False
+        # 只到过推理增量（`reasoning_content`）的记号：用来区分「上游返回空」
+        # 与「思考把这一轮吃空了」—— 两者都不按账号失败记账，但后者必须在日志里
+        # 留痕，否则「这个会话为什么是空的」没人能回答。
+        self.saw_reasoning = False
+        # 会话键摘要（sha256 前 16 位，注入后由 gateway._inject_session_key 写）。
+        # `_record` 从这里取，省掉 18 个调用点各传一遍；也让 Responses 路由的
+        # request_logs.session_key 从此不再恒为 NULL。
+        self.session_key = None
         self.error = None
         self.error_stage = None
         self.error_hint = None
@@ -935,6 +943,7 @@ class StreamAudit:
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                     if isinstance(reasoning, str) and reasoning:
                         self._keep("reasoning", reasoning)
+                        self.saw_reasoning = True
                     if any(delta.get(key) for key in ("tool_calls", "function_call")):
                         self.saw_tool_delta = True
 
@@ -1014,6 +1023,12 @@ def set_stream_state(observer, error=None, cancelled=False):
     state = current.get()
     if state is None:
         return
+    # 交付事实（是否真的发出过正文 / 工具分片 / 推理）只存在于流解析器上，而
+    # `_record` 读的是请求状态。不搬过来的话每一次正常的流式成功都会被判成
+    # 「空回合」，连败计数一路涨到换键 —— A2 的四格表用例就是守这一行。
+    for field in ('saw_visible_text', 'saw_tool_delta', 'saw_reasoning'):
+        if hasattr(observer, field):
+            setattr(state, field, bool(getattr(observer, field)))
     # U21：上游在 SSE 错误体里给了业务码（`error.code`，如 11102 /
     # no_healthy_account）就沿用 —— 那是唯一能区分「上游说不行」与「我们说不行」
     # 的事实。成功收尾时 classify_error 仍然会把它归成 none，不会给成功请求

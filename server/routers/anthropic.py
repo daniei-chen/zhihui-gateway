@@ -1329,8 +1329,8 @@ async def messages(request: Request):
 
     if mapped:
         payload['model'] = mapped
-    gateway._inject_session_key(payload, request)
-    session_key = gateway._session_key_digest(payload)
+    # 先算键、后注入：返回值就是注入前的客户端原值摘要（A2 / SWO-85）。
+    session_key = gateway._inject_session_key(payload, request)
 
     if stream:
         payload.setdefault('stream_options', {})

@@ -1081,6 +1081,23 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         state.terminal_state = terminal
         state.first_token_ms = first_token
         state.metrics_model = mapped or model
+    # 粘性会话的释放（A2 / SWO-85）：终态算完之后按会话键记一次结果。位置是硬
+    # 约束 —— 必须在 `terminal` 之后（判据要的是终态与交付事实），也不许挪到
+    # `budget.prepare` 之前（那里还没有结果可记）。键本身来自注入**之前**的
+    # 客户端原值（`_inject_session_key` 的返回值），不是 body 里的现值。
+    session_key = session_key or (getattr(state, 'session_key', None) if state is not None else None)
+    accounted = _session_account_failure(terminal, state, stream)
+    if session_key:
+        _note_session_outcome(session_key, failed=accounted, model=mapped or model)
+    # 四格表的第 4 格：「只有思考、没有交付」的空回合**不记账**（预算被推理吃掉，
+    # 算在账号头上等于按用户参数惩罚账号），但必须留痕 —— 否则它的表现和「上游
+    # 正常返回空」一模一样，没人能回答这个会话为什么是空的。
+    if (not accounted and terminal == 'completed' and stream and state is not None
+            and getattr(state, 'saw_reasoning', False)
+            and not getattr(state, 'saw_visible_text', False)
+            and not getattr(state, 'saw_tool_delta', False)):
+        logger.warning('session empty turn: reasoning only session_key=%s model=%s',
+                       str(session_key)[:8] if session_key else '-', mapped or model)
     # U01（2026-10-28）：先把「要记的事实」算成纯数据。它不依赖事务，所以事务
     # 失败时可以直接落 spool；重放写的是同一组列（见 db.add_request_log 的列元组）。
     model_clean = db._clean(model, 128)
@@ -2557,7 +2574,15 @@ def _listing_compat_models(payload: object) -> object:
 _SESSION_HEADERS = ('x-session-id', 'x-conversation-id', 'conversation-id')
 
 
-def _session_key_source(body: dict) -> str:
+def _session_key_slot(body: dict) -> tuple[dict, str] | None:
+    """客户端会话键所在的位置 `(容器, 字段)`，按引擎自己的优先级找。
+
+    优先级：`metadata.conversation_id/conversationId` → 顶层
+    `conversation_id/conversationId/prompt_cache_key`。
+
+    释放时必须改**这个位置**：只写顶层 `conversation_id` 的话，引擎继续读
+    `metadata` 里的旧值，换键等于没换。
+    """
     meta = body.get('metadata')
     for container, fields in ((meta, ('conversation_id', 'conversationId')),
                               (body, ('conversation_id', 'conversationId', 'prompt_cache_key'))):
@@ -2565,14 +2590,46 @@ def _session_key_source(body: dict) -> str:
             for field in fields:
                 value = container.get(field)
                 if isinstance(value, str) and value.strip():
-                    return value
-    return ''
+                    return container, field
+    return None
+
+
+def _session_key_source(body: dict) -> str:
+    slot = _session_key_slot(body)
+    return slot[0][slot[1]] if slot else ''
+
+
+#: 释放粘性的阈值：同一会话键连续这么多次「可归因于账号的失败」就换键。
+#: 3 是刻意选的：1 会把偶发的上游 5xx 当账号坏了；5 以上一个坏账号还能再吃掉
+#: 四五次请求。这条值写进 PR，改它等于改线上行为。
+SESSION_FAILURE_LIMIT = 3
+
+#: 计入连败的终态。`rejected`（调用方参数错）与 `client_cancelled`（调用方走了）
+#: 不计。**预算耗尽不在这两个清单里** —— 它根本不进 `terminal_state`，只出现在
+#: `audit.error_code` 上，所以排除逻辑写在 `_session_account_failure` 的活守卫那句
+#: （见那里的注释）。别在这里加 `output_budget_exhausted`：那是个永远不匹配的
+#: 死字符串，后人照着改会以为守卫生效在清单上。
+_ACCOUNT_FAILURE_TERMINALS = frozenset({'upstream_error', 'transport_error',
+                                        'protocol_incomplete'})
+_NOT_ACCOUNT_FAILURE_TERMINALS = frozenset({'rejected', 'client_cancelled'})
+
+#: 会话键上的释放后缀：`<base>#e<n>`。上游只认 `conversation_id` 的字节，
+#: 没有解绑接口，换键是唯一无侵入的等价做法（客户端看不到这个值）。
+_EPOCH_SUFFIX = re.compile(r'#e\d+$')
+
+
+def _strip_epoch(value: str) -> str:
+    return _EPOCH_SUFFIX.sub('', value)
 
 
 def _session_key_digest(body: dict) -> str | None:
-    """Log only a digest, using the engine's explicit session-key precedence."""
+    """Log only a digest, using the engine's explicit session-key precedence.
+
+    先去掉释放后缀再算：同一次对话在任何 epoch 下都必须落到**同一行**计数，
+    否则换一次键计数就从头开始，「成功清零」永远清不到基键上。
+    """
     import hashlib
-    value = _session_key_source(body)
+    value = _strip_epoch(_session_key_source(body))
     return hashlib.sha256(value.strip().encode('utf-8', 'ignore')).hexdigest()[:16] if value else None
 
 
@@ -2608,20 +2665,175 @@ def _stable_session_fallback(body: 'dict') -> str:
     return 'wb-' + digest
 
 
-def _inject_session_key(body: 'dict', request: Request) -> None:
+def _session_epoch(session_key: str | None) -> int:
+    """当前释放轮次（0 = 还粘在原会话键上）。读不到就当 0：粘性只是优化项。"""
+    if not session_key:
+        return 0
+    try:
+        row = db.query_one('SELECT epoch FROM session_pin_state WHERE session_key=?',
+                           (session_key,))
+        return max(0, int(row['epoch'] or 0)) if row else 0
+    except Exception:  # noqa: BLE001 - 旁路表读不到不能影响转发
+        return 0
+
+
+#: `session_pin_state` 行的保留期：7 天没动过的会话行清掉。
+_SESSION_PIN_RETENTION_S = 7 * 24 * 3600
+#: 清理节流（进程级时间戳）：每小时最多扫一次表，不在每个请求上付一次全表扫描。
+_session_pin_purge_at = 0.0
+
+
+def _purge_session_pin_state(now: int | None = None) -> int:
+    """删掉保留期之外没动过的行，返回删除条数。
+
+    表里只剩两种行：**正在失败中的会话**，和**已经释放过、还没恢复的会话**
+    （成功即删）。真正的增长来源是「再也没回来过的坏会话」，这条清理是它唯一
+    的出口 —— 没有它这张表只增不减。
+    """
+    cutoff = int(now if now is not None else time.time()) - _SESSION_PIN_RETENTION_S
+    try:
+        with db.transaction() as conn:
+            cur = conn.execute('DELETE FROM session_pin_state WHERE updated_at < ?', (cutoff,))
+            return int(cur.rowcount or 0)
+    except Exception:  # noqa: BLE001 - 清理是旁路，失败不影响记账
+        logger.warning('session pin purge failed', exc_info=True)
+        return 0
+
+
+def _note_session_outcome(session_key: str | None, *, failed: bool, model: str = '') -> None:
+    """按会话键记一次结果：连续失败到阈值就 +1 epoch，任意一次成功删行。
+
+    ## 为什么是「换键」而不是「解绑」
+
+    上游没有解绑接口，`conversation_id` 是唯一由我们决定的输入；改它等于换一个
+    会话身份，下一次请求就会落到别的账号上。代价是这部分请求的 prompt cache
+    会 miss（换键前后前缀缓存不共享）。
+
+    ## 为什么落在库里而不是进程内
+
+    进程内 dict 一重启就忘，坏账号在一次发布后重新粘回来；而按 `session_key`
+    查 `request_logs` 又缺索引（`server/db.py` 里 `session_key` 只有列）。
+
+    ## 为什么是单条 SQL 自增
+
+    `failures = failures + 1` 由数据库原子累加。先 `SELECT` 再写回，在多个并发
+    请求同时失败时会丢更新（10 个并发只记到一两次），阈值就永远凑不齐。
+
+    ## 行不留死状态
+
+    成功即 `DELETE`：语义等价于 `failures=0, epoch=0`，下一次请求回到客户端
+    原键；同时不写 `failures=0` 的空行，表里只有「坏着」和「释放过」两种状态。
+    """
+    if not session_key:
+        return
+    global _session_pin_purge_at
+    now = int(time.time())
+    if now >= _session_pin_purge_at:
+        _session_pin_purge_at = now + 3600
+        _purge_session_pin_state(now)
+    try:
+        with db.transaction() as conn:
+            if not failed:
+                conn.execute('DELETE FROM session_pin_state WHERE session_key=?', (session_key,))
+                return
+            conn.execute('INSERT INTO session_pin_state(session_key,failures,epoch,updated_at) '
+                         'VALUES(?,1,0,?) ON CONFLICT(session_key) DO UPDATE SET '
+                         'failures=session_pin_state.failures+1, '
+                         'updated_at=excluded.updated_at', (session_key, now))
+            released = conn.execute(
+                'UPDATE session_pin_state SET epoch=epoch+1, failures=0, updated_at=? '
+                'WHERE session_key=? AND failures>=?',
+                (now, session_key, SESSION_FAILURE_LIMIT)).rowcount
+            if not released:
+                return
+            row = conn.execute('SELECT epoch FROM session_pin_state WHERE session_key=?',
+                               (session_key,)).fetchone()
+            epoch = int(row['epoch'] or 0) if row else 0
+    except Exception:  # noqa: BLE001 - 记账失败不能变成请求失败
+        logger.warning('session pin accounting failed session_key=%s', session_key)
+        return
+    # 只在**真的换了键**时留痕：库里默默 +1、日志里没有，等于这次释放不可追。
+    logger.warning('session pin released session_key=%s model=%s failures=%d epoch=%d',
+                   str(session_key)[:8], model or '-', SESSION_FAILURE_LIMIT, epoch)
+
+
+def _session_account_failure(terminal: str | None, state, stream: bool) -> bool:
+    """这一次失败能不能归因到**账号**（而不是调用方或用户参数）。"""
+    code = getattr(state, 'error_code', None) if state is not None else None
+    # 预算耗尽：用户自己的 max_tokens / 思考把这一轮吃满，按它换键等于按用户参数
+    # 惩罚账号（同口径见 `anthropic.py:775`）。**守卫必须在这里**：它只出现在
+    # `error_code` 上，永远不会是 `terminal_state`，写进终态清单就是死代码。
+    if code == 'output_budget_exhausted' or terminal in _NOT_ACCOUNT_FAILURE_TERMINALS:
+        return False
+    if terminal in _ACCOUNT_FAILURE_TERMINALS:
+        return True
+    # 「200 但空壳」：流已经结束、既没有可见正文也没有工具增量。只对流式判——
+    # 非流式在 `_record` 这一层没有逐增量信号（见 PR 的已知缺口）。
+    if terminal == 'completed' and stream and state is not None:
+        # 「只有思考、没有交付」与「上游什么都没给」在这一层长得一样，区别只在
+        # 有没有推理增量：推理吃满属于用户参数（同 `output_budget_exhausted`），
+        # 不记账号的账；真的一帧未发才是账号/上游的问题。
+        if getattr(state, 'saw_reasoning', False):
+            return False
+        return not (getattr(state, 'saw_visible_text', False)
+                    or getattr(state, 'saw_tool_delta', False))
+    return False
+
+
+def _inject_session_key(body: 'dict', request: Request) -> str | None:
+    """把释放轮次写进会话键，返回**注入之前**算出的记账键。
+
+    ## 顺序是硬约束
+
+    先算键（读客户端原值）→ 用这个键查 epoch → 才把 epoch 写进 body。反过来
+    写（先注入、再对 body 算摘要）记的是我们自己写进去的值，释放一次之后计数
+    就漂到新键上，「连败 3 次」永远凑不齐。所以返回值由构造保证是注入前的键，
+    调用方**不许**再对 `body` 调 `_session_key_digest`。
+
+    ## 客户端自带会话键也要能被释放
+
+    epoch>0 就覆盖成 `<源值>#e<n>`，并且写在引擎实际读的那个字段上
+    （`metadata` 优先于顶层，见 `_session_key_slot`）。客户端看不到请求侧被改成
+    了什么，上游只把它当不透明值 —— 覆盖不会破坏任何一方的语义。
+    """
     if not isinstance(body, dict):
-        return
-    if _session_key_source(body):
-        return
-    for name in _SESSION_HEADERS:
-        v = (request.headers.get(name) or '').strip()
-        if v:
-            body['conversation_id'] = v
-            return
-    # 兜底：客户端不带会话头时用 body 稳定前缀生成会话键（缓存命中关键）。
-    fallback = _stable_session_fallback(body)
-    if fallback:
-        body['conversation_id'] = fallback
+        return None
+    slot = _session_key_slot(body)
+    if slot is not None:
+        container, field = slot
+        source = _strip_epoch(container[field])
+        # ↓ 注入前的键：此时 body 还是客户端发来的原样。
+        session_key = _session_key_digest({'conversation_id': source})
+        epoch = _session_epoch(session_key)
+        if epoch:
+            container[field] = f'{source}#e{epoch}'
+            logger.warning('session pin applied session_key=%s model=%s epoch=%d',
+                           str(session_key or '')[:8], str(body.get('model') or '-'), epoch)
+    else:
+        base = ''
+        for name in _SESSION_HEADERS:
+            v = (request.headers.get(name) or '').strip()
+            if v:
+                base = v
+                break
+        if not base:
+            # 兜底：客户端不带会话头时用 body 稳定前缀生成会话键（缓存命中关键）。
+            base = _stable_session_fallback(body)
+        if not base:
+            return None
+        # ↓ 注入前的键：此时 body 里还没有 conversation_id。
+        session_key = _session_key_digest({'conversation_id': base})
+        epoch = _session_epoch(session_key)
+        body['conversation_id'] = f'{base}#e{epoch}' if epoch else base
+        if epoch:
+            # 两条分支都要留痕：释放对客户端自带的键和兜底键同样生效，
+            # 只记其中一条等于「有一半的换键在库里默默发生」。
+            logger.warning('session pin applied session_key=%s model=%s epoch=%d',
+                           str(session_key or '')[:8], str(body.get('model') or '-'), epoch)
+    state = observability.current.get()
+    if state is not None:
+        state.session_key = session_key
+    return session_key
 
 
 
@@ -2902,9 +3114,10 @@ async def _chat(request: Request, upstream_path: str):
     # 关闭抓包时 trace 为 None，后续三处调用各自立即返回。
     trace = traffic.begin(body, request, upstream_path=upstream_path)
 
-    _inject_session_key(body, request)
-    # 观测：把最终会话键的 sha256 前 16 位落库，用于验证「同会话是否固定账号」。
-    session_key = _session_key_digest(body) if isinstance(body, dict) else None
+    # 会话键：**先算键、后注入**（`_inject_session_key` 返回的就是注入前的键）。
+    # 之后再对 body 算摘要就变成「记我们自己写进去的值」，换键一次计数就漂走。
+    session_key = _inject_session_key(body, request)
+    # 观测：同一个键的 sha256 前 16 位落库，用于验证「同会话是否固定账号」。
 
     requested_model = body.get('model') if isinstance(body, dict) else None
     # model 必须是字符串：非字符串（对象/数组/数字）会让后面的 _map_model 与
