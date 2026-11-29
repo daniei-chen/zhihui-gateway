@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import os
 import subprocess
@@ -45,6 +46,7 @@ from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from server import config, db, keysvc, observability
 from server.routers import gateway
@@ -72,6 +74,13 @@ _TOOL_CALL = (b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_
 _REASONING_ONLY = (b'data: {"choices":[{"delta":{"reasoning_content":"\xe6\x83\xb3"}}]}\n\n'
                    b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
                    b'data: [DONE]\n\n')
+
+
+def _request(headers=None):
+    """最小 Starlette Request：注入只读 headers，不需要真的过 HTTP。"""
+    raw = [(str(k).lower().encode(), str(v).encode()) for k, v in (headers or {}).items()]
+    return Request({'type': 'http', 'method': 'POST', 'path': '/v1/chat/completions',
+                    'headers': raw, 'query_string': b''})
 
 
 def _responder(*, fail_times: int = 0, ok_body=None, fail_status: int = 502,
@@ -523,6 +532,43 @@ class PersistenceTests(_Fixture):
         self.assertEqual(self._pin(), {'failures': 1, 'epoch': 0})
 
 
+class SessionKeyContractTests(_Fixture):
+    """契约：注入函数的返回值是**注入前**客户端原值的摘要。
+
+    这条不靠 `_strip_epoch` 兜底 —— 它先断言注入真的发生了（body 被改写），再断言
+    返回值仍等于「注入前原样副本」的摘要。谁把返回的键换成「注入后那个值」的摘要
+    （也就是让记账键含我们自己写进去的 `#e<n>`），这条立刻红：那个键是另一个键，
+    记账会从新键的 0 开始，连败永远凑不到阈值。
+    """
+
+    def test_returned_key_is_the_pre_injection_client_value(self):
+        body = {'model': 'm', 'conversation_id': 'contract-key',
+                'messages': [{'role': 'user', 'content': 'hi'}]}
+        pristine = copy.deepcopy(body)                       # 注入前的原样副本
+        expected = gateway._session_key_digest(pristine)
+        db.execute('INSERT INTO session_pin_state(session_key,failures,epoch,updated_at) '
+                   'VALUES(?,?,?,?)', (expected, 0, 1, int(time.time())))
+        key = gateway._inject_session_key(body, _request({}))
+        self.assertEqual(body['conversation_id'], 'contract-key#e1',
+                         '注入必须真的发生，否则这条用例没打到目标路径')
+        self.assertNotEqual(body, pristine)
+        self.assertEqual(key, expected,
+                         '记账键必须是注入前客户端原值的摘要；含注入值时它就是另一个键')
+        self.assertEqual(gateway._session_key_digest(body), expected,
+                         '第二道保险：剥掉后缀之后同一会话仍落在同一行')
+
+    def test_header_derived_key_is_also_the_pre_injection_value(self):
+        """没有客户端会话键时，键同样取自注入前的输入（这里是请求头）。"""
+        body = {'model': 'm', 'messages': [{'role': 'user', 'content': 'hi'}]}
+        pristine = copy.deepcopy(body)
+        key = gateway._inject_session_key(body, _request({'x-session-id': 'contract-header'}))
+        self.assertEqual(body['conversation_id'], 'contract-header')
+        self.assertNotEqual(body, pristine)
+        self.assertEqual(key,
+                         gateway._session_key_digest({'conversation_id': 'contract-header'}),
+                         '兜底注入也必须先算键：header -> 会话键 -> 注入')
+
+
 class AccountingRuleTests(unittest.TestCase):
     """口径的直接断言：哪些终态算账号的账。"""
 
@@ -558,6 +604,16 @@ class AccountingRuleTests(unittest.TestCase):
         self.assertFalse(gateway._session_account_failure('completed', delivered, True))
         tools = self._state(tools=True)
         self.assertFalse(gateway._session_account_failure('completed', tools, True))
+
+    def test_strip_epoch_only_removes_our_own_suffix(self):
+        """三态：我们加的剥掉、没有后缀的原样、**不是我们格式的不许动**。
+
+        第三格防的是「strip 削太狠」：把客户端自己带的 `X#e` 也吃掉，等于改写
+        客户端给的会话键 —— 那会让两个不同的客户端会话撞到同一行计数上。
+        """
+        self.assertEqual(gateway._strip_epoch('X#e3'), 'X')
+        self.assertEqual(gateway._strip_epoch('X'), 'X')
+        self.assertEqual(gateway._strip_epoch('X#e'), 'X#e')
 
     def test_epoch_suffix_is_stripped_from_the_session_digest(self):
         base = gateway._session_key_digest({'conversation_id': 'abc'})
