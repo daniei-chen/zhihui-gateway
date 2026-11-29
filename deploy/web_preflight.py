@@ -50,6 +50,8 @@ SIGNATURE_NAME = 'manifest.sig'
 SHA_RE = re.compile(r'^[0-9a-f]{64}$')
 #: Next 静态导出会在 index.html 里嵌入 `<!--<buildId>-->`；用于发现「文件混装」
 BUILD_ID_COMMENT = re.compile(rb'<!--([A-Za-z0-9_-]{8,64})-->')
+#: buildId 目录名：base64url 字母表，长度 8–64
+BUILD_ID_NAME = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 
 
 def fail(code: int, message: str) -> 'NoReturn':  # noqa: F821
@@ -146,6 +148,11 @@ def check_entries(root: Path, entries: list[tuple[str, int, str]]) -> int:
 def check_build_id(root: Path) -> str:
     """buildId 自洽的**软检查**：index.html 里嵌入的 buildId 应与 `_next/` 下那个目录一致。
 
+    buildId 目录可能出现在两处：Next 的 `export` 布局把它放在 `_next/static/<buildId>/`，
+    与 `chunks`/`css`/`media` 并列（v1.6.29 的产物就是这样，老判据只扫第一层，误判成
+    0 个）；较早的产物在 `_next/<buildId>/` 与 `_next/static/<buildId>/` 各有一份。
+    所以判据是「这棵树里 buildId 唯一」，不是「它必须在第一层」。
+
     不一致意味着「HTML 与资源来自两次不同构建」——页面会 404 或行为错乱。
     只做软检查（找不到注释就跳过）：注释是 Next 当前版本的行为，不是协议。
     """
@@ -155,11 +162,18 @@ def check_build_id(root: Path) -> str:
     next_dir = root / '_next'
     if not next_dir.is_dir():
         fail(4, 'web 根目录下没有 _next/：%s' % root)
-    candidates = [d.name for d in next_dir.iterdir()
-                  if d.is_dir() and d.name != 'static' and re.match(r'^[A-Za-z0-9_-]{8,64}$', d.name)]
+    top_level = {d.name for d in next_dir.iterdir()
+                 if d.is_dir() and d.name != 'static' and BUILD_ID_NAME.match(d.name)}
+    static_dir = next_dir / 'static'
+    nested = ({d.name for d in static_dir.iterdir()
+               if d.is_dir() and BUILD_ID_NAME.match(d.name)}
+              if static_dir.is_dir() else set())
+    candidates = sorted(top_level | nested)
     if len(candidates) != 1:
-        fail(4, '_next/ 下的 buildId 目录不唯一（找到 %d 个：%s）'
-             % (len(candidates), ','.join(sorted(candidates)) or 'none'))
+        fail(4, '_next/ 下的 buildId 目录不唯一（_next/ 第一层 %d 个：%s；'
+             '_next/static/ 下一层 %d 个：%s；两处合计 %d 个，应为 1 个）'
+             % (len(top_level), ','.join(sorted(top_level)) or 'none',
+                len(nested), ','.join(sorted(nested)) or 'none', len(candidates)))
     build_id = candidates[0]
     found = BUILD_ID_COMMENT.search(index.read_bytes()[:4096])
     if found:
