@@ -33,25 +33,26 @@ from server import billingunpriced, config, db, keysvc, migrations, observabilit
 
 
 class _BillingCase(unittest.TestCase):
-    """每个用例一个临时库：这些判据都被上一段的残留行污染过。"""
+    """每个用例一个临时库 **加一个临时数据目录**：这些判据都被上一段的残留行污染过。
+
+    数据目录必须一起隔离：`_record` 落库失败时会往 `ledger-spool` 写回执，重放失败
+    就成了死信。第一版只隔离了 `DB_PATH`，于是变异跑挂时把 11 封死信写进了仓库的
+    `data/ledger-spool/dead/`（`data/` 被 .gitignore 忽略，CI 看不见，但本机随后跑
+    `test_budget_kill_closure` 会因为「存在 11 条未处置死信」整片红 —— 那不是代码
+    回归，是测试自己往共享目录里扔垃圾）。共用 `_db_fixture.isolate_database`：
+    它把 `DB_PATH` / `DATA_DIR` / `WB_LEDGER_SPOOL_DIR` 一起接管并还原。
+    """
 
     def setUp(self) -> None:
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='swo86-'))
-        self._saved = (config.DB_PATH, config.USERS_FILE)
-        if db._conn:
-            db._conn.close()
-        db._conn = None
-        config.DB_PATH = self.tmp / 'm.db'
+        from server.tests import _db_fixture
+        self.tmp = _db_fixture.isolate_database(self)
+        self._saved_users = config.USERS_FILE
         config.USERS_FILE = self.tmp / 'users.json'
-        db.connect()
+        self.addCleanup(self._restore_users_file)
         self.now = int(time.time())
 
-    def tearDown(self) -> None:
-        if db._conn:
-            db._conn.close()
-        db._conn = None
-        config.DB_PATH, config.USERS_FILE = self._saved
-        shutil.rmtree(self.tmp, ignore_errors=True)
+    def _restore_users_file(self) -> None:
+        config.USERS_FILE = self._saved_users
 
     # ── 夹具 ────────────────────────────────────────────────────────────
     def _key(self):
