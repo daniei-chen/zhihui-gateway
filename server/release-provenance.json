@@ -1,5 +1,5 @@
 {
-  "base_commit": "a29fdb2a5c2b866bc6fae81e041904cf2330a69a",
+  "base_commit": "9408861c7274e6eddc42c67c977fb142d93a9c87",
   "base_release": "v1.6.27",
   "candidate_only": true,
   "database_rollback": false,
@@ -104,7 +104,7 @@
     "docs/images/readme/button-release-v1.2.24.svg": "efe9d0bc711b048cde188995d292600695bb77c962016fed094a33fa413f395f",
     "docs/images/readme/button-release-v1.2.25.svg": "d81ccaaffac1d8edc6118a4354221271dd4f3eaad0b91bee5637700f6b7b42a4",
     "docs/images/readme/manifest.json": "0ed8ec78d72d83001955d5f7220871a68db83e680ec10e4b51c796fd7d59fd0b",
-    "docs/protected-customizations.json": "d01c1c55e82df26a82fe5445ab5052e92ae417c113e553f50e300bbe990cf2e8",
+    "docs/protected-customizations.json": "d04bf61c74ca492826c7d455c70fa2f4011ec88affaa26c3d63e3dd2d377046d",
     "docs/release-signing.md": "5738b141e5f7c2abba215e3df64e0f366c7e05f88a72b33bdd2431e404e5af36",
     "ops/container-maintenance/maintenance.py": "1e779cd8772ebd2a91ac6f4cb23a4dacb0399a8729c2a3415faca6feeab41d70",
     "ops/writer-guard/host-files.json": "a78c854a5a3307860b5b6f94d9cb5c48097025c1cbeb6f4922fee783509b8a7c",
