@@ -647,6 +647,14 @@
       "minimum": 0,
       "unit": "concurrent_or_pending"
     },
+    "WB_BILLING_UNPRICED": {
+      "type": "string",
+      "sensitive": false,
+      "default": "record",
+      "choices": ["record", "reject"],
+      "description": "SWO-86: what happens when a platform declares billing='upstream_credit' but the supplier returns no positive credit. record (default) marks request_logs.billing_unpriced and raises an alert that names the model; reject refuses models already known to be unpriced. The default must stay record: rejecting by default turns every model the supplier catalogue has not priced yet into a 400.",
+      "consumers": ["server/billingunpriced.py (configured_mode)"]
+    },
     "WB_BUDGET_REVIEW_DEADLINE_DAYS": {
       "type": "integer",
       "sensitive": false,

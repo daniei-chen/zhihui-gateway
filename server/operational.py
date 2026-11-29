@@ -858,6 +858,37 @@ def budget_unknown_inflow_alert(summary: dict) -> tuple[bool, str]:
     return new_24h > BUDGET_INFLOW_LIMIT, detail
 
 
+def billing_unpriced_alert(summary: dict) -> tuple[bool, str]:
+    """`billing_unpriced`：上游该收钱，这一笔却成交 0（SWO-86 / A1）。
+
+    ## 判据
+
+    `summary['count'] > 0` —— 窗口内只要有一笔「平台声明按上游 credit 计费、却没有
+    拿到正数 credit」的成交就报。阈值取 1 而不是像积压告警那样取规模，理由不同：
+    积压告警要防「告警长期 firing」，而这条描述的是一个**缺陷**（漏收），一次就
+    说明目录或上游 usage 有问题；窗口（默认 15 分钟）保证补完价、上游回 credit 之后
+    它自己会灭。
+
+    ## 文本必须带模型名
+
+    没有模型名的告警等于没告警 —— 运维不知道去补哪一行价。所以 `detail` 里固定列出
+    `模型名×次数`（最多 5 个），并指向 `request_logs.billing_unpriced` 与健康端点。
+    """
+    count = int(summary.get('count', 0) or 0)
+    models = summary.get('models') or []
+    window = int(summary.get('window_seconds', 0) or 0)
+    listed = ', '.join('%s×%d' % (item.get('model'), int(item.get('count', 0) or 0))
+                       for item in models[:5]) or 'none'
+    detail = ('%d request(s) billed 0 while the platform should charge upstream credit, '
+              'in the last %d seconds; models: %s. '
+              'Evidence: request_logs.billing_unpriced=1 (GET /api/health/alerts '
+              'unpriced block). Add a price for these models or fix the supplier usage '
+              'field; WB_BILLING_UNPRICED=reject refuses models already known to be '
+              'unpriced (opt-in, not the default).'
+              % (count, window, listed))
+    return count > 0, detail
+
+
 def replay_ledger_receipts(now: int) -> dict:
     """U01：重放一批完成回执，并推进「账本写入健康」的恢复状态机。
 
@@ -1017,6 +1048,10 @@ def _monitor_tick(now, failures, next_reconcile, next_replay):
         # 新增速率单独一条：积压里大部分是历史集中事件，会把「今天又出一批」盖住。
         _active_in, _detail_in = budget_unknown_inflow_alert(_summary or {})
         transition('budget_unknown_inflow', _active_in, _detail_in)
+        # SWO-86（A1）：判定说「有价」而成交是 0 —— 这一条必须告警，且文本带模型名。
+        from .billingunpriced import recent as _unpriced_recent
+        _active_up, _detail_up = billing_unpriced_alert(_unpriced_recent())
+        transition('billing_unpriced', _active_up, _detail_up)
         row=db.query_one("SELECT count(*) n,sum(CASE WHEN terminal_state IN ('upstream_error','transport_error','protocol_incomplete','application_error','interrupted') THEN 1 ELSE 0 END) failed FROM request_outcomes WHERE protocol!='http' AND ts>=? AND terminal_state!='rejected'",(now-300,))
         # 判据与文案集中在 `model_completion_alert`：比例要满足，绝对失败数也要满足。
         _active, _detail = model_completion_alert(row['n'], row['failed'])

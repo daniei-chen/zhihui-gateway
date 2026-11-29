@@ -30,6 +30,10 @@ class PlatformSpec:
     qr_self_driven: bool = False   # 扫码由独立扫码页驱动，台账不重复 poll
     stats_scope: bool = False      # 进「按密钥用量」统计分支
     billing: str = 'none'          # `upstream_credit` = usage 自带 credit；`none` 不计费
+    # SWO-86：平台声明「按上游 credit 计费」却拿不到 credit 时怎么处置。
+    # `''` = 跟随进程级默认（`WB_BILLING_UNPRICED`，默认 `record`）；`record` 记标记
+    # + 告警；`reject` 才是拒单（显式 opt-in，只拒**已知**无价的模型）。
+    billing_unpriced: str = ''
     display: str = ''              # 展示名（文案用，不参与判定）
 
 

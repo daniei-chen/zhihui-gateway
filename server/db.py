@@ -1339,6 +1339,55 @@ def add_audit_log(actor: str, action: str, target: str = '',
     ledger.admin(actor, action, _clean(target, 128), request_id=state.request_id if state else None)
 
 
+def unpriced_recent(window_seconds: int = 900, *, platform: str | None = None,
+                    limit: int = 10) -> dict:
+    """最近 *window_seconds* 内「该收钱却成交 0」的成交汇总（SWO-86）。
+
+    返回值是**健康端点与告警共用的唯一读数**：告警文本里的模型名、端点里的
+    `models` 必须来自同一份查询，否则两边会各说各话（一个说 X、一个说 Y）。
+    模型名**必须**带上：没有模型名的告警等于没告警，运维不知道去补哪一行价。
+    """
+    window = max(1, int(window_seconds))
+    cutoff = int(time.time()) - window
+    clause = ' AND coalesce(actual_platform, platform)=?' if platform else ''
+    args = (cutoff, platform) if platform else (cutoff,)
+    rows = query(
+        "SELECT coalesce(nullif(mapped_model,''), model) AS name,"
+        " count(*) AS n, max(ts) AS last_ts,"
+        " sum(CASE WHEN credit IS NULL THEN 1 ELSE 0 END) AS missing_credit"
+        " FROM request_logs WHERE billing_unpriced=1 AND ts>=?" + clause +
+        " GROUP BY name ORDER BY n DESC, last_ts DESC LIMIT ?",
+        (*args, max(1, int(limit))))
+    total = query_one("SELECT count(*) AS n FROM request_logs WHERE billing_unpriced=1"
+                      " AND ts>=?" + clause, args)
+    return {
+        'window_seconds': window,
+        'count': int(total['n'] if total else 0),
+        'models': [{'model': row['name'], 'count': int(row['n'] or 0),
+                    'last_ts': int(row['last_ts'] or 0),
+                    'missing_credit': int(row['missing_credit'] or 0)} for row in rows],
+    }
+
+
+def model_was_unpriced(model: str, *, platform: str | None = None,
+                       window_seconds: int = 900) -> bool:
+    """该模型在窗口内是否出现过无价成交（`reject` 模式的判据，SWO-86）。
+
+    只回答「有没有」，用 `LIMIT 1`；不要为了布尔问题去聚合。
+    """
+    if not model:
+        return False
+    cutoff = int(time.time()) - max(1, int(window_seconds))
+    clause = ' AND coalesce(actual_platform, platform)=?' if platform else ''
+    args = [cutoff, model, model]
+    if platform:
+        args.append(platform)
+    row = query_one(
+        "SELECT 1 FROM request_logs WHERE billing_unpriced=1 AND ts>=?"
+        " AND (model=? OR mapped_model=?)" + clause + " LIMIT 1", tuple(args))
+    return row is not None
+
+
 def list_audit_logs(limit: int = 200, offset: int = 0) -> list[dict]:
     rows = query(
         'SELECT * FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?',
@@ -1473,7 +1522,11 @@ def add_request_log(**fields: object) -> int:
              # RV01：调用方关联 ID（X-Request-ID，校验过）。可空：NULL = 未提供/不合法，
              # 且**绝不**用服务端 request_id 回填。它不是主键，只用于跨系统相关性。
              'client_request_id',
-             'effort','channel','session_key','compatibility_version','compatibility_rules')
+             'effort','channel','session_key','compatibility_version','compatibility_rules',
+             # SWO-86：这一笔「平台声明按上游 credit 计费，却没有拿到正数 credit」。
+             # 0/1，NULL 不会出现（老行由迁移回填 0）。**故意不复用 usage_source**：
+             # 那一列描述「上游给没给 usage」，这一列描述「该收钱却没给金额」。
+             'billing_unpriced')
     if not fields.get('platform'):
         try:
             from .routers import gateway as _gw

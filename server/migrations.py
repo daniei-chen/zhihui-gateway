@@ -65,7 +65,7 @@ logger = logging.getLogger(__name__)
 #: v90 是收缩步骤：执行后 `usage_daily.credit` / `usage_hourly.credit` 会被删除，
 #: 而当前代码仍在读写这两列（`db.bump_usage`、`ledger` 的对账逻辑），所以本代码
 #: 支持 v9（含已审计 v8→v7 读者兼容认证）。等读路径全部切到 `credit_units` 后再把它提到 90。
-CODE_SCHEMA_VERSION = 9
+CODE_SCHEMA_VERSION = 10
 
 #: baseline 必须存在的表（顺序无关）。缺任何一张说明这不是 Manager 主库，
 #: 宁可拒绝启动也不要往一个陌生库里写版本号。
@@ -323,6 +323,22 @@ def _contract_units_only(conn: sqlite3.Connection) -> None:
             conn.execute(f'ALTER TABLE {table} DROP COLUMN credit')
 
 
+def _billing_unpriced(conn: sqlite3.Connection) -> None:
+    """SWO-86（A1）：把「该按上游 credit 计费、这一笔却没有 credit」落成显式标记。
+
+    * 只加一列 `request_logs.billing_unpriced INTEGER NOT NULL DEFAULT 0`：
+      纯增量，**不删除、不改写任何既有列**（`provider` 侧行为字节不变）。
+    * 历史行默认 0 = 「不是无价成交」：**不回填猜测**。要判断历史，按当时的
+      `credit IS NULL` 重新聚合即可，但那是查询，不是把猜测写进证据。
+    * 不回填也就意味着：升级后 `billing_unpriced` 只描述升级之后的成交，这一点
+      必须写进文档，否则有人会把它当成全量统计。
+    """
+    columns = schemaver.columns_of(conn, 'request_logs')
+    if 'billing_unpriced' not in columns:
+        conn.execute('ALTER TABLE request_logs ADD COLUMN billing_unpriced INTEGER '
+                     'NOT NULL DEFAULT 0')
+
+
 def _instance_reader_compatibility(conn: sqlite3.Connection) -> None:
     """v9: certify the exact v8 additive schema for the unmodified v7 reader."""
     from . import schema_compat
@@ -352,6 +368,12 @@ MANAGER_STEPS: tuple[Step, ...] = (
     Step(version=9, name='instance_reader_compatibility', phase=EXPAND,
          run=_instance_reader_compatibility, required_reader=7,
          detail='Audited v8 additive lease layout is compatible with v7; no data restore or user_version rewind'),
+    Step(version=10, name='billing_unpriced', phase=EXPAND, run=_billing_unpriced,
+         # required_reader=9：新列是纯增量且带默认值，v9 读者读写既有列完全不受影响，
+         # 所以不抬高读者下限 —— 抬高会让滚动发布期间的旧实例拒绝启动。
+         required_reader=9,
+         detail='SWO-86: request_logs.billing_unpriced marks billed-at-zero rows; additive, '
+                'no backfill of historical rows'),
     Step(version=90, name='contract_units_only', phase=CONTRACT, run=_contract_units_only,
          contract_check=_contract_check_units_only,
          detail='候选收缩：units 列全量就位后删除 REAL credit（需人工批准）'),
