@@ -13,10 +13,11 @@
  * 表单抽在 UpstreamFormDialog（账号页的「添加分组」用同一个）——这里的账号目录
  * 字段就是账号页分组的落点所在，两处必须是一份实现。
  */
-import {useCallback, useEffect, useState} from 'react';
+import {useState} from 'react';
 
 import {errText, upstreamsApi} from '@/lib/api';
 import {useAuth} from '@/lib/auth-context';
+import {useAsyncAll} from '@/lib/use-async-data';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
 import type {UpstreamEndpoint} from '@/lib/types';
@@ -24,35 +25,20 @@ import {Badge} from '@/components/ui/badge';
 import {Button} from '@/components/ui/button';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
+import {LoadError} from '@/components/common/states/LoadError';
 
 export function UpstreamEndpoints() {
   const t = useT();
   // 这些操作后端要求会话管理员：对 viewer 显示出来只会得到 403。
-  const {isAdmin} = useAuth();
-  const [items, setItems] = useState<UpstreamEndpoint[]>([]);
-  const [loading, setLoading] = useState(true);
+  const {isAdmin, me} = useAuth();
+  const read = useAsyncAll({list: upstreamsApi.list}, [me?.username, me?.role]);
+  const items = read.values.list?.items ?? [];
+  const loading = read.isInitialLoading || read.isRefreshing;
+  const load = read.reload;
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<UpstreamEndpoint | null>(null);
   const [busy, setBusy] = useState(false);
   const [probing, setProbing] = useState<number | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const r = await upstreamsApi.list();
-      setItems(r.items || []);
-      return true;
-    } catch (e) {
-      notify.err(errText(e));
-      return false;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   function openCreate() {
     setEditing(null);
@@ -107,9 +93,10 @@ export function UpstreamEndpoints() {
         )}
       </div>
 
+      {'list' in read.errors && !loading && <LoadError variant="inline" onRetry={load} />}
       {loading ? (
         <p className="text-xs text-muted-foreground">{t('common.loading')}</p>
-      ) : (
+      ) : read.isInitialFailed ? null : (
         <div className="space-y-2">
           {items.map((item) => (
             <div

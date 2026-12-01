@@ -70,10 +70,7 @@ class ManifestIdentityTest(unittest.TestCase):
         如果哪天门禁改成不再校验 `release_id`，这条会失败——那时本修复可以
         连同它的注释一起去掉，而不是留一条没人需要的行为。
         """
-        from pathlib import Path
-        guard = Path('/opt/zhihui-release/writer-guard/state_guard.py')
-        if not guard.is_file():
-            self.skipTest('writer-guard 只存在于发布主机')
+        guard = ROOT / 'ops' / 'writer-guard' / 'state_guard.py'
         text = guard.read_text(encoding='utf-8')
         self.assertIn("value['release_id'] != root.name", text)
 

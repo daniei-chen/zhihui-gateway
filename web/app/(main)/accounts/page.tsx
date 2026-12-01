@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
   Gift,
   Zap,
@@ -117,7 +117,7 @@ const groupOf = (a: Account) => availabilityGroup(availabilityOf(a));
 export default function AccountsPage() {
   const {loading, me} = useAuth();
   if (loading || !me) return null;
-  return <FullAccountsPage />;
+  return <FullAccountsPage key={JSON.stringify([me.username, me.role])} />;
 }
 
 function FullAccountsPage() {
@@ -133,7 +133,7 @@ function FullAccountsPage() {
   // 权重弹窗的目标账号（issue #187）：与备注分开两个弹窗 —— 备注存本端库，
   // 权重写上游账号文件，混在一起容易让人以为「改了不用重启」。
   const [weightTarget, setWeightTarget] = useState<Account | null>(null);
-  const [coolingTarget, setCoolingTarget] = useState<Account | null>(null);
+  const [coolingTarget, setCoolingTarget] = useState<{account: Account; observedAt: number} | null>(null);
   // 活动任务（单账号执行成长任务）的目标账号；null = 对话框关闭
   const [taskTarget, setTaskTarget] = useState<Account | null>(null);
   const [busyFile, setBusyFile] = useState<string | null>(null);
@@ -178,6 +178,15 @@ function FullAccountsPage() {
   const creditScope = useRef(0);
   const creditRead = useRef(0);
   const manualCreditRead = useRef<number | null>(null);
+  const [creditOwner, setCreditOwner] = useState({groupId, isAdmin});
+  if (creditOwner.groupId !== groupId || creditOwner.isAdmin !== isAdmin) {
+    setCreditOwner({groupId, isAdmin});
+    setLiveCredits({});
+    setCreditsMeta({});
+    setCreditsFailed(false);
+    setCreditsBusy(false);
+    setBusyFile(null);
+  }
 
   /**
    * 账号池 = 这一页的**主数据**，单独一个 hook。
@@ -248,7 +257,7 @@ function FullAccountsPage() {
 
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
-  useEffect(() => {
+  useLayoutEffect(() => {
     let alive = true;
     creditScope.current += 1;
     const request = ++creditRead.current;
@@ -258,13 +267,6 @@ function FullAccountsPage() {
       creditScope.current += 1;
       creditRead.current += 1;
     };
-    // 换分组就换了一套账号，上一组的实时积分/缓存元信息不再适用，先清掉；
-    // 否则同一个 uid 在两组的账目会串味。
-    setLiveCredits({});
-    setCreditsMeta({});
-    setCreditsFailed(false);
-    setCreditsBusy(false);
-    setBusyFile(null);
     manualCreditRead.current = null;
     // Refreshing may contact the upstream and is an administrator action.
     // Read-only viewers retain the account/status snapshot without issuing it.
@@ -1143,7 +1145,7 @@ function FullAccountsPage() {
             }
             title={a.cooling ? t('accounts.adjustCooling') : t('accounts.forceCooling')}
             disabled={busy}
-            onClick={() => setCoolingTarget(a)}
+            onClick={() => setCoolingTarget({account: a, observedAt: Date.now()})}
           >
             <Snowflake className="h-3.5 w-3.5" />
           </Button>
@@ -1727,7 +1729,8 @@ function FullAccountsPage() {
         upstreamId={groupId}
       />
       <AccountCoolingDialog
-        account={coolingTarget}
+        account={coolingTarget?.account ?? null}
+        observedAt={coolingTarget?.observedAt ?? null}
         open={coolingTarget !== null}
         onOpenChange={(open) => { if (!open) setCoolingTarget(null); }}
         onSuccess={reloadAll}

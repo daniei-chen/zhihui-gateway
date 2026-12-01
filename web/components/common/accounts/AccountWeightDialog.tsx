@@ -1,9 +1,9 @@
 'use client';
 
-import {useEffect, useState} from 'react';
+import {useDialogForm} from '@/lib/use-dialog-form';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
-import {accountApi, errText} from '@/lib/api';
+import {accountApi} from '@/lib/api';
 import type {Account} from '@/lib/types';
 import {Button} from '@/components/ui/button';
 import {
@@ -46,36 +46,31 @@ export function AccountWeightDialog({
   upstreamId?: number | null;
 }) {
   const t = useT();
-  const [value, setValue] = useState('1');
-  const [busy, setBusy] = useState(false);
-
-  // 每次打开都以该账号的**当前值**为初值：否则会拿着上一个账号的权重去编辑，
-  // 一保存就把设置写串（与备注同一类串号隐患）。
-  useEffect(() => {
-    if (open) {
+  const {form: value, setForm: setValue, busy, disabled, run} = useDialogForm({
+    open: open && !!account, target: JSON.stringify([account?.file, upstreamId ?? null]),
+    initial: () => {
       const w = Number(account?.weight || 0);
-      setValue(w > 0 ? String(w) : '1');
-      setBusy(false);
-    }
-  }, [open, account?.file, account?.weight]);
+      return w > 0 ? String(w) : '1';
+    },
+  });
 
   async function save() {
-    if (!account || busy) return;
-    const raw = value.trim();
-    // 空 / 1 = 恢复默认：写 0 让后端把这个键删掉，而不是往文件里塞 weight: 1。
-    const weight = raw === '' ? 0 : Number(raw);
-    if (!Number.isFinite(weight)) {
-      notify.err(t('accounts.weightInvalid'));
-      return;
-    }
-    if (weight !== 0 && weight !== 1 && (weight < 0.1 || weight > 100)) {
-      notify.err(t('accounts.weightInvalid'));
-      return;
-    }
-    setBusy(true);
-    try {
+    await run(async current => {
+      if (!account) return;
+      const raw = value.trim();
+      // 空 / 1 = 恢复默认：写 0 让后端把这个键删掉，而不是往文件里塞 weight: 1。
+      const weight = raw === '' ? 0 : Number(raw);
+      if (!Number.isFinite(weight)) {
+        notify.err(t('accounts.weightInvalid'));
+        return;
+      }
+      if (weight !== 0 && weight !== 1 && (weight < 0.1 || weight > 100)) {
+        notify.err(t('accounts.weightInvalid'));
+        return;
+      }
       const r = await accountApi.setWeight(
         account.file, weight === 1 ? 0 : weight, upstreamId);
+      if (!current()) return;
       (r.weight > 0 ? notify.ok : notify.info)(
         r.weight > 0
           ? t('accounts.weightSaved', {weight: String(r.weight)})
@@ -83,11 +78,7 @@ export function AccountWeightDialog({
       );
       onOpenChange(false);
       onSaved();
-    } catch (e) {
-      notify.err(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (
@@ -103,6 +94,7 @@ export function AccountWeightDialog({
           <div className="space-y-2 px-6 pb-2">
             <Input
               value={value}
+              disabled={disabled}
               onChange={(e) => setValue(e.target.value)}
               inputMode="decimal"
               placeholder="1"
@@ -119,9 +111,9 @@ export function AccountWeightDialog({
         </DialogBody>
         <DialogFooter>
           <Button variant="outline" className="rounded-full" onClick={() => onOpenChange(false)}>
-            {t('common.cancel')}
+            {t(busy ? 'common.close' : 'common.cancel')}
           </Button>
-          <Button className="rounded-full" onClick={save} disabled={busy}>
+          <Button className="rounded-full" onClick={save} disabled={disabled}>
             {t('common.save')}
           </Button>
         </DialogFooter>

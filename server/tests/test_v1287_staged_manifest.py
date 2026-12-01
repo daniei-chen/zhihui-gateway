@@ -72,23 +72,30 @@ class ManifestGeneratorTests(unittest.TestCase):
 
     def test_hashes_come_from_git_not_disk(self):
         """关键：拿一个与磁盘内容不同的 ref，算出来的必须是 ref 的内容。"""
-        # 这条要历史 tag。actions/checkout 默认 fetch-depth: 1 且不拉 tag，
-        # 浅克隆里 v1.2.85 不存在，会让整条门禁红在一个与代码无关的环境差异上。
-        # workflow 侧已补 fetch-depth: 0 + fetch-tags: true；这里再兜一层。
-        probe = subprocess.run(['git', 'rev-parse', '--verify', '--quiet', 'v1.2.85^{commit}'],
-                               cwd=ROOT, capture_output=True)
-        if probe.returncode != 0:
-            self.skipTest('浅克隆没有 v1.2.85 标签（需要 fetch-depth: 0 且 fetch-tags: true）')
-        out = self.tmp / 'expected.txt'
-        # v1.2.85 的 VERSION 与当前 HEAD 不同
-        result = _run_maker(ROOT, 'v1.2.85^{commit}', out, ['VERSION'])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        old_hash = out.read_text(encoding='utf-8').split()[0]
+        repo = self.tmp / 'repo'
+        repo.mkdir()
+        def git(*args):
+            subprocess.run(['git', '-c', 'user.name=Manifest test',
+                            '-c', 'user.email=manifest@example.invalid',
+                            '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false',
+                            '-c', 'core.hooksPath=.no-hooks', *args],
+                           cwd=repo, check=True, capture_output=True)
 
-        out2 = self.tmp / 'expected2.txt'
-        _run_maker(ROOT, 'HEAD', out2, ['VERSION'])
-        new_hash = out2.read_text(encoding='utf-8').split()[0]
-        self.assertNotEqual(old_hash, new_hash, '两个版本的 VERSION 不该同哈希')
+        git('init', '--quiet', '--template=')
+        version = repo / 'VERSION'
+        old, head, dirty = b'1.2.85\n', b'1.2.87\n', b'locally edited\n'
+        for content in (old, head):
+            version.write_bytes(content)
+            git('add', 'VERSION')
+            git('commit', '--quiet', '-m', 'manifest fixture')
+        version.write_bytes(dirty)
+        for ref, content in [('HEAD^', old), ('HEAD', head)]:
+            with self.subTest(ref=ref):
+                out = self.tmp / 'expected.txt'
+                result = _run_maker(repo, ref, out, ['VERSION'])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                digest = hashlib.sha256(content).hexdigest()
+                self.assertEqual(out.read_text(encoding='utf-8'), f'{digest}  VERSION\n')
 
     def test_missing_path_fails_loudly(self):
         out = self.tmp / 'expected.txt'

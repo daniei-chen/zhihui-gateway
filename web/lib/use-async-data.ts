@@ -1,10 +1,17 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useLayoutEffect, useRef, useState} from 'react';
 import {asyncFlags, depMode, shareJson, splitSettled, type DepPrints, type FetchMode} from '@/lib/async-state';
 
 /** 字段名 → 取数函数 */
 export type AsyncFetchers<T> = {[K in keyof T]: () => Promise<T[K]>};
+
+interface ReadSnapshot<T> {
+  scope: DepPrints;
+  values: Partial<T>;
+  errors: Partial<Record<keyof T, unknown>>;
+  pending: boolean;
+}
 
 export interface AsyncAllState<T> {
   /**
@@ -63,9 +70,24 @@ export function useAsyncAll<T extends Record<string, unknown>>(
   options: {enabled?: boolean; progressive?: boolean} = {},
 ): AsyncAllState<T> {
   const enabled = options.enabled !== false;
-  const [values, setValues] = useState<Partial<T>>({});
-  const [errors, setErrors] = useState<Partial<Record<keyof T, unknown>>>({});
-  const [pending, setPending] = useState(true);
+  const depsKey = JSON.stringify(deps);
+  const refreshKey = JSON.stringify(refreshDeps);
+  const [snapshot, setSnapshot] = useState<ReadSnapshot<T>>(() => ({
+    scope: {context: depsKey, query: refreshKey}, values: {}, errors: {}, pending: true,
+  }));
+  let view = snapshot;
+  const contextChanged = snapshot.scope.context !== depsKey;
+  if (contextChanged || snapshot.scope.query !== refreshKey) {
+    // The old data must disappear in the same render as its old context.
+    view = {
+      scope: {context: depsKey, query: refreshKey},
+      values: contextChanged ? {} : snapshot.values,
+      errors: contextChanged ? {} : snapshot.errors,
+      pending: true,
+    };
+    setSnapshot(view);
+  }
+  const {scope, values, errors, pending} = view;
 
   /**
    * 请求序号：只让**最新一次**发起的请求写状态。
@@ -84,23 +106,24 @@ export function useAsyncAll<T extends Record<string, unknown>>(
    * 用 ref 取最新的一份，`run` 才能保持稳定。同 lib/use-heartbeat.ts 的做法。
    */
   const ref = useRef(fetchers);
-  ref.current = fetchers;
   const enabledRef = useRef(enabled);
-  enabledRef.current = enabled;
   const progressiveRef = useRef(options.progressive === true);
-  progressiveRef.current = options.progressive === true;
+  const scopeRef = useRef(scope);
+  useLayoutEffect(() => {
+    ref.current = fetchers;
+    enabledRef.current = enabled;
+    progressiveRef.current = options.progressive === true;
+    scopeRef.current = scope;
+  }, [fetchers, enabled, options.progressive, scope]);
 
-  const run = useCallback((mode: FetchMode, background = false): Promise<boolean> => {
-    if (!enabledRef.current) return Promise.resolve(true);
-    if (background && active.current?.sequence === seq.current) return active.current.promise;
+  const fetchSnapshot = useCallback((mode: FetchMode): Promise<boolean> => {
     const mine = ++seq.current;
-    if (mode === 'initial') {
-      // deps 变了 = 换了一个数据上下文。旧数据**必须**清掉：留着比空着更糟
-      // ——界面各处（标题、卡片提示）已经按新上下文说话了，数字却还是旧的。
-      setValues({});
-      setErrors({});
-    }
-    setPending(true);
+    const owner = scopeRef.current;
+    const publish = (update: (previous: ReadSnapshot<T>) => ReadSnapshot<T>) => {
+      if (mine === seq.current) {
+        setSnapshot(previous => previous.scope === owner ? update(previous) : previous);
+      }
+    };
 
     const keys = Object.keys(ref.current) as (keyof T)[];
     // Publish each field as it settles; billing or a slow pool cannot hold the
@@ -108,17 +131,14 @@ export function useAsyncAll<T extends Record<string, unknown>>(
     const currentFetchers = ref.current;
     const progressive = progressiveRef.current;
     const results = keys.map((key) => Promise.resolve().then(currentFetchers[key]).then(value => {
-      if (mine === seq.current && progressive) {
-        setValues(previous => shareJson(previous, {...previous, [key]: value}));
-        setErrors(previous => {
-          const next = {...previous};
-          delete next[key];
-          return next;
-        });
-      }
+      if (progressive) publish(previous => {
+        const errors = {...previous.errors};
+        delete errors[key];
+        return {...previous, errors, values: shareJson(previous.values, {...previous.values, [key]: value})};
+      });
       return {status: 'fulfilled' as const, value};
     }, error => {
-      if (mine === seq.current && progressive) setErrors(previous => ({...previous, [key]: error}));
+      if (progressive) publish(previous => ({...previous, errors: {...previous.errors, [key]: error}}));
       return {status: 'rejected' as const, reason: error};
     }));
     const promise = Promise.all(results).then((settled) => {
@@ -128,11 +148,13 @@ export function useAsyncAll<T extends Record<string, unknown>>(
       if (mine !== seq.current) return true;
 
       const fresh = splitSettled(keys as string[], settled);
-      if (!progressive) {
-        setValues(previous => (mode === 'initial' ? fresh.values : shareJson(previous, {...previous, ...fresh.values})) as Partial<T>);
-        setErrors(fresh.errors as Partial<Record<keyof T, unknown>>);
-      }
-      setPending(false);
+      publish(previous => {
+        if (progressive) return {...previous, pending: false};
+        const values = mode === 'initial' ? fresh.values
+          : shareJson(previous.values, {...previous.values, ...fresh.values});
+        return {...previous, values: values as Partial<T>,
+          errors: fresh.errors as Partial<Record<keyof T, unknown>>, pending: false};
+      });
       // 只要还有字段没取到就算「没全部成功」。调用方据此决定要不要提示用户。
       return Object.keys(fresh.errors).length === 0;
     }).finally(() => {
@@ -141,12 +163,6 @@ export function useAsyncAll<T extends Record<string, unknown>>(
     active.current = {sequence: mine, promise};
     return promise;
   }, []);
-
-  // deps 是调用方写的数组字面量，每帧都是新引用，直接当依赖会让首屏请求每帧重发；
-  // 序列化成字符串才能比出「真的变了」。（依赖写成 depsKey 而不是 deps：后者每帧
-  // 都是新数组，effect 会每帧重跑，首屏请求也就每帧重发一次。）
-  const depsKey = JSON.stringify(deps);
-  const refreshKey = JSON.stringify(refreshDeps);
 
   /**
    * 上一次的依赖指纹。`context` 初值取 null，于是首屏一定算出 'initial'——
@@ -159,19 +175,19 @@ export function useAsyncAll<T extends Record<string, unknown>>(
   const prints = useRef<DepPrints>({context: null, query: refreshKey});
   const interrupted = useRef(false);
 
-  useEffect(() => () => {
+  useLayoutEffect(() => () => {
     // Invalidate unmounted scopes, including React Strict Mode's effect replay.
+    enabledRef.current = false;
     seq.current += 1;
     active.current = null;
     prints.current.context = null;
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!enabled) {
       interrupted.current ||= active.current !== null;
       seq.current += 1;
       active.current = null;
-      setPending(false);
       return;
     }
     const next: DepPrints = {context: depsKey, query: refreshKey};
@@ -182,16 +198,24 @@ export function useAsyncAll<T extends Record<string, unknown>>(
     prints.current = next;
     // 首屏这次不需要知道成败（成败已由 isInitialLoading / isInitialFailed 表达），
     // 显式 void 掉，表明不是漏写了 await。
-    if (mode) void run(mode);
-  }, [depsKey, refreshKey, enabled, run]);
+    if (mode) void fetchSnapshot(mode);
+  }, [depsKey, refreshKey, enabled, fetchSnapshot]);
 
-  const reload = useCallback(() => run('refresh'), [run]);
-  const refresh = useCallback(() => run('refresh', true), [run]);
+  const run = useCallback((background: boolean) => {
+    if (!enabledRef.current) return Promise.resolve(true);
+    if (background && active.current?.sequence === seq.current) return active.current.promise;
+    const owner = scopeRef.current;
+    setSnapshot(previous => previous.scope === owner && !previous.pending
+      ? {...previous, pending: true} : previous);
+    return fetchSnapshot('refresh');
+  }, [fetchSnapshot]);
+  const reload = useCallback(() => run(false), [run]);
+  const refresh = useCallback(() => run(true), [run]);
 
   return {
     values,
     errors,
-    ...asyncFlags(values, errors, pending),
+    ...asyncFlags(values, errors, enabled && pending),
     reload,
     refresh,
   };

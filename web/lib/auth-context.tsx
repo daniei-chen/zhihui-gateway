@@ -1,8 +1,7 @@
 'use client';
 
 import {createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode} from 'react';
-import {authApi, systemApi} from '@/lib/api';
-import {BASE_PATH} from '@/lib/base-path';
+import {authApi, redirectToLogin, systemApi} from '@/lib/api';
 import {useHydrated} from '@/lib/use-hydrated';
 import type {Me, OriginCheck, Role} from '@/lib/types';
 
@@ -52,11 +51,11 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({children}: {children: ReactNode}) {
-  const [me, setMe] = useState<Me | null>(null);
+  // useAuth supplies a stable server snapshot until each consumer hydrates.
+  const [me, setMe] = useState<Me | null>(readCachedMe);
   const [origin, setOrigin] = useState<OriginCheck | null>(null);
   // Cached display identity is not proof of an authenticated server session.
   const [loading, setLoading] = useState(true);
-  const hydrated = useRef(false);
   const sequence = useRef(0);
   const pendingRead = useRef<{controller: AbortController; promise: Promise<void>} | null>(null);
 
@@ -135,23 +134,13 @@ export function AuthProvider({children}: {children: ReactNode}) {
     setMe(null);
     setOrigin(null);
     writeCachedMe(null);
-    // 裸跳转不走 next/router，basePath 不会自动生效，必须显式拼上
-    if (typeof window !== 'undefined') window.location.href = `${BASE_PATH}/login`;
+    // Drop the authenticated document and its router cache after logout.
+    redirectToLogin();
   }, [invalidateRead]);
 
   useEffect(() => {
-    if (hydrated.current) return;
-    hydrated.current = true;
-    // 先用缓存立即还原界面，再后台校验一次
-    const cached = readCachedMe();
-    if (cached) {
-      setMe(cached);
-    }
     void refresh();
-    return () => {
-      invalidateRead();
-      hydrated.current = false;
-    };
+    return invalidateRead;
   }, [refresh, invalidateRead]);
 
   return (

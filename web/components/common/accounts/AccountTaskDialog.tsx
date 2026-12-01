@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useState} from 'react';
+import {useState} from 'react';
 import {Eye, Gift, Loader2, Play, Sparkles, Square, TriangleAlert} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
@@ -18,6 +18,7 @@ import {RichText} from '@/lib/i18n/rich-text';
 import {translateRunLine} from '@/lib/i18n/taskrun';
 import {taskName} from '@/lib/i18n/taskname';
 import {useTaskRun, type TaskRunMode} from '@/lib/use-task-run';
+import {LoadError} from '@/components/common/states/LoadError';
 import type {Account} from '@/lib/types';
 
 /**
@@ -91,19 +92,15 @@ export function AccountTaskDialog({
   onFinished?: () => void;
 }) {
   const {t} = useI18n();
-  const [confirmFull, setConfirmFull] = useState(false);
   /** 输出视图：按任务（默认）/ 原文。切换只影响展示，不重新拉数据。 */
   const [view, setView] = useState<'tasks' | 'raw'>('tasks');
   const uid = account?.uid ?? '';
-  const {status, busy, run: runTask, stop} = useTaskRun({
+  const {status, busy, run: runTask, stop, ready, canStop, error, retry,
+    confirmFull, setConfirmFull} = useTaskRun({
     target: uid,
-    enabled: open,
+    enabled: open && !!account,
     onFinished,
   });
-
-  useEffect(() => {
-    if (open) setConfirmFull(false);
-  }, [open]);
 
   /** 弹窗关闭时 target 为空，任何按钮都不该发请求。 */
   async function run(mode: TaskRunMode, confirm = false) {
@@ -147,6 +144,7 @@ export function AccountTaskDialog({
             否则按钮会直接贴着弹窗底边（24px 圆角下显得很挤）。 */}
         <DialogBody className="max-h-[min(640px,calc(100dvh-12rem))]">
           <div className="space-y-3 px-6 pb-2">
+            {error && <LoadError variant={status ? 'inline' : 'page'} onRetry={retry} />}
             {/* 账号身份：昵称会重复（同名号更常见），uid 才是唯一标识 */}
             <div className="rounded-xl bg-muted px-3 py-2 text-[11px] text-muted-foreground">
               <div className="truncate text-foreground">
@@ -281,7 +279,7 @@ export function AccountTaskDialog({
                       onClick={() => setConfirmFull(false)}>
                 {t('common.cancel')}
               </Button>
-              <Button size="sm" className="rounded-full" disabled={busy}
+              <Button size="sm" className="rounded-full" disabled={busy || running || !ready}
                       onClick={async () => {
                         setConfirmFull(false);
                         await run('full', true);
@@ -293,14 +291,14 @@ export function AccountTaskDialog({
             <>
               {/* 预览：只读，无风险 */}
               <Button variant="ghost" size="sm" className="h-8 rounded-full"
-                      disabled={busy || running || !!unavailable}
+                      disabled={busy || running || !ready}
                       onClick={() => run('preview')}>
                 <Eye className="mr-1.5 size-3.5" />
                 {t('tasks.runPreview')}
               </Button>
               {/* 领奖：幂等，不伪造行为 */}
               <Button variant="ghost" size="sm" className="h-8 rounded-full"
-                      disabled={busy || running || !!unavailable}
+                      disabled={busy || running || !ready}
                       title={t('tasks.runClaimHint')}
                       onClick={() => run('claim')}>
                 <Gift className="mr-1.5 size-3.5" />
@@ -309,7 +307,7 @@ export function AccountTaskDialog({
               {/* 做任务：会伪造上报，走二次确认 */}
               <Button variant="ghost" size="sm"
                       className="h-8 rounded-full text-amber-600 hover:text-amber-600 dark:text-amber-400"
-                      disabled={busy || running || !!unavailable}
+                      disabled={busy || running || !ready}
                       title={t('tasks.runFullHint')}
                       onClick={() => setConfirmFull(true)}>
                 <Play className="mr-1.5 size-3.5" />
@@ -318,7 +316,7 @@ export function AccountTaskDialog({
               {runningThis && (
                 <Button variant="ghost" size="sm"
                         className="h-8 rounded-full text-red-500"
-                        disabled={busy} onClick={stop}>
+                        disabled={!canStop} onClick={stop}>
                   <Square className="mr-1.5 size-3.5" />
                   {t('tasks.runStop')}
                 </Button>

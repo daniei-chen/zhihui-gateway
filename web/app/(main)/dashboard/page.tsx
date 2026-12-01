@@ -1,6 +1,7 @@
 'use client';
 
-import {useEffect, useMemo, useState} from 'react';
+import {useMemo, useState} from 'react';
+import {useNow} from '@/lib/use-now';
 import type {ReactNode} from 'react';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
@@ -22,7 +23,7 @@ import {useAfterFirstPaint} from '@/lib/use-after-first-paint';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {collectScopedExpiries} from '@/lib/dashboard-credits';
-import {getExpiryDailyGroup, groupExpiriesByDay} from '@/lib/display-prefs';
+import {groupExpiriesByDay, useExpiryDailyGroup} from '@/lib/display-prefs';
 import {accountApi, statsApi, upstreamApi, upstreamsApi} from '@/lib/api';
 import {useRealm} from '@/lib/realm-context';
 import {usePlatform} from '@/lib/platform-context';
@@ -199,6 +200,7 @@ async function loadGroupCredits(): Promise<CreditsResponse> {
 }
 
 export default function DashboardPage() {
+  const now = useNow(60_000);
   const {realm, label: realmName} = useRealm();
   const {platform, label: platformName} = usePlatform();
   const t = useT();
@@ -380,14 +382,9 @@ export default function DashboardPage() {
   const nextExpiry = scopedExpiries[0] ?? null;
   // 7 天内的到期算紧急（与倒计时胶囊的琥珀/红分档同一条线）。取渲染时刻即可：
   // 阈值是 7 天，而本页每 30 秒重渲染一次，几秒的偏差不影响分档。
-  const expiryUrgent = !!nextExpiry && nextExpiry.at - Date.now() / 1000 < 7 * 86400;
+  const expiryUrgent = !!nextExpiry && nextExpiry.at - now / 1000 < 7 * 86400;
 
-  /** 「到期积分按天模糊统计」开关（界面偏好，存在浏览器本地）。
-   *  首屏后读：直接读会让服务端渲染与客户端不一致（与 realm-context 同理）。 */
-  const [dailyGroup, setDailyGroup] = useState(false);
-  useEffect(() => {
-    setDailyGroup(getExpiryDailyGroup());
-  }, []);
+  const dailyGroup = useExpiryDailyGroup();
 
   /**
    * 卡片上实际要显示的到期条目。

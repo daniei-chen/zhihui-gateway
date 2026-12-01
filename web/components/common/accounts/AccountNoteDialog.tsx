@@ -1,9 +1,9 @@
 'use client';
 
-import {useEffect, useState} from 'react';
+import {useDialogForm} from '@/lib/use-dialog-form';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
-import {accountApi, errText} from '@/lib/api';
+import {accountApi} from '@/lib/api';
 import type {Account} from '@/lib/types';
 import {Button} from '@/components/ui/button';
 import {
@@ -43,31 +43,20 @@ export function AccountNoteDialog({
   upstreamId?: number | null;
 }) {
   const t = useT();
-  const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  // 每次打开都以该账号当前的备注为初值：否则会拿着上一个账号的内容去编辑，
-  // 一点保存就把备注写串（这类串号在「备注」上尤其难发现）。
-  useEffect(() => {
-    if (open) {
-      setNote(account?.note ?? '');
-      setBusy(false);
-    }
-  }, [open, account?.file, account?.note]);
+  const {form: note, setForm: setNote, busy, disabled, run} = useDialogForm({
+    open: open && !!account, target: JSON.stringify([account?.file, upstreamId ?? null]),
+    initial: () => account?.note ?? '',
+  });
 
   async function save() {
-    if (!account || busy) return;
-    setBusy(true);
-    try {
+    await run(async current => {
+      if (!account) return;
       const r = await accountApi.setNote(account.file, note.trim(), upstreamId);
+      if (!current()) return;
       notify.ok(t('accounts.noteSaved'), r.note ? r.note : t('accounts.noteCleared'));
       onOpenChange(false);
       onSaved();
-    } catch (e) {
-      notify.err(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (
@@ -83,6 +72,7 @@ export function AccountNoteDialog({
           <div className="px-6 pb-2">
             <Input
               value={note}
+              disabled={disabled}
               onChange={(e) => setNote(e.target.value)}
               placeholder={t('accounts.notePlaceholder')}
               maxLength={100}
@@ -96,9 +86,9 @@ export function AccountNoteDialog({
         </DialogBody>
         <DialogFooter>
           <Button variant="outline" className="rounded-full" onClick={() => onOpenChange(false)}>
-            {t('common.cancel')}
+            {t(busy ? 'common.close' : 'common.cancel')}
           </Button>
-          <Button className="rounded-full" onClick={save} disabled={busy}>
+          <Button className="rounded-full" onClick={save} disabled={disabled}>
             {t('common.save')}
           </Button>
         </DialogFooter>

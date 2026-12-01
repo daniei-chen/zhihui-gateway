@@ -10,7 +10,7 @@
  * 关于隐私：正文属于用户内容，抓包默认关闭；开启后也只存本机、按保留期清理。
  * 页面顶部常驻这条说明 —— 开关就在旁边，不写清楚等于诱导别人打开它。
  */
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {Activity, Download, RefreshCw, X} from 'lucide-react';
 import {PageHeader} from '@/components/common/layout/PageHeader';
 import {EmptyState} from '@/components/common/layout/EmptyState';
@@ -95,16 +95,21 @@ export default function TrafficPage() {
     setDetail(null);
     setDetailError(null);
   }, []);
-  useEffect(() => {
-    closeDetail();
+  const identity = JSON.stringify([me?.username, me?.role]);
+  const [detailOwner, setDetailOwner] = useState(identity);
+  if (identity !== detailOwner) {
+    setDetailOwner(identity);
+    setSelectedId(null);
+    setDetail(null);
+    setDetailError(null);
     setBusy(false);
     setMutationError(null);
-    return () => {
-      detailFlight.current?.abort();
-      detailFlight.current = null;
-      toggleFlight.current = null;
-    };
-  }, [me?.username, me?.role, closeDetail]);
+  }
+  useLayoutEffect(() => () => {
+    detailFlight.current?.abort();
+    detailFlight.current = null;
+    toggleFlight.current = null;
+  }, [identity]);
 
   // 自动刷新：这一页的典型用法是「我刚发了一次请求，看看它怎么了」。
   // 只加载一次的话，新记录永远不会出现，第一反应是「抓包没生效」。

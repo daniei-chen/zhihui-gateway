@@ -1,7 +1,7 @@
 'use client';
 
 import {memo, useEffect} from 'react';
-import {useRouter} from 'next/navigation';
+import {redirectToLogin} from '@/lib/api';
 import {ManagementBar} from '@/components/common/layout/ManagementBar';
 import {CommandPalette} from '@/components/common/layout/CommandPalette';
 import {RealmToggle} from '@/components/common/layout/RealmToggle';
@@ -24,13 +24,12 @@ export default function MainLayout({
   children: React.ReactNode
 }) {
   const {me, loading} = useAuth();
-  const router = useRouter();
   const t = useT();
 
   // Do not mount protected pages until the authoritative role is known.
   useEffect(() => {
-    if (!loading && !me) router.replace('/login');
-  }, [loading, me, router]);
+    if (!loading && !me) redirectToLogin();
+  }, [loading, me]);
 
   return (
     <RealmProvider>

@@ -313,6 +313,8 @@ MODULES = (
     "server.tests.test_model_filter",
     "server.tests.test_model_name_prefix",
     "server.tests.test_models_listing_compat",
+    "server.tests.test_model_discovery_reliability",
+    "server.tests.test_stream_flag_validation",
     "server.tests.test_models_refetch_feedback",
     "server.tests.test_models_scope_whitelist",
     "server.tests.test_models_source",

@@ -1,8 +1,9 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {KeyRound, Plus, Trash2, Ban, CircleCheck, Pencil, RotateCcw} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
+import {useNow} from '@/lib/use-now';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
 import {keyApi, settingsApi, upstreamsApi, errText} from '@/lib/api';
@@ -153,6 +154,7 @@ const EMPTY_USERS: UserItem[] = [];
 
 export default function KeysPage() {
   const t = useT();
+  const now = useNow(1000);
   const {isAdmin, me} = useAuth();
   const {realm} = useRealm();
   const {platform} = usePlatform();
@@ -251,14 +253,24 @@ export default function KeysPage() {
     pageGeneration.current++;
     invalidateClient();
   }, [invalidateClient]);
-  useEffect(() => {
+  const identity = JSON.stringify([isAdmin, me?.username, me?.role]);
+  const [issuedOwner, setIssuedOwner] = useState(identity);
+  if (issuedOwner !== identity) {
+    setIssuedOwner(identity);
+    setIssued(null);
+    setExporting(false);
+    setExported(null);
+    setImported(null);
+    setImportStatus(null);
+    setImportSetCurrent(false);
+  }
+  useLayoutEffect(() => {
     clientMounted.current = true;
-    closeIssued();
     return () => {
       clientMounted.current = false;
       invalidatePage();
     };
-  }, [isAdmin, me?.username, closeIssued, invalidatePage]);
+  }, [identity, invalidatePage]);
   /**
    * 模型白名单里**匹配不到已知模型**的名字（issue #46）。
    *
@@ -751,7 +763,7 @@ export default function KeysPage() {
           </TableHeader>
           <TableBody>
             {shownKeys.map((k) => {
-              const expired = !!k.expires_at && k.expires_at * 1000 < Date.now();
+              const expired = !!k.expires_at && k.expires_at * 1000 < now;
               // 两种额度任一超限都算「超额」——界面上必须与网关的拒绝口径**一致**，
               // 否则会出现「列表显示正常、调用却被 429」，用户会以为是网关坏了。
               const overQuota =

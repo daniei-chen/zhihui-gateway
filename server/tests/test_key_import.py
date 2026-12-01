@@ -925,17 +925,16 @@ class ClientPathDetectionTests(TempClientDirs):
         self.addCleanup(os.environ.pop, 'WB_CCSWITCH_EXE', None)
         self.assertIsNone(keyimport.find_executable('ccswitch'))
 
-    @unittest.skipUnless(sys.platform == 'win32',
-                         '协议注册表与 .exe 扫描是 Windows 专属（keyimport._from_registry / '
-                         '_scan_respects_depth 在非 Windows 上按设计返回 None）；'
-                         'POSIX 侧的契约由 test_posix_detection_never_invents_a_path 钉住')
     def test_detect_remembers_and_cache_is_reused(self):
         """点一次「自动检测」之后就该长期有效（缓存命中，来源标 cache）。"""
         exe = self._fake_exe(sub='cc-switch')
         os.environ['WB_CLIENT_SCAN_ROOTS'] = str(self.root)
         self.addCleanup(os.environ.pop, 'WB_CLIENT_SCAN_ROOTS', None)
 
-        found = keyimport.detect('ccswitch')
+        # The scanner uses portable filesystem operations under a Windows gate.
+        # The fixture substitutes platform detection and excludes registry/process reads.
+        with mock.patch.object(keyimport, 'sys', mock.Mock(wraps=sys, platform='win32')):
+            found = keyimport.detect('ccswitch')
         self.assertTrue(found['found'], found)
         self.assertEqual(Path(found['exe']), exe)
         self.assertEqual(found['source'], 'scan')
@@ -967,16 +966,16 @@ class ClientPathDetectionTests(TempClientDirs):
         self.assertTrue(got is None or got.exists(),
                         f'非 Windows 上返回了不存在的路径：{got}')
 
-    @unittest.skipUnless(sys.platform == 'win32',
-                         '协议注册表与 .exe 扫描是 Windows 专属（keyimport._from_registry / '
-                         '_scan_respects_depth 在非 Windows 上按设计返回 None）；'
-                         'POSIX 侧的契约由 test_posix_detection_never_invents_a_path 钉住')
     def test_scan_respects_depth(self):
         """两层深的安装目录要能找到（绿色版常解压在某个盘的根下）。"""
         deep = self._fake_exe(sub='a/b')
         os.environ['WB_CLIENT_SCAN_ROOTS'] = str(self.root)
         self.addCleanup(os.environ.pop, 'WB_CLIENT_SCAN_ROOTS', None)
-        self.assertEqual(keyimport._scan('ccswitch'), deep)
+        self._fake_exe(sub='c/d/e/f/g')
+        with mock.patch.object(keyimport, 'sys', mock.Mock(wraps=sys, platform='win32')):
+            self.assertEqual(keyimport._scan('ccswitch'), deep)
+            deep.unlink()
+            self.assertIsNone(keyimport._scan('ccswitch'), '扫描不能越过深度预算')
 
     def test_scan_skips_noise_directories(self):
         """不往 node_modules 这类目录里钻：里面可能躺着一堆同名文件。"""
@@ -985,7 +984,8 @@ class ClientPathDetectionTests(TempClientDirs):
         (noise / 'cc-switch.exe').write_bytes(b'MZ')
         os.environ['WB_CLIENT_SCAN_ROOTS'] = str(self.root / 'junk')
         self.addCleanup(os.environ.pop, 'WB_CLIENT_SCAN_ROOTS', None)
-        self.assertIsNone(keyimport._scan('ccswitch'))
+        with mock.patch.object(keyimport, 'sys', mock.Mock(wraps=sys, platform='win32')):
+            self.assertIsNone(keyimport._scan('ccswitch'))
 
     def test_protocol_registration_is_a_trusted_source(self):
         """`ccswitch://` 指向谁，谁就是客户端——客户端没开着时这是最准的来源。"""

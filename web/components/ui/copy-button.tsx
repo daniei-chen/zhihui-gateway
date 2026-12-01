@@ -6,6 +6,7 @@ import {copyText} from '@/lib/format';
 import {notify} from '@/lib/toast';
 import {Button} from '@/components/ui/button';
 import {useT} from '@/lib/i18n/provider';
+import {useHydrated} from '@/lib/use-hydrated';
 import {cn} from '@/lib/utils';
 
 /**
@@ -129,13 +130,8 @@ export function ShareButton({
   disabled?: boolean;
 }) {
   const t = useT();
-  const [supported, setSupported] = useState(false);
-  // 挂载后再判断：静态导出阶段没有 navigator，直接读会报错
-  useEffect(() => {
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      setSupported(true);
-    }
-  }, []);
+  const hydrated = useHydrated();
+  const supported = hydrated && typeof navigator.share === 'function';
 
   if (!supported || !url) return null;
 

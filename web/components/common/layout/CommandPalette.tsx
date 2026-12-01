@@ -1,6 +1,7 @@
 'use client';
 
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useHydrated} from '@/lib/use-hydrated';
 import {useRouter} from 'next/navigation';
 import {CornerDownLeft, Search} from 'lucide-react';
 
@@ -61,18 +62,22 @@ export function CommandPalette() {
    * 用的是什么系统——首帧就渲染会在水合时报警告。挂载后再渲染，代价是按钮
    * 上的那一小格晚一帧出现（`ManagementBar` 的 `mounted` 是同一取舍）。
    */
-  const [mounted, setMounted] = useState(false);
+  const mounted = useHydrated();
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   const {platform} = usePlatform();
   const {isAdmin} = useAuth();
   const items = useMemo(() => navCommands(t, navSeedsFor(platform, undefined, isAdmin)), [t, platform, isAdmin]);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (wasOpen !== open) {
+    setWasOpen(open);
+    if (open) {
+      setQuery('');
+      setActiveIndex(0);
+    }
+  }
   const results = useMemo(() => matchCommands(items, query), [items, query]);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   // 全局快捷键。挂在 window 上而不是面板内部：面板没打开时它根本不存在。
   useEffect(() => {
@@ -87,15 +92,6 @@ export function CommandPalette() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
-
-  // 每次打开都从干净状态开始。带着上一次的查询词会让人以为「搜不到东西」，
-  // 而实际上只是被过滤空了。放在 effect 里而不是每个入口各清一次：
-  // 入口有两个（按钮 + 快捷键），写两处迟早漏一处。
-  useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    setActiveIndex(0);
-  }, [open]);
 
   const activate = useCallback(
     (item: PaletteItem | undefined) => {

@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useLayoutEffect, useRef, useState} from 'react';
 import {QRCodeSVG} from 'qrcode.react';
 import {Loader2, CheckCircle2, AlertTriangle, ExternalLink} from 'lucide-react';
 import {notify} from '@/lib/toast';
@@ -34,17 +34,18 @@ export function AddAccountDialog({open, onOpenChange, onSuccess, upstreamId}: {
   const t = useT();
   const {platform, label: platformName} = usePlatform();
   const {realm, label: realmName} = useRealm();
-  const {isAdmin: canManage} = useAuth();
+  const {isAdmin: canManage, me} = useAuth();
   const workbuddy = platform === 'workbuddy';
   // 豆包工作没有 OAuth：它的账号是浏览器 Cookie 文档，只能从上游面板导出
   // 再用「上传账号」导入。在打开对话框时就说明，而不是让用户点完一圈才报错。
   const doubaoworkImportOnly = platform === 'doubaowork';
   const unsupported = (platform === 'trae' && realm === 'global') || doubaoworkImportOnly;
-  const [phase, setPhase] = useState<Phase>('loading');
+  const initialPhase = open && unsupported ? 'error' : 'loading';
+  const [phase, setPhase] = useState<Phase>(initialPhase);
   const [region, setRegion] = useState('');
-  const [proxy, setProxy] = useState<string | undefined>(undefined);
+  const [selectedProxy, setProxy] = useState<string | undefined>(undefined);
   const [proxyRoutes, setProxyRoutes] = useState<string[]>([]);
-  const [routesReady, setRoutesReady] = useState(false);
+  const [routesLoaded, setRoutesReady] = useState(false);
   const [routeError, setRouteError] = useState('');
   const [authUrl, setAuthUrl] = useState('');
   const [message, setMessage] = useState('');
@@ -62,16 +63,41 @@ export function AddAccountDialog({open, onOpenChange, onSuccess, upstreamId}: {
   const closeTimer = useRef<number | null>(null);
   const submitted = useRef(false);
   const presentation = useRef({t, platformName, realmName});
-
-  useEffect(() => { callbacks.current = {onSuccess, onOpenChange}; }, [onSuccess, onOpenChange]);
-  useEffect(() => { presentation.current = {t, platformName, realmName}; }, [t, platformName, realmName]);
-
-  useEffect(() => {
-    if (!open || !workbuddy) { setRoutesReady(false); return; }
-    if (!canManage) { setProxy(''); setProxyRoutes([]); setRoutesReady(true); return; }
-    let active = true;
+  const canReadRoutes = open && workbuddy && canManage;
+  const routeScope = JSON.stringify([canReadRoutes, me?.username]);
+  const [routeOwner, setRouteOwner] = useState(routeScope);
+  const routeChanged = routeOwner !== routeScope;
+  if (routeChanged) {
+    setRouteOwner(routeScope);
+    setProxy(undefined);
+    setProxyRoutes([]);
     setRoutesReady(false);
     setRouteError('');
+  }
+  const routesReady = !canManage || (routesLoaded && !routeChanged);
+  const proxy = canManage ? selectedProxy : '';
+  const authorizationScope = JSON.stringify([open, platform, realm, upstreamId, region, proxy,
+    routesReady, retry, me?.username, me?.role]);
+  const [authorizationOwner, setAuthorizationOwner] = useState(authorizationScope);
+  if (authorizationOwner !== authorizationScope) {
+    setAuthorizationOwner(authorizationScope);
+    setReviewing(false);
+    setReviewItems([]);
+    setUnconfirmed(false);
+    setAuthUrl('');
+    setCallbackUrl('');
+    setCallbackError('');
+    setPhase(initialPhase);
+    setMode('poll');
+    setMessage('');
+  }
+
+  useLayoutEffect(() => { callbacks.current = {onSuccess, onOpenChange}; }, [onSuccess, onOpenChange]);
+  useLayoutEffect(() => { presentation.current = {t, platformName, realmName}; }, [t, platformName, realmName]);
+
+  useLayoutEffect(() => {
+    if (!canReadRoutes) return;
+    let active = true;
     accountApi.proxies().then(data => {
       if (!active) return;
       setProxyRoutes(data.routes);
@@ -84,7 +110,7 @@ export function AddAccountDialog({open, onOpenChange, onSuccess, upstreamId}: {
       setRoutesReady(true);
     });
     return () => { active = false; };
-  }, [open, workbuddy, canManage]);
+  }, [canReadRoutes, me?.username]);
 
   const completed = useCallback((result: AccountAuthResult, epoch: number) => {
     if (generation.current !== epoch) return;
@@ -102,7 +128,7 @@ export function AddAccountDialog({open, onOpenChange, onSuccess, upstreamId}: {
     }, 1600);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const {t, platformName} = presentation.current;
     const epoch = ++generation.current;
     let timer: number | undefined;
@@ -119,21 +145,7 @@ export function AddAccountDialog({open, onOpenChange, onSuccess, upstreamId}: {
     stateRef.current = '';
     submitted.current = false;
     reviewBusy.current = false;
-    setReviewing(false);
-    setReviewItems([]);
-    setUnconfirmed(false);
-    setAuthUrl('');
-    setCallbackUrl('');
-    setCallbackError('');
-    setPhase('loading');
-    setMode('poll');
-    setMessage(t('addAccount.requestingPlatform', {platform: platformName}));
-    if (open && unsupported) {
-      setPhase('error');
-      setMessage(doubaoworkImportOnly
-        ? t('addAccount.doubaoworkImportOnly')
-        : t('addAccount.traeGlobalUnsupported'));
-    } else if (open && (!workbuddy || routesReady)) {
+    if (open && !unsupported && (!workbuddy || routesReady)) {
       void (async () => {
         try {
           if (!workbuddy) {
@@ -210,7 +222,7 @@ export function AddAccountDialog({open, onOpenChange, onSuccess, upstreamId}: {
       closeTimer.current = null;
     };
   }, [open, platform, realm, upstreamId, region, proxy, routesReady,
-      workbuddy, unsupported, retry, completed]);
+      workbuddy, unsupported, retry, me?.username, me?.role, completed]);
 
   async function reviewAuthorization() {
     if (workbuddy || unsupported || reviewBusy.current || !open) return;
@@ -356,7 +368,9 @@ export function AddAccountDialog({open, onOpenChange, onSuccess, upstreamId}: {
           )}
           <p role="status" aria-live="polite" className={'text-center text-xs leading-5 ' +
             (phase === 'error' ? 'text-destructive' : phase === 'success' ? 'text-emerald-600' : 'text-muted-foreground')}>
-            {message}
+            {message || (unsupported
+              ? t(doubaoworkImportOnly ? 'addAccount.doubaoworkImportOnly' : 'addAccount.traeGlobalUnsupported')
+              : t('addAccount.requestingPlatform', {platform: platformName}))}
           </p>
           {callbackError && <p role="alert" className="w-full break-words text-xs text-destructive">{callbackError}</p>}
           {!workbuddy && !unsupported && phase === 'error' && (

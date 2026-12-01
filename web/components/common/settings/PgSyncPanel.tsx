@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -51,6 +51,18 @@ export function PgSyncPanel() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [busy, setBusy] = useState(false);
+  const owner = JSON.stringify([isAdmin, me?.username, me?.role]);
+  const [formOwner, setFormOwner] = useState(owner);
+  if (formOwner !== owner) {
+    setFormOwner(owner);
+    setForm(BLANK);
+    setStatus(null);
+    setLoading(true);
+    setLoadError(false);
+    setSaving(false);
+    setTesting(false);
+    setBusy(false);
+  }
   const logRef = useRef<HTMLDivElement>(null);
   /**
    * 表单里有未保存的改动。
@@ -61,6 +73,7 @@ export function PgSyncPanel() {
    */
   const dirtyRef = useRef(false);
   const mounted = useRef(false);
+  const activeOwner = useRef<string | null>(null);
   const lifecycle = useRef(0);
   const configGeneration = useRef(0);
   const statusGeneration = useRef(0);
@@ -82,15 +95,14 @@ export function PgSyncPanel() {
     configController.current?.abort();
   }, [invalidateStatus]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(() => {
     configController.current?.abort();
     const controller = new AbortController();
     configController.current = controller;
     const generation = ++configGeneration.current;
     const statusRead = ++statusGeneration.current;
     const current = () => mounted.current && !controller.signal.aborted && generation === configGeneration.current;
-    try {
-      const r = await pgSyncApi.config(controller.signal);
+    return pgSyncApi.config(controller.signal).then(r => {
       if (!current()) return;
       // 有未保存输入时只刷新「上次导出 / 上次导入」这类**只读**展示，
       // 其余字段保持用户正在填的内容。
@@ -101,33 +113,32 @@ export function PgSyncPanel() {
         : r.config));
       if (statusRead === statusGeneration.current) acceptStatus(r.status);
       setLoadError(false);
-    } catch {
+    }, () => {
       if (!current()) return;
       // 取不到配置时**不能**渲染那张默认值表单：那看起来像「我的配置就是空的」，
       // 用户会以为备份从没配过，然后重新填一遍。
       setLoadError(true);
-    } finally {
+    }).finally(() => {
       if (current()) {
         configController.current = null;
         setLoading(false);
       }
-    }
+    });
   }, [acceptStatus]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
-    setLoading(true);
+    activeOwner.current = owner;
     dirtyRef.current = false;
     runningRef.current = false;
     statusKnown.current = false;
-    setStatus(null);
-    setForm(BLANK);
     void load();
     return () => {
       mounted.current = false;
+      activeOwner.current = null;
       invalidateReads();
     };
-  }, [load, isAdmin, me?.username, invalidateReads]);
+  }, [load, owner, invalidateReads]);
 
   const running = !!status?.running;
   useEffect(() => {
@@ -214,6 +225,9 @@ export function PgSyncPanel() {
   };
 
   async function save() {
+    if (!isAdmin || activeOwner.current !== owner || saving || testing || loading || loadError) return;
+    const generation = lifecycle.current;
+    const current = () => mounted.current && generation === lifecycle.current;
     setSaving(true);
     try {
       const r = await pgSyncApi.save({
@@ -227,17 +241,21 @@ export function PgSyncPanel() {
         interval_minutes: Number(form.interval_minutes) || 0,
         keep_local_backup: form.keep_local_backup,
       });
+      if (!current()) return;
       setForm(r.config);
       dirtyRef.current = false; // 已经落库：此后的服务端值可以再回填表单
       notify.ok(t('pgSync.saved'));
     } catch (e) {
-      notify.err(errText(e));
+      if (current()) notify.err(errText(e));
     } finally {
-      setSaving(false);
+      if (current()) setSaving(false);
     }
   }
 
   async function test() {
+    if (!isAdmin || activeOwner.current !== owner || saving || testing || loading || loadError) return;
+    const generation = lifecycle.current;
+    const current = () => mounted.current && generation === lifecycle.current;
     setTesting(true);
     try {
       const r = await pgSyncApi.test({
@@ -248,20 +266,21 @@ export function PgSyncPanel() {
         password: form.password,
         sslmode: form.sslmode,
       });
+      if (!current()) return;
       if (r.ok) {
         notify.ok(t('pgSync.testOk'), r.server_version || r.message);
       } else {
         notify.err(r.message);
       }
     } catch (e) {
-      notify.err(errText(e));
+      if (current()) notify.err(errText(e));
     } finally {
-      setTesting(false);
+      if (current()) setTesting(false);
     }
   }
 
   async function run(kind: 'export' | 'import') {
-    if (!isAdmin || loading || loadError || !statusKnown.current || runPending.current || runningRef.current) return;
+    if (!isAdmin || activeOwner.current !== owner || loading || loadError || !statusKnown.current || runPending.current || runningRef.current) return;
     const generation = lifecycle.current;
     const current = () => mounted.current && generation === lifecycle.current;
     runPending.current = true;

@@ -81,6 +81,16 @@ export const http = axios.create({
   timeout: 60000,
 });
 
+let loginNavigationStarted = false;
+
+export function redirectToLogin(expired = false): void {
+  if (typeof window === 'undefined' || loginNavigationStarted) return;
+  // Concurrent unauthorized responses and the protected layout share one
+  // full navigation. A later response has already lost the cached identity.
+  loginNavigationStarted = true;
+  window.location.replace(`${BASE_PATH}/login${expired ? '?expired=1' : ''}`);
+}
+
 /**
  * 统一抽取后端错误信息。
  *
@@ -196,7 +206,7 @@ http.interceptors.response.use(
         // 带上 `?expired=1`：登录页据此显示「会话已过期，请重新登录」，而不是毫无
         // 解释地把人丢回登录页 —— 实测用户会以为自己点了退出、或面板坏了（明明刚才
         // 还在用）。服务端鉴权不受影响，这只是给跳转补一个原因。
-        window.location.href = `${loginPath}${hadSession ? '?expired=1' : ''}`;
+        redirectToLogin(hadSession);
       }
     }
     return Promise.reject(error);
@@ -500,7 +510,7 @@ export const accountApi = {
   /* ── 成长任务一键执行（issue #19）─────────────────────
    * 调用上游自带的 scripts/task_runner.py。full（点亮）会伪造活跃上报，
    * 因此单独要求 confirm，与幂等的 claim 区分开。 */
-  taskRunStatus: () => get<TaskRunStatus>('/api/task-run'),
+  taskRunStatus: (signal?: AbortSignal) => get<TaskRunStatus>('/api/task-run', undefined, signal),
   taskRunStart: (mode: 'preview' | 'claim' | 'full', target = 'ALL', confirm = false) =>
     post<{ok: boolean; message: string}>('/api/task-run', {mode, target, confirm}),
   taskRunStop: () => post<{ok: boolean; message: string}>('/api/task-run/stop'),

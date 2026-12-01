@@ -19,6 +19,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -114,23 +116,11 @@ class GatewayRealmIsolationE2ETest(unittest.TestCase):
             'data': [{'id': 'cn:glm-5.2'}, {'id': 'glm-5.1'}, {'id': 'global:gpt-5.6-sol'}],
         }
 
-        class _Resp:
-            status_code = 200
+        def factory(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=payload)))
 
-            def json(self):
-                return payload
-
-        class _Client:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def get(self, url, **kw):
-                return _Resp()
-
-        with mock.patch.object(config, 'http_client', lambda *a, **k: _Client()):
+        with mock.patch.object(config, 'http_client', side_effect=factory):
             gl = self.client.get('/v1/models', headers={
                 'Authorization': f"Bearer {self._token(realm='global')}"})
             cn = self.client.get('/v1/models', headers={

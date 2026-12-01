@@ -47,6 +47,7 @@ function hooks() {
       }
     },
   };
+  react.useLayoutEffect = react.useEffect;
   return {
     react,
     render(fn) { cursor = 0; return fn(); },
@@ -232,6 +233,7 @@ function claimFixture(copy = async () => {}) {
   const record = (entries, code) => { const entry = {...deferred(), code}; entries.push(entry); return entry.promise; };
   const {default: ClaimPage} = load('app/claim/page.tsx', {
     react: h.react, 'react/jsx-runtime': {jsx, jsxs: jsx},
+    '@/lib/use-hydrated': {useHydrated: () => true},
     '@/lib/i18n/provider': {useT: () => t}, '@/lib/base-path': {BASE_PATH: '/gateway'},
     '@/lib/format': {fmtDateTime: String, fmtNumber: String},
     '@/lib/toast': {notify: Object.fromEntries(['ok', 'err'].map(level =>

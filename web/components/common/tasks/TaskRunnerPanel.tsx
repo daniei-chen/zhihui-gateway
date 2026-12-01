@@ -1,6 +1,5 @@
 'use client';
 
-import {useState} from 'react';
 import {useAuth} from '@/lib/auth-context';
 import {Play, Square, Eye, Gift, Sparkles, Loader2, TriangleAlert} from 'lucide-react';
 import {Button} from '@/components/ui/button';
@@ -17,6 +16,7 @@ import {useI18n} from '@/lib/i18n/provider';
 import {RichText} from '@/lib/i18n/rich-text';
 import {translateRunLine} from '@/lib/i18n/taskrun';
 import {useTaskRun} from '@/lib/use-task-run';
+import {LoadError} from '@/components/common/states/LoadError';
 
 /**
  * 成长任务一键执行面板（issue #19）。
@@ -34,14 +34,14 @@ import {useTaskRun} from '@/lib/use-task-run';
 export function TaskRunnerPanel() {
   const {t} = useI18n();
   const {isAdmin} = useAuth();
-  const [confirmFull, setConfirmFull] = useState(false);
-  const {status, busy, run, stop} = useTaskRun({target: 'ALL'});
+  const {status, busy, run, stop, ready, canStop, loading, error, retry,
+    confirmFull, setConfirmFull} = useTaskRun({target: 'ALL'});
 
   const running = status?.running === true;
   const unavailable = status && !status.available;
 
-  return (
-    <fieldset disabled={!isAdmin} className="min-w-0 rounded-2xl border bg-card p-4">
+  const panel = (
+    <fieldset disabled={!isAdmin} aria-busy={loading} className="min-w-0 rounded-2xl border bg-card p-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Sparkles className="size-4 text-muted-foreground" />
@@ -56,14 +56,14 @@ export function TaskRunnerPanel() {
         <div className="flex flex-wrap items-center gap-2">
           {/* 预览：只读，无风险 */}
           <Button variant="ghost" size="sm" className="h-8 rounded-full"
-                  disabled={busy || running || !!unavailable}
+                  disabled={busy || running || !ready}
                   onClick={() => run('preview')}>
             <Eye className="mr-1.5 size-3.5" />
             {t('tasks.runPreview')}
           </Button>
           {/* 领奖：幂等，不伪造行为 */}
           <Button variant="ghost" size="sm" className="h-8 rounded-full"
-                  disabled={busy || running || !!unavailable}
+                  disabled={busy || running || !ready}
                   title={t('tasks.runClaimHint')}
                   onClick={() => run('claim')}>
             <Gift className="mr-1.5 size-3.5" />
@@ -72,7 +72,7 @@ export function TaskRunnerPanel() {
           {/* 做任务：会伪造上报，走二次确认 */}
           <Button variant="ghost" size="sm"
                   className="h-8 rounded-full text-amber-600 hover:text-amber-600 dark:text-amber-400"
-                  disabled={busy || running || !!unavailable}
+                  disabled={busy || running || !ready}
                   title={t('tasks.runFullHint')}
                   onClick={() => setConfirmFull(true)}>
             <Play className="mr-1.5 size-3.5" />
@@ -81,7 +81,7 @@ export function TaskRunnerPanel() {
           {running && (
             <Button variant="ghost" size="sm"
                     className="h-8 rounded-full text-red-500"
-                    disabled={busy} onClick={stop}>
+                    disabled={!canStop} onClick={stop}>
               <Square className="mr-1.5 size-3.5" />
               {t('tasks.runStop')}
             </Button>
@@ -137,7 +137,7 @@ export function TaskRunnerPanel() {
               {t('common.cancel')}
             </Button>
             <Button size="sm" className="rounded-full"
-                    disabled={busy}
+                    disabled={busy || running || !ready}
                     onClick={async () => {
                       setConfirmFull(false);
                       await run('full', true);
@@ -148,5 +148,12 @@ export function TaskRunnerPanel() {
         </DialogContent>
       </Dialog>
     </fieldset>
+  );
+
+  return (
+    <div className="min-w-0 space-y-3">
+      {error && <LoadError variant={status ? 'inline' : 'page'} onRetry={retry} />}
+      {panel}
+    </div>
   );
 }

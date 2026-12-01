@@ -110,40 +110,50 @@ function AnimateIcon({
   children,
 }: AnimateIconProps) {
   const controls = useAnimation();
-  const [localAnimate, setLocalAnimate] = React.useState(!!animate);
-  const currentAnimation = React.useRef(animation);
+  const [trigger, setTrigger] = React.useState(() => ({
+    sourceAnimate: animate, sourceAnimation: animation, active: !!animate,
+    variant: typeof animate === 'string' ? animate : animation,
+  }));
+  let state = trigger;
+  if (state.sourceAnimate !== animate || state.sourceAnimation !== animation) {
+    state = {...state, sourceAnimate: animate, sourceAnimation: animation,
+      active: state.sourceAnimate !== animate ? !!animate : state.active,
+      variant: typeof animate === 'string' ? animate : animation};
+    setTrigger(state);
+  }
+  const localAnimate = state.active;
+  const currentAnimation = state.variant;
+  const callbacks = React.useRef({onAnimateStart, onAnimateEnd});
+  React.useLayoutEffect(() => {
+    callbacks.current = {onAnimateStart, onAnimateEnd};
+  }, [onAnimateStart, onAnimateEnd]);
 
   const startAnimation = React.useCallback(
-      (trigger: TriggerProp) => {
-        currentAnimation.current =
-        typeof trigger === 'string' ? trigger : animation;
-        setLocalAnimate(true);
+      (value: TriggerProp) => {
+        setTrigger({sourceAnimate: animate, sourceAnimation: animation,
+          active: true, variant: typeof value === 'string' ? value : animation});
       },
-      [animation],
+      [animate, animation],
   );
 
   const stopAnimation = React.useCallback(() => {
-    setLocalAnimate(false);
-  }, []);
-
-  React.useEffect(() => {
-    currentAnimation.current =
-      typeof animate === 'string' ? animate : animation;
-    setLocalAnimate(!!animate);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [animate]);
+    setTrigger({sourceAnimate: animate, sourceAnimation: animation,
+      active: false, variant: currentAnimation});
+  }, [animate, animation, currentAnimation]);
 
   React.useEffect(
-      () => onAnimateChange?.(localAnimate, currentAnimation.current),
-      [localAnimate, onAnimateChange],
+      () => onAnimateChange?.(localAnimate, currentAnimation),
+      [localAnimate, currentAnimation, onAnimateChange],
   );
 
   React.useEffect(() => {
-    if (localAnimate) onAnimateStart?.();
-    controls.start(localAnimate ? 'animate' : 'initial').then(() => {
-      if (localAnimate) onAnimateEnd?.();
+    let current = true;
+    if (localAnimate) callbacks.current.onAnimateStart?.();
+    void controls.start(localAnimate ? 'animate' : 'initial').then(() => {
+      if (current && localAnimate) callbacks.current.onAnimateEnd?.();
     });
-  }, [localAnimate, controls, onAnimateStart, onAnimateEnd]);
+    return () => { current = false; controls.stop(); };
+  }, [localAnimate, currentAnimation, controls]);
 
   const handleMouseEnter = (e: MouseEvent) => {
     if (animateOnHover) startAnimation(animateOnHover);
@@ -174,7 +184,7 @@ function AnimateIcon({
     <AnimateIconContext.Provider
       value={{
         controls,
-        animation: currentAnimation.current,
+        animation: currentAnimation,
         loop,
         loopDelay,
       }}
@@ -290,7 +300,7 @@ function getVariants<
 
   let result: T;
 
-  if (animationType in staticAnimations) {
+  if (Object.prototype.hasOwnProperty.call(staticAnimations, animationType)) {
     const variant = staticAnimations[animationType as StaticAnimations];
     result = {} as T;
     for (const key in animations.default) {
@@ -305,10 +315,14 @@ function getVariants<
       }
     }
   } else {
-    result = (animations[animationType as keyof V] as T) ?? animations.default;
+    result = Object.prototype.hasOwnProperty.call(animations, animationType)
+      ? (animations[animationType as keyof V] as T) : animations.default;
   }
 
   if (loop) {
+    // Variants are module-level definitions shared by icon instances. Clone
+    // only the modified branches so one looping icon cannot change another.
+    result = {...result};
     for (const key in result) {
       if (Object.prototype.hasOwnProperty.call(result, key)) {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -316,35 +330,33 @@ function getVariants<
         const transition = state.animate?.transition;
         if (!transition) continue;
 
+        let nextTransition;
+
         const hasNestedKeys = Object.values(transition).some(
             (v) =>
               typeof v === 'object' &&
-            v !== null &&
+            v !== null && !Array.isArray(v) &&
             ('ease' in v || 'duration' in v || 'times' in v),
         );
 
         if (hasNestedKeys) {
-          for (const prop in transition) {
-            if (Object.prototype.hasOwnProperty.call(transition, prop)) {
-              const subTrans = transition[prop];
-              if (typeof subTrans === 'object' && subTrans !== null) {
-                transition[prop] = {
-                  ...subTrans,
-                  repeat: Infinity,
-                  repeatType: 'loop',
-                  repeatDelay: loopDelay,
-                };
-              }
-            }
-          }
+          nextTransition = Object.fromEntries(
+            Object.entries(transition).map(([prop, subTrans]) => [
+              prop,
+              typeof subTrans === 'object' && subTrans !== null && !Array.isArray(subTrans)
+                ? {...subTrans, repeat: Infinity, repeatType: 'loop', repeatDelay: loopDelay}
+                : subTrans,
+            ]),
+          );
         } else {
-          state.animate.transition = {
+          nextTransition = {
             ...transition,
             repeat: Infinity,
             repeatType: 'loop',
             repeatDelay: loopDelay,
           };
         }
+        result[key] = {...state, animate: {...state.animate, transition: nextTransition}};
       }
     }
   }

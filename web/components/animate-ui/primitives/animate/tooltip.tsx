@@ -151,6 +151,9 @@ function TooltipProvider({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', hideImmediate, true);
       window.removeEventListener('resize', hideImmediate, true);
+      if (timeoutRef.current !== null) clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+      referenceElRef.current = null;
     };
   }, [hideImmediate]);
 
@@ -184,7 +187,7 @@ const [RenderedTooltipProvider, useRenderedTooltip] =
 
 type FloatingContextType = {
   context: UseFloatingReturn['context'];
-  arrowRef: React.RefObject<SVGSVGElement | null>;
+  setArrowElement: (element: SVGSVGElement | null) => void;
 };
 
 const [FloatingProvider, useFloatingContext] =
@@ -205,15 +208,20 @@ function TooltipArrow({
   ...props
 }: TooltipArrowProps) {
   const {side, align, open} = useRenderedTooltip();
-  const {context, arrowRef} = useFloatingContext();
+  const {context, setArrowElement} = useFloatingContext();
   const {transition, globalId} = useGlobalTooltip();
+  const arrowRef = React.useRef<SVGSVGElement | null>(null);
+  const attachArrow = React.useCallback((node: SVGSVGElement | null) => {
+    arrowRef.current = node;
+    setArrowElement(node);
+  }, [setArrowElement]);
   React.useImperativeHandle(ref, () => arrowRef.current as SVGSVGElement);
 
   const deg = {top: 0, right: 90, bottom: 180, left: -90}[side];
 
   return (
     <MotionTooltipArrow
-      ref={arrowRef}
+      ref={attachArrow}
       context={context}
       data-state={open ? 'open' : 'closed'}
       data-side={side}
@@ -237,18 +245,27 @@ function TooltipOverlay() {
   const {currentTooltip, transition, referenceElRef} =
     useGlobalTooltip();
 
-  const [rendered, setRendered] = React.useState<{
+  const [visibleTooltip, setVisibleTooltip] = React.useState<{
+    current: TooltipData | null;
     data: TooltipData | null;
-    open: boolean;
-  }>({data: null, open: false});
+  }>({current: currentTooltip, data: currentTooltip});
+  let view = visibleTooltip;
+  if (view.current !== currentTooltip) {
+    // Keep the last content through exit. A new tooltip takes over immediately.
+    view = {current: currentTooltip, data: currentTooltip ?? view.data};
+    setVisibleTooltip(view);
+  }
+  const rendered = {data: view.data, open: currentTooltip !== null};
 
-  const arrowRef = React.useRef<SVGSVGElement | null>(null);
+  const [arrowElement, setArrowElement] = React.useState<SVGSVGElement | null>(null);
+  const [floatingElement, setFloatingElement] = React.useState<HTMLDivElement | null>(null);
 
   const side = rendered.data?.side ?? 'top';
   const align = rendered.data?.align ?? 'center';
 
   const {refs, x, y, strategy, context, update} = useFloating({
     placement: align === 'center' ? side : `${side}-${align}`,
+    elements: {floating: floatingElement},
     whileElementsMounted: autoUpdate,
     middleware: [
       floatingOffset({
@@ -257,17 +274,9 @@ function TooltipOverlay() {
       }),
       flip(),
       shift({padding: 8}),
-      floatingArrow({element: arrowRef}),
+      ...(arrowElement ? [floatingArrow({element: arrowElement})] : []),
     ],
   });
-
-  React.useEffect(() => {
-    if (currentTooltip) {
-      setRendered({data: currentTooltip, open: true});
-    } else {
-      setRendered((p) => (p.data ? {...p, open: false} : p));
-    }
-  }, [currentTooltip]);
 
   React.useLayoutEffect(() => {
     if (referenceElRef.current) {
@@ -285,7 +294,7 @@ function TooltipOverlay() {
       {rendered.data && ready && (
         <TooltipPortal>
           <motion.div
-            ref={refs.setFloating}
+            ref={setFloatingElement}
             data-slot="tooltip-overlay"
             data-side={resolvedSide}
             data-align={rendered.data.align}
@@ -301,7 +310,7 @@ function TooltipOverlay() {
               willChange: 'transform',
             }}
           >
-            <FloatingProvider value={{context, arrowRef}}>
+            <FloatingProvider value={{context, setArrowElement}}>
               <RenderedTooltipProvider
                 value={{
                   side: resolvedSide,
@@ -335,7 +344,7 @@ function TooltipOverlay() {
                   }}
                   onAnimationComplete={() => {
                     if (!rendered.open) {
-                      setRendered({data: null, open: false});
+                      setVisibleTooltip(previous => previous === view ? {...previous, data: null} : previous);
                     }
                   }}
                   transition={transition}

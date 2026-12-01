@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useRef, useState} from 'react';
+import {useRef, useState} from 'react';
 import {Download, Loader2, Upload, UsersRound} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import {useT} from '@/lib/i18n/provider';
@@ -52,11 +52,13 @@ export function UploadAccountsButton({
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [overwrite, setOverwrite] = useState(false);
-  const [exportGroup, setExportGroup] = useState('default');
-
-  useEffect(() => {
-    setExportGroup(upstreamId == null ? 'default' : String(upstreamId));
-  }, [upstreamId]);
+  const defaultGroup = upstreamId == null ? 'default' : String(upstreamId);
+  const [previousGroup, setPreviousGroup] = useState(defaultGroup);
+  const [exportGroup, setExportGroup] = useState(defaultGroup);
+  if (previousGroup !== defaultGroup) {
+    setPreviousGroup(defaultGroup);
+    setExportGroup(defaultGroup);
+  }
 
   const groupOptions = groups.filter((group) => !group.is_default && group.id != null);
   const selectedExportId = exportGroup === 'default' ? null : Number(exportGroup);

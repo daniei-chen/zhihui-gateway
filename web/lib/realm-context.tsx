@@ -1,6 +1,6 @@
 'use client';
 
-import {createContext, useCallback, useContext, useEffect, useMemo, useState} from 'react';
+import {createContext, useCallback, useContext, useMemo, useState} from 'react';
 
 import {t as translate} from './i18n';
 import {useI18n} from './i18n/provider';
@@ -33,18 +33,16 @@ interface RealmCtx {
 const Ctx = createContext<RealmCtx | null>(null);
 
 export function RealmProvider({children}: {children: React.ReactNode}) {
-  const [realm, setRealmState] = useState<Realm>('cn');
-  const {t} = useI18n();
-
-  // 首屏后读 localStorage：直接读会让服务端渲染与客户端不一致
-  useEffect(() => {
+  // useRealm keeps its server snapshot until the individual consumer hydrates.
+  const [realm, setRealmState] = useState<Realm>(() => {
+    if (typeof window === 'undefined') return 'cn';
     try {
-      const saved = window.localStorage.getItem(STORAGE_KEY);
-      if (saved === 'global' || saved === 'cn') setRealmState(saved);
+      return window.localStorage.getItem(STORAGE_KEY) === 'global' ? 'global' : 'cn';
     } catch {
-      /* 隐私模式下 localStorage 可能抛错，忽略即可（用默认值） */
+      return 'cn';
     }
-  }, []);
+  });
+  const {t} = useI18n();
 
   const setRealm = useCallback((r: Realm) => {
     setRealmState(r);

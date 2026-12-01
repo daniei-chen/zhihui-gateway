@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
   Bot,
   Coins,
@@ -103,40 +103,30 @@ export default function PlaygroundPage() {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const pinToBottom = useRef(true);
 
-  // 模型列表变了就重置选择：切版本后旧模型多半不在新列表里，直接选第一个，
-  // 避免发出去被上游拒。`NO_MODELS` 是模块级常量，所以首屏还没数据时这个
-  // effect 不会反复触发（原因见它的注释）。
-  useEffect(() => {
+  // Reset the selection in the same render that receives a new model list.
+  const [selectedFrom, setSelectedFrom] = useState(NO_MODELS);
+  if (selectedFrom !== models) {
+    setSelectedFrom(models);
     setModel(models[0]?.id || '');
     setEffort('');
-  }, [models]);
+  }
 
   // 切换版本 = 换了一套账号池与模型，旧对话留着会造成误解（模型不同、额度不同）。
   // 同时**必须取消在途流**：不取消的话上游会继续生成、照样计费，而页面上已经看不到
   // 那条回答了；旧回调还会写进刚被清空的列表（原来会写到 index -1）。
-  useEffect(() => {
-    // 先失效旧代次，再取消传输；取消的 Promise 仍可能携带 usage 完成。
+  const [conversationRealm, setConversationRealm] = useState(realm);
+  if (conversationRealm !== realm) {
+    setConversationRealm(realm);
+    setStreaming(false);
+    setMsgs([]);
+    setSessionCredit(0);
+  }
+  useLayoutEffect(() => () => {
     seqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     inFlightRef.current = false;
-    setStreaming(false);
-    setMsgs([]);
-    setSessionCredit(0);
   }, [realm]);
-
-  /**
-   * 离页取消：切路由、切平台（`PlatformScope` 按 key 重挂载整棵子树）、关标签页
-   * 都会走到这里。`fetch` 的 signal 一 abort，`streamChat` 会把 reader cancel 掉，
-   * 不留半开连接继续消费上游额度。
-   */
-  useEffect(
-    () => () => {
-      seqRef.current += 1;
-      abortRef.current?.abort();
-    },
-    [],
-  );
 
   // 自动滚到底部，但用户主动向上翻看时不要抢滚动位置
   useEffect(() => {

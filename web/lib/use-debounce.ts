@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 
 /**
  * 防抖：`value` 停止变化 `delay` 毫秒之后，才把新值对外给出去。
@@ -33,7 +33,7 @@ export function useDebounced<T>(
    * 于是**永远不会落定**）。用 ref 取最新的一份，同 lib/use-heartbeat.ts。
    */
   const settle = useRef(onSettle);
-  settle.current = onSettle;
+  useLayoutEffect(() => { settle.current = onSettle; }, [onSettle]);
 
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 

@@ -568,7 +568,7 @@ class RouterTest(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('ZHI_TEST_PG_DSN'),
                      '未设置 ZHI_TEST_PG_DSN，跳过真实 PG 用例')
 class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
-    """真实 PG 的端到端：导出 → 改本地 → 恢复 → 核对。
+    """真实 PG 端到端：导出 → 改本地 → 生成隔离产物 → 分别核对两个库。
 
     只在设了 `ZHI_TEST_PG_DSN`（如 `postgresql://u:p@127.0.0.1/testdb`）时执行，
     因为它需要一台真的 PostgreSQL。CI 上可以起一个 service 容器再设这个变量。
@@ -584,7 +584,7 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
                 'enabled': False, 'interval_minutes': 0}
 
     def test_export_then_import(self) -> None:
-        """数据表往返生效；settings 只同步白名单 key，敏感 key 留在本地。
+        """备份中的记录进入隔离产物，线上库的记录和敏感配置保持原值。
 
         安全边界，不是便利性取舍：镜像可能在别人的数据库里，能写回
         github_mirror / update_proxy 就等于能改更新链路，能写回 api_tokens
@@ -609,14 +609,29 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
         self.db.execute("UPDATE settings SET value = '\"https://local-kept\"' "
                         "WHERE key = 'github_mirror'")
         reporter = pgsync._Reporter('import')
-        pgsync.import_from_pg(cfg, reporter)
-        row = self.db.query_one('SELECT note FROM account_notes WHERE uid = ?',
-                                ('pg-roundtrip',))
-        self.assertIsNotNone(row, '数据表应随恢复回来')
-        self.assertEqual(row['note'], 'before')
-        row = self.db.query_one("SELECT value FROM settings WHERE key = 'model_map'")
-        self.assertIsNotNone(row, '白名单里的业务配置应随恢复回来')
-        self.assertEqual(json.loads(row['value']), {'pg': 'x'})
+        result = pgsync.import_from_pg(cfg, reporter)
+        self.assertTrue(result['activation_quarantined'])
+        self.assertFalse(result['live_database_replaced'])
+        self.assertFalse(result['complete_restore_verified'])
+        artifact = config.DATA_DIR / result['artifact']
+        self.assertTrue(artifact.is_file())
+        staged = sqlite3.connect(f'file:{artifact.as_posix()}?mode=ro', uri=True)
+        try:
+            note = staged.execute('SELECT note FROM account_notes WHERE uid = ?',
+                                  ('pg-roundtrip',)).fetchone()
+            self.assertEqual(note, ('before',))
+            row = staged.execute("SELECT value FROM settings WHERE key = 'model_map'").fetchone()
+            self.assertIsNotNone(row, '业务配置应恢复到隔离产物')
+            self.assertEqual(json.loads(row[0]), {'pg': 'x'})
+            self.assertIsNone(staged.execute(
+                "SELECT 1 FROM settings WHERE key = 'github_mirror'").fetchone())
+            self.assertIsNotNone(staged.execute('SELECT reason FROM _wb_restore_quarantine').fetchone())
+        finally:
+            staged.close()
+
+        self.assertIsNone(self.db.query_one('SELECT note FROM account_notes WHERE uid = ?',
+                                            ('pg-roundtrip',)))
+        self.assertIsNone(self.db.query_one("SELECT value FROM settings WHERE key = 'model_map'"))
         row = self.db.query_one(
             "SELECT value FROM settings WHERE key = 'github_mirror'")
         self.assertEqual(json.loads(row['value']), 'https://local-kept',

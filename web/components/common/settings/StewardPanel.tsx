@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useRef, useState, type FormEvent} from 'react';
+import {useEffect, useLayoutEffect, useRef, useState, type FormEvent} from 'react';
 import {ArrowDown, ArrowUpRight, Check, RefreshCw, Send, ShieldCheck, Sparkles} from 'lucide-react';
 import {useAuth} from '@/lib/auth-context';
 import {useI18n} from '@/lib/i18n/provider';
@@ -17,8 +17,8 @@ import {Textarea} from '@/components/ui/textarea';
 
 export function StewardPanel() {
   const {t} = useI18n();
-  const {isAdmin} = useAuth();
-  const data = useAsyncAll({status: stewardApi.status}, []);
+  const {isAdmin, me} = useAuth();
+  const data = useAsyncAll({status: stewardApi.status}, [isAdmin, me?.username, me?.role]);
   const access = evidenceAccess(data.errors.status);
   const status = access === 'forbidden' || access === 'unavailable' ? undefined : data.values.status;
   const current = status?.snapshot;
@@ -31,25 +31,36 @@ export function StewardPanel() {
   const followLatest = useRef(true);
   const [atLatest, setAtLatest] = useState(true);
   const denied = access === 'forbidden' || access === 'unavailable';
-  const visibleMessages = isAdmin && !denied ? messages : [];
-  const canAsk = isAdmin && !access && status?.can_chat && status.capabilities.model_configured && status.available && !status.stale;
-  useHeartbeat(data.refresh, 30000);
-  useEffect(() => () => pending.current?.abort(), []);
-  useEffect(() => {
-    if (followLatest.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
-  }, [messages, busy]);
-  useEffect(() => {
-    if (isAdmin && !denied) return;
-    pending.current?.abort();
+  const owner = JSON.stringify([isAdmin, denied, me?.username, me?.role]);
+  const [conversationOwner, setConversationOwner] = useState(owner);
+  if (conversationOwner !== owner) {
+    setConversationOwner(owner);
     setMessages([]);
     setQuestion('');
     setError('');
     setBusy(false);
-  }, [isAdmin, denied]);
+    setAtLatest(true);
+  }
+  const visibleMessages = isAdmin && !denied ? messages : [];
+  const canAsk = isAdmin && !access && status?.can_chat && status.capabilities.model_configured && status.available && !status.stale;
+  useHeartbeat(data.refresh, 30000);
+  const activeOwner = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    activeOwner.current = owner;
+    followLatest.current = true;
+    return () => {
+      activeOwner.current = null;
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [owner]);
+  useEffect(() => {
+    if (followLatest.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
+  }, [messages, busy]);
 
   async function ask(event: FormEvent) {
     event.preventDefault();
-    if (!canAsk || busy || pending.current || !question.trim()) return;
+    if (activeOwner.current !== owner || !canAsk || busy || pending.current || !question.trim()) return;
     const controller = new AbortController();
     pending.current = controller;
     const prompt = question.trim();

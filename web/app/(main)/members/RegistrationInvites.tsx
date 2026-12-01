@@ -3,11 +3,13 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
 import {portalFetch,portalTime} from '@/lib/portal-api';
 import {useT} from '@/lib/i18n/provider';
+import {useNow} from '@/lib/use-now';
 
 type Invite={id:string;created_at:number;expires_at:number;used_at:number|null;revoked:number};
 type Issued={id:string;code:string;expires_at:number};
 
 export default function RegistrationInvites() {
+  const now=useNow(1000);
   const t=useT();
   const [items,setItems]=useState<Invite[]>([]),[issued,setIssued]=useState<Issued[]>([]);
   const [count,setCount]=useState(1),[days,setDays]=useState(7);
@@ -43,7 +45,7 @@ export default function RegistrationInvites() {
     catch(err){if(mounted.current)setError(err instanceof Error?err.message:t('portal.invites.revokeUncertain'));}
     finally{flight.current=false;if(mounted.current)setBusy(false);}
   }
-  const stateOf=(item:Invite)=>item.used_at?t('portal.invites.used'):item.revoked?t('portal.invites.revoked'):item.expires_at<=Date.now()/1000?t('portal.invites.expired'):t('portal.invites.unused');
+  const stateOf=(item:Invite)=>item.used_at?t('portal.invites.used'):item.revoked?t('portal.invites.revoked'):item.expires_at<=now/1000?t('portal.invites.expired'):t('portal.invites.unused');
   return <section className="portal-panel" aria-labelledby="registration-invites-title">
     <div className="portal-panel-heading"><div><h2 id="registration-invites-title">{t('portal.invites.title')}</h2><p className="portal-small">{t('portal.invites.desc')}</p></div>
       <button className="portal-button" onClick={()=>void refresh()} disabled={busy}>{t('portal.invites.refresh')}</button></div>
@@ -58,6 +60,6 @@ export default function RegistrationInvites() {
       <button className="portal-button" onClick={()=>setIssued([])}>{t('portal.invites.secretSaved')}</button></div>}
     {!items.length&&<p className="portal-empty">{t('portal.invites.empty')}</p>}
     {items.map(item=><article className="portal-account" key={item.id}><div><div className="portal-account-name">{t('portal.invites.item',{id:item.id.slice(0,8)})}</div><p className="portal-small">{t('portal.invites.expiryLine',{state:stateOf(item),time:portalTime(item.expires_at)})}</p></div>
-      <button className="portal-button" disabled={busy||!!item.used_at||!!item.revoked||item.expires_at<=Date.now()/1000} onClick={()=>void revoke(item.id)}>{t('portal.invites.revoke')}</button></article>)}
+      <button className="portal-button" disabled={busy||!!item.used_at||!!item.revoked||item.expires_at<=now/1000} onClick={()=>void revoke(item.id)}>{t('portal.invites.revoke')}</button></article>)}
   </section>;
 }

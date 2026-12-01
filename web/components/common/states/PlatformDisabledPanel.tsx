@@ -1,11 +1,10 @@
 'use client';
 
 import {PowerOff} from 'lucide-react';
-import {useEffect, useState} from 'react';
-
 import {platformApi} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
 import {usePlatform} from '@/lib/platform-context';
+import {useAsyncAll} from '@/lib/use-async-data';
 import {cn} from '@/lib/utils';
 
 /**
@@ -71,33 +70,8 @@ export interface PlatformEnabledState {
  */
 export function usePlatformEnabled(): PlatformEnabledState {
   const {platform} = usePlatform();
-  const [state, setState] = useState<PlatformEnabledState>({enabled: null, note: ''});
-
-  useEffect(() => {
-    let alive = true;
-    setState({enabled: null, note: ''});
-    void (async () => {
-      try {
-        const data = await platformApi.list();
-        if (!alive) return;
-        const row = data.platforms.find(p => p.id === platform);
-        if (!row) {
-          setState({enabled: null, note: ''});
-          return;
-        }
-        // 字段缺失（旧后端）按「已启用」处理，理由同上。
-        setState({
-          enabled: row.enabled === false ? false : true,
-          note: row.note || '',
-        });
-      } catch {
-        if (alive) setState({enabled: null, note: ''});
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [platform]);
-
-  return state;
+  const read = useAsyncAll({matrix: platformApi.list}, [platform]);
+  const row = read.values.matrix?.platforms.find(p => p.id === platform);
+  // Older servers may omit enabled. Only explicit false disables a platform.
+  return row ? {enabled: row.enabled !== false, note: row.note || ''} : {enabled: null, note: ''};
 }

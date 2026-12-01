@@ -27,6 +27,20 @@ jobs:
     needs: frontend
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7 # 17-bookworm
+        env:
+          POSTGRES_DB: zhihui_ci
+          POSTGRES_USER: zhihui_ci
+          POSTGRES_PASSWORD: postgres-ci-fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U zhihui_ci -d zhihui_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +57,11 @@ jobs:
           python3.12 -m venv /tmp/zhihui-gateway-manager-venv
           /tmp/zhihui-gateway-manager-venv/bin/pip install --require-hashes -r server/requirements.hashes.txt
           /tmp/zhihui-gateway-manager-venv/bin/pip install --require-hashes -r tools/requirements-ci.txt
+      - name: Verify the real PostgreSQL recovery artifact
+        env:
+          WB_DATA_DIR: '${{ runner.temp }}/zhihui-pg-fixture'
+          ZHI_TEST_PG_DSN: 'postgresql://zhihui_ci:postgres-ci-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/zhihui_ci'
+        run: /tmp/zhihui-gateway-manager-venv/bin/python -m unittest -v server.tests.test_pgsync.RealPgTest
       - name: No external network, synthetic fixtures only
         run: sudo -n unshare --net env ZH_CI_NET_ISOLATED=1 /tmp/zhihui-gateway-manager-venv/bin/python tools/ci_regression.py --require-static
       - name: Retain manager test counts and explicit skips
@@ -88,7 +107,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
-      - run: npm exec eslint -- .
+      - run: npm run lint
       - run: npm exec tsc -- --noEmit
       - run: npm test
       - run: npm run build:export

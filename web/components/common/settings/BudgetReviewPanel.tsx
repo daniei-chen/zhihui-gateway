@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useId, useRef, useState} from 'react';
+import {useId, useLayoutEffect, useRef, useState} from 'react';
 import {RefreshCw} from 'lucide-react';
 import {useAuth} from '@/lib/auth-context';
 import {useI18n} from '@/lib/i18n/provider';
@@ -12,7 +12,7 @@ import {Button} from '@/components/ui/button';
 const BUCKETS: ReviewBucket[] = ['all', 'new_1h', 'older_1h', 'older_7d', 'upstream_rejected', 'archived_pending'];
 
 export function BudgetReviewPanel() {
-  const {isAdmin} = useAuth();
+  const {isAdmin, me} = useAuth();
   const {t, locale} = useI18n();
   const headingId = useId();
   const [bucket, setBucket] = useState<ReviewBucket>('all');
@@ -20,22 +20,27 @@ export function BudgetReviewPanel() {
   const [revision, setRevision] = useState(0);
   const [page, setPage] = useState<BudgetReviewPage>();
   const [retention, setRetention] = useState<RetentionStatus>();
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(isAdmin);
   const [error, setError] = useState('');
   const [evidence, setEvidence] = useState<{requestId: string; text: string}>();
   const [evidenceBusy, setEvidenceBusy] = useState(false);
   const pendingEvidence = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    pendingEvidence.current?.abort();
+  const username = me?.username;
+  const query = JSON.stringify([isAdmin, username, bucket, cursor, revision]);
+  const [visibleQuery, setVisibleQuery] = useState(query);
+  if (visibleQuery !== query) {
+    setVisibleQuery(query);
     setPage(undefined);
     setEvidence(undefined);
     setRetention(undefined);
     setEvidenceBusy(false);
     setError('');
-    if (!isAdmin) return () => controller.abort();
-    setLoading(true);
+    setLoading(isAdmin);
+  }
+  useLayoutEffect(() => {
+    if (!isAdmin) return;
+    const controller = new AbortController();
     Promise.allSettled([operationalApi.budgetReview(bucket, cursor, controller.signal), operationalApi.retention(controller.signal)])
       .then(([review, archive]) => {
         if (controller.signal.aborted) return;
@@ -49,8 +54,9 @@ export function BudgetReviewPanel() {
     return () => {
       controller.abort();
       pendingEvidence.current?.abort();
+      pendingEvidence.current = null;
     };
-  }, [isAdmin, bucket, cursor, revision]);
+  }, [isAdmin, username, bucket, cursor, revision]);
 
   async function showEvidence(requestId: string) {
     pendingEvidence.current?.abort();

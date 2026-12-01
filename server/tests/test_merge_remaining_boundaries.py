@@ -14,10 +14,8 @@ import pytest
 def load_script(name):
     """加载 `deploy/<name>` 脚本；文件不存在时跳过，而不是报错。
 
-    这里引用的三个脚本（`freeze_from_junit.py`、`probe_prompt_trigger.py`、
-    `web_pool_manifest.py`）**从未提交进本仓库**（`git log --all` 查无记录），
-    而测试从 `2560556` 起就在引用它们。于是任何干净检出都会在这里
-    `FileNotFoundError` 崩掉 11 个用例。
+    `freeze_from_junit.py` 和 `probe_prompt_trigger.py` 从未提交进本仓库，
+    历史契约保留跳过原因。当前资源池走 `web_pool_preflight.py`。
 
     这类「测试引用不存在文件」不该伪装成产品失败，也不该静默通过 ——
     用 skip 把事实写明：脚本缺失，本组契约无从验证。
@@ -160,13 +158,27 @@ def test_retired_asset_tool_has_no_deletion_side_effect(tmp_path,monkeypatch):
     assert sentinel.read_bytes()==b'must survive'
 
 
-def test_pool_empty_missing_and_unsafe_builds_never_pass(tmp_path):
-    pool=load_script('web_pool_manifest.py')
-    (tmp_path/'static').mkdir()
-    assert pool.main(['--pool',str(tmp_path),'--verify'])==2
-    assert pool.main(['--pool',str(tmp_path),'--verify','--build','missing'])==2
-    for name in ('../outside','/outside','a/b','a\\b','..'):
-        with pytest.raises(ValueError):pool.build_dir(tmp_path,name)
+def test_serving_gate_requires_current_build_chunks(tmp_path, monkeypatch, capsys):
+    preflight = load_script('web_pool_preflight.py')
+    web, pool, releases = (tmp_path / name for name in ('web', 'pool', 'releases'))
+    target = releases / 'current-fixture'
+    static = pool / 'static'
+    target.mkdir(parents=True)
+    static.mkdir(parents=True)
+    web.mkdir()
+    (web / 'out').symlink_to(target, target_is_directory=True)
+    (web / 'current.json').write_text(json.dumps({'buildId': target.name}), encoding='utf-8')
+    args = ['--web-root', str(web), '--pool', str(pool), '--releases', str(releases)]
+    # The manifest checks have their own tests. Here even valid older chunks
+    # cannot satisfy the current serving pointer's resource requirement.
+    monkeypatch.setattr(preflight, 'verify_tree', lambda root: (True, 'fixture signed tree'))
+    assert preflight.main(args) == 4
+    assert '池内没有当前 buildId' in capsys.readouterr().out
+    (static / 'old-fixture').mkdir()
+    assert preflight.main(args) == 4
+    assert '池内没有当前 buildId' in capsys.readouterr().out
+    (static / target.name).mkdir()
+    assert preflight.main(args) == 0
 
 
 @pytest.mark.parametrize('body,expected',[

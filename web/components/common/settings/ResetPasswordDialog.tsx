@@ -3,8 +3,7 @@
 import {useId, useState, type ReactNode} from 'react';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {Input} from '@/components/ui/input';
-import {errText, settingsApi} from '@/lib/api';
-import {BASE_PATH} from '@/lib/base-path';
+import {errText, redirectToLogin, settingsApi} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
 import {canResetUserPassword} from '@/lib/managed-user-password';
@@ -72,9 +71,7 @@ export function ResetPasswordDialog({
           // （下一次请求就是 401，会被拦截器直接踢去登录页）。
           if (r?.relogin_required) {
             notify.ok(t('settings.passwordUpdated'), t('settings.passwordRelogin'));
-            window.setTimeout(() => {
-              window.location.href = `${BASE_PATH}/login`;
-            }, 1800);
+            window.setTimeout(redirectToLogin, 1800);
             return;
           }
           notify.ok(t('settings.passwordUpdated'), t('settings.passwordOthersRevoked'));
