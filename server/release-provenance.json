@@ -1,5 +1,5 @@
 {
-  "base_commit": "b7d2ebb4797b1e835798e65d6e67710c4d440e23",
+  "base_commit": "d167d1620b1739766f720592cb8c77a018867dcf",
   "base_release": "v1.6.30",
   "candidate_only": true,
   "database_rollback": false,
@@ -11,7 +11,7 @@
   "repository": "daniei-chen/zhihui-gateway",
   "reviewed_patch_files": {
     ".github/workflows/promote-images.yml": "ce1c5c05e3d1882d92a90dcb0731578ceb9f244164ee1c0c55bdd997851c37d5",
-    ".github/workflows/quality.yml": "406829faa94dfde68a3967483174923239728a6151b9173326b2896f40f44123",
+    ".github/workflows/quality.yml": "b54d163308450ff619e3692efedaa031d8401344fb34b3320b5ee2ce76a4959b",
     ".github/workflows/release.yml": "b0d8e5d2bd79e36fa11e7d4405eb43f65fbae861a1609d4998bad15737a1ef34",
     ".gitignore": "6ab739284bcf237646d21112e6a6147948f7e9044df0e01aa16fcca0dc7e693f",
     ".mailmap": "45199ba03c688d7c8db197e61fedf4f0793e017dda6928bb2d62c77001c0f7ed",
@@ -233,7 +233,7 @@
     "server/writer-capabilities.json": "93e05788149aa1b704b4e72ca81d920ac0443a2c1dd19d3098b7f2b2346922dc",
     "tools/bump_version.py": "55a1b54ce5fbfea09aa539358489fef9c5b4dc920c45780cccb76bdc4a4cfb35",
     "tools/ci_artifacts.py": "a1ab06c969835d3fd635e1591df5db3bc63c3d275d07189d07f7ec4fdb12de40",
-    "tools/ci_regression.py": "c1109830fa90a15c51d483cb8aa64ec2ecbbcbaadcd115267bb12394936ef430",
+    "tools/ci_regression.py": "02cb053ccbce666453afafbeb1f33557270e6d5ad78843a8f86d869757ea04bf",
     "tools/promote_images.py": "549907e811f45b6dde3dc168777cc44bb612f14fe7e5f38050ddb444dbbf4442",
     "tools/release_policy.py": "45dc7003328744a3d1e24ab4e10c83ffd5be96a34d1228d4783b99b31f5c7ca9",
     "tools/requirements-ci.txt": "1223c02de70f5b3461879223b78c17f5138025bfcdf6c40dbb45d584791ec5cd",

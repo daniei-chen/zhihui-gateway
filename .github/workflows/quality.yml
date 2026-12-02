@@ -63,7 +63,7 @@ jobs:
           ZHI_TEST_PG_DSN: 'postgresql://zhihui_ci:postgres-ci-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/zhihui_ci'
         run: /tmp/zhihui-gateway-manager-venv/bin/python -m unittest -v server.tests.test_pgsync.RealPgTest
       - name: No external network, synthetic fixtures only
-        run: sudo -n unshare --net env ZH_CI_NET_ISOLATED=1 /tmp/zhihui-gateway-manager-venv/bin/python tools/ci_regression.py --require-static
+        run: sudo -n unshare --net env ZH_CI_NET_ISOLATED=1 GITHUB_ACTIONS=true /tmp/zhihui-gateway-manager-venv/bin/python tools/ci_regression.py --require-static
       - name: Retain manager test counts and explicit skips
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -165,7 +165,7 @@ jobs:
           /tmp/zhihui-gateway-gateway-venv/bin/pip install --require-hashes -r server/requirements.hashes.txt
           /tmp/zhihui-gateway-gateway-venv/bin/pip install --require-hashes -r tools/requirements-ci.txt
           /tmp/zhihui-gateway-gateway-venv/bin/python -m compileall -q server
-          sudo -n unshare --net env ZH_CI_NET_ISOLATED=1 /tmp/zhihui-gateway-gateway-venv/bin/python tools/ci_regression.py --require-static
+          sudo -n unshare --net env ZH_CI_NET_ISOLATED=1 GITHUB_ACTIONS=true /tmp/zhihui-gateway-gateway-venv/bin/python tools/ci_regression.py --require-static
       - name: Retain gateway test counts and explicit skips
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

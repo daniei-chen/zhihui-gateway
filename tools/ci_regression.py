@@ -741,6 +741,12 @@ def _module_of(test_id: str, modules) -> str:
     return test_id.rsplit('.', 1)[0]
 
 
+def _annotate_github_error(message: str) -> None:
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        escaped = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+        print(f'::error::{escaped}', file=sys.stderr, flush=True)
+
+
 def _skip_floor(per_module: dict, modules, *, track: str) -> list:
     """整模块「执行条数 = 0」判失败；登记了豁免的放行并打印一行说明。
 
@@ -760,6 +766,8 @@ def _skip_floor(per_module: dict, modules, *, track: str) -> list:
             continue
         violations.append({'module': name, 'tests': row['tests'], 'skipped': row['skipped']})
     if violations:
+        names = ', '.join(item['module'] for item in violations[:5])
+        _annotate_github_error(f'{track}: {len(violations)} modules had no executed tests: {names}')
         print(f'{track} 有 {len(violations)} 个模块一条用例都没跑：', file=sys.stderr)
         for item in violations:
             if item['tests'] == 0:
@@ -858,6 +866,13 @@ def pytest_suite() -> dict:
         if not ok:
             output = (proc.stdout or '') + (proc.stderr or '')
             print('\n'.join(line[:1000] for line in output.splitlines()[-45:]), file=sys.stderr)
+            failed = [
+                f'{case.get("classname", "")}.{case.get("name", "")}'
+                for case in cases
+                if case.find('failure') is not None or case.find('error') is not None
+            ]
+            for test_id in failed[:5]:
+                _annotate_github_error(f'pytest: {test_id}')
         print(f'历史 pytest 回归：{passed} passed / {counts["skipped"]} skipped')
         skipped = [{'test': row.get('classname', '') + '.' + row.get('name', ''),
                     'reason': row.find('skipped').get('message', '')}
@@ -1003,6 +1018,8 @@ def main(argv: list[str] | None = None) -> int:
             verbosity=1,
             resultclass=lambda *a, **k: _CountingResult(*a, modules=MODULES, **k))
         result = runner.run(suite)
+        for test, _ in (result.failures + result.errors)[:5]:
+            _annotate_github_error(f'unittest: {test.id()}')
         backend_nonempty = result.testsRun > 0 and not empty_modules
         if not backend_nonempty:
             print(f'Backend discovery produced empty modules: {empty_modules}', file=sys.stderr)
@@ -1017,6 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
             if gate.get('required') and gate.get('ok') is not True:
                 print(f'{name} required gate failed: {gate.get("reason", gate)}',
                       file=sys.stderr)
+                _annotate_github_error(f'Required regression gate failed: {name}')
         summary = {
             "modules": list(MODULES),
             "tests": result.testsRun,
