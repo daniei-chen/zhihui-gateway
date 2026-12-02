@@ -442,7 +442,8 @@ def _bearer(request: Request) -> str:
 # Manager owns ingress limits. A legacy upstream setting may only tighten them.
 # Serialized, transformed bodies have a separate finite egress limit.
 _BODY_LIMIT_TTL = 10
-_body_limit_cache: dict[str, float | int] = {'at': 0.0, 'bytes': 0, 'source': ''}
+_body_limit_cache: dict[str, float | int | str] = {'at': 0.0, 'bytes': 0, 'source': ''}
+BODY_LIMIT_SETTING = 'gateway_max_body_mb'
 DEFAULT_MAX_BODY_MB = max(1, _env_int('WB_GATEWAY_MAX_BODY_MB', 64))
 # 本端硬顶：上游配置再大也不越过它（保护本进程内存，见上面的说明）
 BODY_CEILING_MB = max(1, _env_int('WB_GATEWAY_MAX_BODY_CEILING_MB', 1024))
@@ -457,17 +458,8 @@ def _env_set(name: str) -> bool:
     return value != ''
 
 
-def max_body_bytes() -> int:
-    """当前生效的请求体上限（字节）。
-
-    本端 WB_GATEWAY_MAX_BODY_MB 与硬顶取较小值；旧 server.max_body_mb
-    只允许进一步收紧，不能放大本端上限。
-    10 秒缓存：改配置很快生效，又不必每请求读文件。
-    """
-    now = time.time()
-    cached = int(_body_limit_cache['bytes'])
-    if cached and 0 <= now - float(_body_limit_cache['at']) < _BODY_LIMIT_TTL:
-        return cached
+def body_limit_settings() -> dict:
+    """Resolve the saved operator choice within the current deployment limit."""
     limit_mb = DEFAULT_MAX_BODY_MB
     source = 'env' if _env_set('WB_GATEWAY_MAX_BODY_MB') else ''
     try:
@@ -482,11 +474,34 @@ def max_body_bytes() -> int:
     if limit_mb > BODY_CEILING_MB:
         limit_mb = BODY_CEILING_MB
         source = f'{source}+ceiling' if source else 'ceiling'
-    limit = limit_mb * 1024 * 1024
-    _body_limit_cache['at'] = now
-    _body_limit_cache['bytes'] = limit
-    _body_limit_cache['source'] = source
-    _BODY_LIMIT_SOURCE['value'] = source
+    configured = db.get_setting(BODY_LIMIT_SETTING)
+    if type(configured) is not int or configured < 1:
+        configured = None
+    effective = limit_mb
+    if configured is not None and configured < limit_mb:
+        effective, source = configured, 'admin'
+    return {'configured_mb': configured, 'deployment_mb': limit_mb,
+            'effective_mb': effective, 'source': source}
+
+
+def invalidate_body_limit_cache() -> None:
+    global _body_limit_cache
+    _body_limit_cache = {'at': 0.0, 'bytes': 0, 'source': ''}
+
+
+def max_body_bytes() -> int:
+    """Cache the effective ingress limit for at most ten seconds across workers."""
+    now = time.time()
+    cache = _body_limit_cache
+    cached = int(cache['bytes'])
+    if cached and 0 <= now - float(cache['at']) < _BODY_LIMIT_TTL:
+        _BODY_LIMIT_SOURCE['value'] = str(cache['source'])
+        return cached
+    settings = body_limit_settings()
+    limit = settings['effective_mb'] * 1024 * 1024
+    # A save can replace the cache while this request reads the old value.
+    cache.update(at=now, bytes=limit, source=settings['source'])
+    _BODY_LIMIT_SOURCE['value'] = settings['source']
     return limit
 
 
@@ -539,7 +554,9 @@ def _payload_too_large(limit: int) -> JSONResponse:
     """Describe the actual Manager/legacy restriction, never promise unlimited upstreams."""
     mb = limit // 1024 // 1024
     source = _BODY_LIMIT_SOURCE.get('value') or ''
-    if source == 'upstream':
+    if source == 'admin':
+        where = '该上限由管理员在设置中的 API 请求体上限设定'
+    elif source == 'upstream':
         where = ('旧 config.json 的 server.max_body_mb 进一步收紧了上限；'
                  '它不能放大本端 WB_GATEWAY_MAX_BODY_MB 或硬顶')
     elif source == 'upstream+ceiling':

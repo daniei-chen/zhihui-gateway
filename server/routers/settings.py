@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 from .. import db, security
 from ..iputil import client_ip
 from ..services import modelmap, reload, updater, wb2api
+from . import gateway
 
 router = APIRouter(prefix='/api', tags=['settings'])
 
@@ -18,6 +19,29 @@ router = APIRouter(prefix='/api', tags=['settings'])
 _AUDIT_SENSITIVE_KEY_MARKERS = (
     'key', 'token', 'secret', 'password', 'credential', 'authorization',
 )
+
+
+class GatewayBodyLimitIn(BaseModel):
+    max_body_mb: int | None = Field(strict=True, ge=1)
+
+
+@router.get('/settings/gateway-body-limit')
+def get_gateway_body_limit(user: dict = Depends(security.require_session_admin)) -> dict:
+    return gateway.body_limit_settings()
+
+
+@router.put('/settings/gateway-body-limit')
+def save_gateway_body_limit(body: GatewayBodyLimitIn,
+                            user: dict = Depends(security.require_session_admin)) -> dict:
+    limit = gateway.body_limit_settings()['deployment_mb']
+    selected = body.max_body_mb
+    if selected is not None and selected > limit:
+        raise HTTPException(status_code=400, detail=f'请求体上限须在 1 到 {limit} MiB 之间')
+    db.set_setting(gateway.BODY_LIMIT_SETTING, selected)
+    gateway.invalidate_body_limit_cache()
+    security.audit(user, 'update_gateway_body_limit', '',
+                   '跟随部署上限' if selected is None else f'{selected} MiB')
+    return gateway.body_limit_settings()
 
 
 def _audit_scalar_value(name: str, value: object) -> str:

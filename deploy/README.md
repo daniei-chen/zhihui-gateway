@@ -223,7 +223,7 @@ server {
     ssl_certificate     /path/fullchain.pem;
     ssl_certificate_key /path/privkey.pem;
 
-    client_max_body_size 16m;   # 需大于管理端 8 MiB 的网关请求体上限
+    client_max_body_size 64m;   # 与默认网关请求体上限对齐
 
     location / {
         proxy_pass http://127.0.0.1:7864;

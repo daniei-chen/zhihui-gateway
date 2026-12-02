@@ -191,6 +191,16 @@ const originReady = new Promise((resolve, reject) => {
       assert.deepEqual(result.blockedRequests, [], 'browser attempted a non-loopback request');
     };
     const cfgEntered = deferred(), cfgRelease = deferred(), cfgRequests = [], apiCalls = [];
+    let gatewayLimit = null;
+    const gatewayLimitWrites = [];
+    await page.route('**/api/settings/gateway-body-limit*', async route => {
+      if (!sameOrigin(route)) return route.abort();
+      if (route.request().method() === 'PUT') {
+        gatewayLimit = route.request().postDataJSON().max_body_mb;
+        gatewayLimitWrites.push(gatewayLimit);
+      }
+      await route.fulfill({json: {configured_mb: gatewayLimit, deployment_mb: 64, effective_mb: gatewayLimit ?? 64}});
+    });
     await page.route('**/api/**', async route => {
       if (!sameOrigin(route)) return route.abort();
       const url = new URL(route.request().url());
@@ -337,6 +347,20 @@ const originReady = new Promise((resolve, reject) => {
       } else await route.fulfill({json: config});
     });
     await readyResponses(page, origin, ['/api/settings/upstream'], () => page.goto(origin + '/settings/upstream/'));
+    const limitPanel = page.getByRole('region', {name: zh.settings.gatewayBodyLimit, exact: true});
+    const limitInput = limitPanel.getByRole('spinbutton', {name: zh.settings.gatewayBodyLimitInput, exact: true});
+    const saveLimit = limitPanel.getByRole('button', {name: zh.common.save, exact: true});
+    await limitInput.fill('32');
+    await saveLimit.click();
+    await limitPanel.getByText(zh.settings.gatewayBodyLimitCurrent.replace('{size}', '32'), {exact: true}).waitFor();
+    await readyResponses(page, origin, ['/api/settings/gateway-body-limit'], () => page.reload());
+    await limitPanel.getByText(zh.settings.gatewayBodyLimitCurrent.replace('{size}', '32'), {exact: true}).waitFor();
+    assert.equal(await limitInput.inputValue(), '32');
+    await limitInput.fill('');
+    await saveLimit.click();
+    await limitPanel.getByText(zh.settings.gatewayBodyLimitCurrent.replace('{size}', '64'), {exact: true}).waitFor();
+    assert.deepEqual(gatewayLimitWrites, [32, null]);
+    result.scenarios.push('administrators can save and reset the gateway request body limit');
     const checkin = page.getByRole('switch', {name: '自动签到', exact: true});
     const fingerprint = page.getByRole('switch', {name: '出站请求指纹脱敏', exact: true});
     const schedule = page.getByText('定时任务', {exact: true})

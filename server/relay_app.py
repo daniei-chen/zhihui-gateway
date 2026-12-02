@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 
-from .rollingrelay import INFERENCE_PATHS, StreamingRelay
+from .rollingrelay import INFERENCE_PATHS, MAX_BUFFERED_BODY, StreamingRelay
 
 
 def _address(name: str, default: str) -> str:
@@ -38,6 +38,7 @@ relay = StreamingRelay(
     },
     os.environ.get("WB_RELAY_ROUTE_FILE", "/opt/workbuddy-manager/data/relay-route.json"),
     maximum=int(os.environ.get("WB_RELAY_MAX_CONNECTIONS", "128")),
+    max_body_bytes=int(os.environ.get("WB_RELAY_MAX_BODY_MB", str(MAX_BUFFERED_BODY // 1024**2))) * 1024**2,
     allowed_paths=_paths(),
 )
 

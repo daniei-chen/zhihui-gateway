@@ -405,6 +405,7 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'POST /api/security/rules',
         'POST /api/sessions/revoke',
         'POST /api/settings/upstream',
+        'PUT /api/settings/gateway-body-limit',
         'POST /api/steward/settings/recipients',
         'POST /api/steward/settings/recipients/remove',
         # 离线升级包（issue #153）：上传的是**可执行的代码包**，且下一步就是落盘重启

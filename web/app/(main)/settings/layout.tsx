@@ -59,6 +59,7 @@ import {useAuth} from '@/lib/auth-context';
 import {UpdatePanel} from '@/components/common/settings/UpdatePanel';
 import {PgSyncPanel} from '@/components/common/settings/PgSyncPanel';
 import {ProxyPanel} from '@/components/common/settings/ProxyPanel';
+import {GatewayBodyLimitPanel} from '@/components/common/settings/GatewayBodyLimitPanel';
 import {TokensPanel} from '@/components/common/settings/TokensPanel';
 import {ChangelogPanel} from '@/components/common/settings/ChangelogPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
@@ -553,8 +554,7 @@ const PROMPT_FIELDS: Field[] = [
  * 这里保留字段是为了**兼容仍跑旧版上游的部署**：那些部署的这个键依然生效，界面上
  * 还能调。新建部署在新上游上会看到它「未生效」的提示。
  *
- * 本端自己的请求体上限是另一个东西（`WB_GATEWAY_MAX_BODY_MB`，默认 32 MB）——
- * 那是本网关读进内存前必须有的保护，与上游无关，因此不在这里暴露（要改改环境变量）。
+ * 网关的入站限制由上方的 API 请求体上限卡片单独管理。
  */
 const SERVER_FIELDS: Field[] = [
   {
@@ -562,7 +562,7 @@ const SERVER_FIELDS: Field[] = [
     kind: 'num',
     label: '请求体上限（旧版上游）',
     desc: '仅对**旧版**上游生效：上游 9d1a21b 起已移除该配置、不再限制请求体大小。'
-      + '本网关自身的入站上限由环境变量 WB_GATEWAY_MAX_BODY_MB 控制（默认 32 MB）',
+      + '本网关自身的入站上限在「API 请求体上限」中设置',
     unit: 'MB',
     min: 1,
     max: 256,
@@ -1512,6 +1512,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
         {/* ═══ 上游配置 ═══ */}
         <TabsContent value="upstream" className="mt-3 space-y-3">
+          {isAdmin && <GatewayBodyLimitPanel key={JSON.stringify(writeScope)} />}
           {/* 多上游（账号池分组）：密钥绑定上游 = 请求只走那个池，见 server/upstreamsvc.py。
               放在 config.json 字段之前：它是「本端接了几个上游」的清单，
               而下面那批字段描述的是**默认上游自身**的配置。 */}
