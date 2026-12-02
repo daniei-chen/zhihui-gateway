@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useRef} from 'react';
+import {useEffect, useLayoutEffect, useRef} from 'react';
 
 /**
  * 心跳刷新：页面停留期间按固定间隔重新拉取数据。
@@ -12,9 +12,10 @@ import {useEffect, useRef} from 'react';
  *  - 重新切回该标签页时立即刷新一次，避免看到切走之前的旧数据。
  */
 export function useHeartbeat(fn: () => unknown | Promise<unknown>, ms: number) {
-  // 用 ref 保存最新的回调，这样 fn 每次渲染变化都不会重建定时器
+  // Publish only committed callbacks. A suspended/abandoned render must not
+  // change the callback used by the still-visible page's timer.
   const ref = useRef(fn);
-  ref.current = fn;
+  useLayoutEffect(() => { ref.current = fn; }, [fn]);
 
   useEffect(() => {
     let busy = false;

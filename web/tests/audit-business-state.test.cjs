@@ -43,11 +43,13 @@ function hooks() {
       });
     },
   };
+  react.useLayoutEffect = react.useEffect;
   return {
     react,
     render(fn) { cursor = 0; return fn(); },
     effects() { const work = pending; pending = []; work.forEach(fn => fn()); },
     unmount() { slots.forEach(slot => slot?.cleanup?.()); },
+    snapshot() { return slots.map(slot => slot?.value); },
   };
 }
 const jsx = (type, props) => ({type, props});
@@ -82,6 +84,7 @@ function common(h, overrides = {}) {
     '@/lib/auth-context': {useAuth: () => ({isAdmin: true, role: 'admin', me: {username: 'admin'}})},
     '@/lib/utils': {cn: (...values) => values.filter(Boolean).join(' ')},
     '@/lib/format': {fmtDateTime: String, fmtNumber: String, fmtAgo: String},
+    '@/lib/use-now': {useNow: () => Date.now()},
     '@/lib/base-path': {BASE_PATH: '/fixture'},
     ...overrides,
   };
@@ -92,6 +95,422 @@ const find = (tree, type, predicate = () => true) => {
   return node.props;
 };
 const button = (tree, text) => find(tree, 'Button', props => JSON.stringify(props.children)?.includes(text));
+
+test('readonly task status retry remains outside the disabled command fieldset', async () => {
+  const h = hooks(); let reads = 0;
+  const {TaskRunnerPanel} = load('components/common/tasks/TaskRunnerPanel.tsx', common(h, {
+    '@/lib/auth-context': {useAuth: () => ({isAdmin: false})},
+    '@/lib/i18n/taskrun': {translateRunLine: String},
+    '@/lib/use-task-run': {useTaskRun: () => ({status: null, busy: false, ready: false,
+      canStop: false, error: true, loading: false, confirmFull: false, setConfirmFull() {}, run() {}, stop() {},
+      retry: async () => {reads++;}})},
+  }));
+  const tree = h.render(TaskRunnerPanel);
+  const fieldset = nodes(tree).find(node => node.type === 'fieldset');
+  const error = nodes(tree).find(node => node.type === 'LoadError');
+  assert.equal(fieldset.props.disabled, true); assert.ok(error);
+  assert.equal(nodes(fieldset).includes(error), false);
+  await error.props.onRetry(); assert.equal(reads, 1); h.unmount();
+});
+
+function accountDialogFixture(kind) {
+  const h = hooks(), requests = [], notices = [], closes = [], saved = [], formats = [];
+  let username = 'admin-one', admin = true, platform = 'workbuddy', realm = 'cn';
+  let clock = new Date(2026, 11, 1, 1, 0, 0).getTime();
+  class DialogDate extends Date {
+    constructor(...args) {super(...(args.length ? args : [clock]));}
+    static now() {return clock;}
+  }
+  const row = suffix => ({file: suffix + '.json', uid: suffix, nickname: suffix,
+    note: 'stored ' + suffix, weight: 1, cooling: false});
+  const group = id => ({id, name: 'group-' + id, base_url: 'http://127.0.0.1:17863',
+    auth_dir: '/synthetic/group-' + id, enabled: true, api_key: '', note: ''});
+  const props = {open: true, account: row('A'), upstreamId: null, fromGroupId: 1,
+    groups: [group(1), group(9)], editing: group(1), defaultUpstream: group(0),
+    onOpenChange: value => {closes.push(value); props.open = value;},
+    onSaved: value => saved.push(value ?? kind), onSuccess: () => saved.push(kind), onMoved: () => saved.push(kind)};
+  const request = (method, args) => {const work = {...deferred(), method, args}; requests.push(work); return work.promise;};
+  const mocks = common(h, {
+    '@/lib/auth-context': {useAuth: () => ({isAdmin: admin, me: {username, role: admin ? 'admin' : 'viewer'}})},
+    '@/lib/platform-context': {usePlatform: () => ({platform})},
+    '@/lib/realm-context': {useRealm: () => ({realm})},
+    '@/lib/format': {fmtDateTime: value => {formats.push(value); return String(value);}, fmtRemain: String},
+    '@/lib/use-now': {useNow: () => clock},
+    '@/lib/toast': {notify: {ok: value => notices.push(value), err: value => notices.push(value), info: value => notices.push(value)}},
+    '@/lib/api': {errText: String,
+      accountApi: Object.fromEntries(['setNote', 'setWeight', 'forceCooling', 'move'].map(method =>
+        [method, (...args) => request(method, args)])),
+      upstreamsApi: Object.fromEntries(['create', 'update'].map(method => [method, (...args) => request(method, args)]))},
+    globals: {Date: DialogDate},
+  });
+  let dialogHook;
+  mocks['@/lib/use-dialog-form'] = {useDialogForm: options => {
+    dialogHook ??= load('lib/use-dialog-form.ts', mocks).useDialogForm;
+    return dialogHook(options);
+  }};
+  const relative = kind === 'upstream' ? 'common/upstreams/UpstreamFormDialog'
+    : 'common/accounts/' + {note: 'AccountNoteDialog', weight: 'AccountWeightDialog',
+      cooling: 'AccountCoolingDialog', move: 'MoveAccountDialog'}[kind];
+  const exported = load('components/' + relative + '.tsx', mocks);
+  const component = exported[relative.split('/').at(-1)];
+  const render = () => h.render(() => component(props));
+  const settle = async () => {render(); h.effects(); await flush(); const tree = render(); h.effects(); return tree;};
+  const prepare = () => {
+    const tree = render();
+    if (kind === 'move') find(tree, 'Select').onValueChange('9');
+    else if (kind === 'cooling') find(tree, 'Input', p => p.placeholder === 'accounts.forceCoolingReasonPlaceholder')
+      .onChange({target: {value: 'synthetic reason'}});
+    else find(tree, 'Input').onChange({target: {value: kind === 'weight' ? '2.5' : 'local draft'}});
+  };
+  const action = () => nodes(render()).filter(node => node.type === 'Button' && node.props.onClick).at(-1).props;
+  const result = () => ({note: 'saved note', weight: 2.5, ok: true, to: {name: 'group-9'}, id: 9, name: 'saved group'});
+  return {h, props, requests, notices, closes, saved, formats, row, group, render, settle, prepare, action, result,
+    setUsername: value => {username = value;}, setAdmin: value => {admin = value;},
+    setPlatform: value => {platform = value;}, setRealm: value => {realm = value;}, setClock: value => {clock = value;}};
+}
+
+for (const kind of ['note', 'weight', 'cooling', 'move', 'upstream']) {
+test(`${kind} dialog ignores a previous save after closing and opening a different target`, async () => {
+  const f = accountDialogFixture(kind); await f.settle(); f.prepare();
+  const old = f.action().onClick();
+  f.props.open = false; await f.settle();
+  f.props.open = true; f.props.account = f.row('B'); f.props.editing = f.group(2); await f.settle(); f.prepare();
+  const current = f.action().onClick();
+  assert.equal(f.requests.length, 2);
+  f.requests[0].resolve(f.result()); await old; await f.settle();
+  assert.deepEqual(f.closes, []); assert.deepEqual(f.saved, []); assert.deepEqual(f.notices, []);
+  assert.equal(f.props.open, true); assert.equal(f.action().disabled, true);
+  f.requests[1].resolve(f.result()); await current; await f.settle();
+  assert.deepEqual(f.closes, [false]); assert.equal(f.saved.length, 1);
+  f.h.unmount();
+});
+
+test(`${kind} dialog rejects duplicate submissions before another render`, async () => {
+  const f = accountDialogFixture(kind); await f.settle(); f.prepare();
+  const submit = f.action().onClick, first = submit(), second = submit();
+  assert.equal(f.requests.length, 1);
+  f.requests[0].resolve(f.result()); await Promise.all([first, second]);
+  f.h.unmount();
+});
+
+test(`${kind} dialog failures after unmount do not notify or close anything`, async () => {
+  const f = accountDialogFixture(kind); await f.settle(); f.prepare();
+  const pending = f.action().onClick(); f.h.unmount();
+  f.requests[0].reject(new Error('synthetic obsolete dialog failure')); await pending;
+  assert.deepEqual(f.notices, []); assert.deepEqual(f.closes, []); assert.deepEqual(f.saved, []);
+});
+
+test(`${kind} dialog rejects an old submit handler after closing`, async () => {
+  const f = accountDialogFixture(kind); await f.settle(); f.prepare();
+  const submit = f.action().onClick;
+  f.props.open = false; await f.settle(); await submit();
+  assert.equal(f.requests.length, 0); assert.deepEqual(f.notices, []);
+  f.h.unmount();
+});
+
+test(`${kind} dialog current failure retains the draft and permits an explicit retry`, async () => {
+  const f = accountDialogFixture(kind); await f.settle(); f.prepare();
+  const first = f.action().onClick();
+  f.requests[0].reject(new Error('synthetic current dialog failure')); await first; await f.settle();
+  assert.equal(f.props.open, true); assert.equal(f.action().disabled, false);
+  const second = f.action().onClick(); assert.equal(f.requests.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.requests[1].args)), JSON.parse(JSON.stringify(f.requests[0].args)));
+  f.requests[1].resolve(f.result()); await second;
+  assert.deepEqual(f.closes, [false]); assert.equal(f.saved.length, 1);
+  f.h.unmount();
+});
+}
+
+for (const kind of ['note', 'weight', 'cooling', 'move']) {
+test(`${kind} dialog distinguishes pools even when their account filenames match`, async () => {
+  const f = accountDialogFixture(kind); await f.settle(); f.prepare();
+  const old = f.action().onClick();
+  f.props.upstreamId = 2; f.props.fromGroupId = 2; await f.settle(); f.prepare();
+  const current = f.action().onClick(); assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].args.at(-1), 2);
+  f.requests[0].resolve(f.result()); await old; await f.settle();
+  assert.deepEqual(f.closes, []); assert.deepEqual(f.notices, []); assert.equal(f.action().disabled, true);
+  f.requests[1].resolve(f.result()); await current;
+  assert.deepEqual(f.closes, [false]); f.h.unmount();
+});
+}
+
+for (const kind of ['note', 'weight', 'upstream']) {
+test(`${kind} dialog metadata refresh preserves editing and reopening uses the latest values`, async () => {
+  const f = accountDialogFixture(kind); await f.settle(); f.prepare();
+  if (kind === 'upstream') find(f.render(), 'Input', p => p.placeholder === 'upstreams.fieldKeyPlaceholder')
+    .onChange({target: {value: 'synthetic-draft-key'}});
+  f.props.account = {...f.props.account, note: 'server refreshed note', weight: 8};
+  f.props.editing = {...f.props.editing, name: 'server refreshed group'};
+  await f.settle();
+  assert.equal(find(f.render(), 'Input').value, kind === 'weight' ? '2.5' : 'local draft');
+  if (kind === 'upstream') assert.equal(find(f.render(), 'Input', p => p.placeholder === 'upstreams.fieldKeyPlaceholder').value,
+    'synthetic-draft-key');
+  f.props.open = false; await f.settle(); f.props.open = true; await f.settle();
+  assert.equal(find(f.render(), 'Input').value, {note: 'server refreshed note', weight: '8', upstream: 'server refreshed group'}[kind]);
+  f.h.unmount();
+});
+}
+
+for (const change of ['identity', 'permission', 'platform', 'realm']) {
+test(`dialog writes from an obsolete ${change} cannot close or notify the current context`, async () => {
+  const f = accountDialogFixture('note'); await f.settle(); f.prepare();
+  const old = f.action().onClick();
+  ({identity: () => f.setUsername('admin-two'), permission: () => f.setAdmin(false),
+    platform: () => f.setPlatform('doubaowork'), realm: () => f.setRealm('global')})[change]();
+  await f.settle();
+  f.requests[0].resolve(f.result()); await old; await f.settle();
+  assert.deepEqual(f.closes, []); assert.deepEqual(f.notices, []); assert.deepEqual(f.saved, []);
+  if (change === 'permission') {
+    assert.equal(f.action().disabled, true); await f.action().onClick(); assert.equal(f.requests.length, 1);
+  }
+  f.h.unmount();
+});
+}
+
+test('upstream creation follows late defaults while retaining the name and credential draft', async () => {
+  const f = accountDialogFixture('upstream'); f.props.editing = null; f.props.defaultUpstream = null;
+  await f.settle(); f.prepare();
+  find(f.render(), 'Input', p => p.placeholder === 'upstreams.fieldKeyPlaceholder')
+    .onChange({target: {value: 'synthetic-new-group-key'}});
+  f.props.defaultUpstream = f.group(0); await f.settle();
+  assert.equal(find(f.render(), 'Input').value, 'local draft');
+  assert.equal(find(f.render(), 'Input', p => p.placeholder === 'http://127.0.0.1:7863').value, f.group(0).base_url);
+  const pending = f.action().onClick();
+  const body = f.requests[0].args[0];
+  assert.equal(f.requests[0].method, 'create'); assert.equal(body.api_key, 'synthetic-new-group-key');
+  assert.equal(body.base_url, f.group(0).base_url); assert.match(body.auth_dir, /^\/synthetic\//);
+  assert.equal('baseTouched' in body, false); assert.equal('dirTouched' in body, false);
+  f.requests[0].resolve(f.result()); await pending; f.h.unmount();
+});
+
+test('upstream default refresh never overwrites a manually entered URL or account directory', async () => {
+  const f = accountDialogFixture('upstream'); f.props.editing = null; await f.settle(); f.prepare();
+  find(f.render(), 'Input', p => p.placeholder === 'http://127.0.0.1:7863')
+    .onChange({target: {value: 'http://127.0.0.1:17999'}});
+  find(f.render(), 'Input', p => p.placeholder === 'upstreams.fieldDirPlaceholder')
+    .onChange({target: {value: '/synthetic/manual-directory'}});
+  f.props.defaultUpstream = {...f.group(0), base_url: 'http://127.0.0.1:17888', auth_dir: '/different/root/auths'};
+  await f.settle(); const pending = f.action().onClick();
+  assert.equal(f.requests[0].args[0].base_url, 'http://127.0.0.1:17999');
+  assert.equal(f.requests[0].args[0].auth_dir, '/synthetic/manual-directory');
+  f.requests[0].resolve(f.result()); await pending; f.h.unmount();
+});
+
+test('closing an upstream form purges its credential draft before effects', async () => {
+  const f = accountDialogFixture('upstream'); await f.settle();
+  find(f.render(), 'Input', p => p.placeholder === 'upstreams.fieldKeyPlaceholder')
+    .onChange({target: {value: 'synthetic-private-upstream-draft'}});
+  assert.match(JSON.stringify(f.h.snapshot()), /synthetic-private-upstream-draft/);
+  f.props.open = false; f.render();
+  assert.doesNotMatch(JSON.stringify(f.h.snapshot()), /synthetic-private-upstream-draft/);
+  f.h.effects(); f.h.unmount();
+});
+
+test('weight validation failure releases the dialog without sending an invalid mutation', async () => {
+  const f = accountDialogFixture('weight'); await f.settle();
+  find(f.render(), 'Input').onChange({target: {value: '101'}}); await f.action().onClick(); await f.settle();
+  assert.equal(f.requests.length, 0); assert.equal(f.action().disabled, false); assert.equal(f.props.open, true);
+  f.prepare(); const retry = f.action().onClick();
+  assert.equal(f.requests[0].args[1], 2.5); f.requests[0].resolve(f.result()); await retry; f.h.unmount();
+});
+
+test('a rejected cooling response stays open and releases the current dialog for retry', async () => {
+  const f = accountDialogFixture('cooling'); await f.settle(); f.prepare();
+  const pending = f.action().onClick();
+  f.requests[0].resolve({ok: false, message: 'synthetic cooling rejected'}); await pending; await f.settle();
+  assert.equal(f.props.open, true); assert.equal(f.action().disabled, false); assert.deepEqual(f.closes, []);
+  assert.deepEqual(f.notices, ['synthetic cooling rejected']); f.h.unmount();
+});
+
+test('next-four cooling computes its duration when submitted, including between clock ticks', async () => {
+  const f = accountDialogFixture('cooling'); await f.settle();
+  button(f.render(), 'accounts.forceCoolingNext4AM').onClick(); await f.settle();
+  const submit = f.action().onClick;
+  f.setClock(new Date(2026, 11, 1, 2, 0, 0).getTime());
+  const pending = submit();
+  assert.equal(f.requests[0].args[1].duration_seconds, 2 * 3600);
+  f.requests[0].resolve(f.result()); await pending; f.h.unmount();
+});
+
+test('an existing cooling deadline stays anchored while the visible clock advances', async () => {
+  const f = accountDialogFixture('cooling');
+  f.props.account = {...f.props.account, cooling: true, cool_remaining_sec: 7200};
+  f.props.observedAt = new Date(2026, 11, 1, 1, 0, 0).getTime();
+  await f.settle(); f.formats.length = 0;
+  f.setClock(new Date(2026, 11, 1, 2, 0, 0).getTime()); f.render();
+  assert.ok(f.formats.includes(new Date(2026, 11, 1, 3, 0, 0).getTime()));
+  f.h.unmount();
+});
+
+function tokensFixture() {
+  const h = hooks(), reads = [], creates = [], changes = [], removals = [], notices = [];
+  let username = 'admin-one', admin = true;
+  const enqueue = (queue, body) => {const work = {...deferred(), body}; queue.push(work); return work.promise;};
+  const {TokensPanel} = load('components/common/settings/TokensPanel.tsx', common(h, {
+    '@/lib/auth-context': {useAuth: () => ({isAdmin: admin, me: {username, role: admin ? 'admin' : 'viewer'}})},
+    '@/lib/use-async-data': liveAsyncHook(h),
+    '@/lib/toast': {notify: {ok: value => notices.push(value), err: value => notices.push(value)}},
+    '@/lib/api': {errText: String, tokenApi: {
+      list: () => enqueue(reads), create: body => enqueue(creates, body),
+      update: (id, body) => enqueue(changes, {id, ...body}), remove: id => enqueue(removals, {id}),
+    }},
+  }));
+  const render = () => h.render(TokensPanel);
+  const settle = async () => {render(); h.effects(); await flush(); const tree = render(); h.effects(); return tree;};
+  const ready = async (rows = []) => {await settle(); reads[0].resolve(rows); await settle();};
+  const name = value => find(render(), 'Input', props => props.className === 'bg-background')
+    .onChange({target: {value}});
+  return {h, reads, creates, changes, removals, notices, render, settle, ready, name,
+    setUsername: value => {username = value;}, setAdmin: value => {admin = value;}};
+}
+const tokenRow = (id, name = 'synthetic-token') => ({id, name, prefix: 'wb_test_', scope: 'readonly',
+  enabled: true, expires_at: null, created_at: 1, created_by: 'admin-one', last_used_at: null, last_used_ip: null});
+
+test('management token loading and failed reads never claim a successful empty list', async () => {
+  const f = tokensFixture(); const pending = await f.settle();
+  assert.equal(nodes(pending).some(node => node.type === 'EmptyState'), false);
+  f.reads[0].reject(new Error('synthetic list failure')); const failed = await f.settle();
+  assert.equal(nodes(failed).some(node => node.type === 'LoadError'), true);
+  assert.equal(nodes(failed).some(node => node.type === 'EmptyState'), false);
+  f.h.unmount();
+});
+
+test('management token creation rejects duplicate clicks before another render', async () => {
+  const f = tokensFixture(); await f.ready(); f.name('one real creation');
+  const create = button(f.render(), 'keys.create').onClick;
+  const first = create(), second = create();
+  assert.equal(f.creates.length, 1);
+  f.creates[0].resolve({...tokenRow(1), token: 'synthetic-created-once'}); await flush();
+  f.reads.at(-1).resolve([]); await Promise.all([first, second]);
+  f.h.unmount();
+});
+
+test('a late management token creation cannot expose its secret or erase a new identity draft', async () => {
+  const f = tokensFixture(); await f.ready(); f.name('old identity token');
+  const saving = button(f.render(), 'keys.create').onClick();
+  f.setUsername('admin-two'); await f.settle(); f.name('new identity draft');
+  f.creates[0].resolve({...tokenRow(1), token: 'synthetic-old-identity-secret'}); await saving; await f.settle();
+  assert.doesNotMatch(JSON.stringify(f.render()), /synthetic-old-identity-secret/);
+  assert.equal(find(f.render(), 'Input', props => props.className === 'bg-background').value, 'new identity draft');
+  assert.equal(f.notices.length, 0);
+  f.h.unmount();
+});
+
+test('management token reads expose retry and only show empty after a successful read', async () => {
+  const f = tokensFixture(); await f.settle();
+  f.reads[0].reject(new Error('synthetic list failure')); await f.settle();
+  const retry = find(f.render(), 'LoadError').onRetry(); await flush();
+  assert.equal(f.reads.length, 2);
+  f.reads[1].resolve([]); await retry; await f.settle();
+  assert.equal(nodes(f.render()).some(node => node.type === 'EmptyState'), true);
+  assert.equal(nodes(f.render()).some(node => node.type === 'LoadError'), false);
+  f.h.unmount();
+});
+
+test('an older management token list cannot overwrite a new identity read', async () => {
+  const f = tokensFixture(); await f.settle();
+  f.setUsername('admin-two'); await f.settle();
+  assert.equal(f.reads.length, 2);
+  f.reads[1].resolve([tokenRow(2, 'current-identity-row')]); await f.settle();
+  f.reads[0].resolve([tokenRow(1, 'obsolete-identity-row')]); await f.settle();
+  assert.match(JSON.stringify(f.render()), /current-identity-row/);
+  assert.doesNotMatch(JSON.stringify(f.render()), /obsolete-identity-row/);
+  f.h.unmount();
+});
+
+for (const change of ['identity', 'privilege']) {
+test(`a management token secret is purged during a ${change} render before effects`, async () => {
+  const f = tokensFixture(); await f.ready(); f.name('current token');
+  const saving = button(f.render(), 'keys.create').onClick();
+  f.creates[0].resolve({...tokenRow(1), token: 'synthetic-secret-to-purge'}); await flush();
+  f.reads.at(-1).resolve([tokenRow(1)]); await saving; await f.settle();
+  assert.match(JSON.stringify(f.render()), /synthetic-secret-to-purge/);
+  if (change === 'identity') f.setUsername('admin-two'); else f.setAdmin(false);
+  assert.doesNotMatch(JSON.stringify(f.render()), /synthetic-secret-to-purge/);
+  assert.doesNotMatch(JSON.stringify(f.h.snapshot()), /synthetic-secret-to-purge/);
+  f.h.effects(); f.h.unmount();
+});
+}
+
+test('restoring admin privileges never revives an older pending token secret', async () => {
+  const f = tokensFixture(); await f.ready(); f.name('obsolete privilege token');
+  const saving = button(f.render(), 'keys.create').onClick();
+  f.setAdmin(false); await f.settle(); f.setAdmin(true); await f.settle();
+  f.creates[0].resolve({...tokenRow(1), token: 'synthetic-obsolete-privilege-secret'}); await saving; await f.settle();
+  assert.doesNotMatch(JSON.stringify(f.render()), /synthetic-obsolete-privilege-secret/);
+  assert.equal(f.notices.length, 0);
+  f.h.unmount();
+});
+
+test('an old token finalizer cannot unlock or overwrite a new identity creation', async () => {
+  const f = tokensFixture(); await f.ready(); f.name('old creation');
+  const old = button(f.render(), 'keys.create').onClick();
+  f.setUsername('admin-two'); await f.settle(); f.reads.at(-1).resolve([]); await f.settle();
+  f.name('new creation'); const current = button(f.render(), 'keys.create').onClick();
+  f.creates[0].resolve({...tokenRow(1), token: 'synthetic-obsolete-secret'}); await old; await f.settle();
+  assert.equal(button(f.render(), 'keys.create').disabled, true);
+  assert.equal(find(f.render(), 'Input', props => props.className === 'bg-background').value, 'new creation');
+  assert.doesNotMatch(JSON.stringify(f.render()), /synthetic-obsolete-secret/);
+  f.creates[1].resolve({...tokenRow(2), token: 'synthetic-current-secret'}); await flush();
+  f.reads.at(-1).resolve([tokenRow(2)]); await current; await f.settle();
+  assert.match(JSON.stringify(f.render()), /synthetic-current-secret/);
+  assert.equal(button(f.render(), 'keys.create').disabled, false);
+  f.h.unmount();
+});
+
+test('management token failures after unmount cannot notify or restore state', async () => {
+  const f = tokensFixture(); await f.settle(); f.name('pending creation');
+  const saving = button(f.render(), 'keys.create').onClick(); f.h.unmount();
+  f.reads[0].reject(new Error('synthetic obsolete read failure'));
+  f.creates[0].reject(new Error('synthetic obsolete write failure')); await saving; await flush();
+  assert.equal(f.notices.length, 0);
+});
+
+for (const operation of ['toggle', 'delete']) {
+test(`management token ${operation} is serialized and stale handlers cannot dispatch in another scope`, async () => {
+  const f = tokensFixture(); await f.ready([tokenRow(1)]);
+  const action = operation === 'toggle' ? button(f.render(), 'settings.tokensDisable').onClick
+    : find(f.render(), 'ConfirmDialog').onConfirm;
+  const queue = operation === 'toggle' ? f.changes : f.removals;
+  const first = action(), duplicate = action();
+  assert.equal(queue.length, 1);
+  f.setUsername('admin-two'); await f.settle();
+  await action(); assert.equal(queue.length, 1);
+  queue[0].resolve(operation === 'toggle' ? {...tokenRow(1), enabled: false} : {ok: true});
+  await Promise.all([first, duplicate]); await f.settle();
+  assert.equal(f.notices.length, 0);
+  assert.equal(button(f.render(), 'keys.create').disabled, false);
+  f.h.unmount();
+});
+}
+
+test('a token creation remains successful with its secret available when list refresh fails', async () => {
+  const f = tokensFixture(); await f.ready(); f.name('saved token');
+  const saving = button(f.render(), 'keys.create').onClick();
+  f.creates[0].resolve({...tokenRow(1), token: 'synthetic-saved-secret'}); await flush();
+  f.reads.at(-1).reject(new Error('synthetic post-save list failure')); await saving; await f.settle();
+  assert.match(JSON.stringify(f.render()), /synthetic-saved-secret/);
+  assert.deepEqual(f.notices, ['settings.tokensCreated']);
+  assert.equal(nodes(f.render()).some(node => node.type === 'LoadError'), true);
+  assert.equal(nodes(f.render()).some(node => node.type === 'EmptyState'), false);
+  assert.equal(button(f.render(), 'keys.create').disabled, false);
+  f.h.unmount();
+});
+
+test('a current token creation failure releases the mutation for an explicit retry', async () => {
+  const f = tokensFixture(); await f.ready(); f.name('retry token');
+  const first = button(f.render(), 'keys.create').onClick();
+  f.creates[0].reject(new Error('synthetic create failure')); await first; await f.settle();
+  assert.equal(button(f.render(), 'keys.create').disabled, false);
+  assert.equal(find(f.render(), 'Input', props => props.className === 'bg-background').value, 'retry token');
+  const second = button(f.render(), 'keys.create').onClick();
+  assert.equal(f.creates.length, 2);
+  f.creates[1].resolve({...tokenRow(2), token: 'synthetic-retry-secret'}); await flush();
+  f.reads.at(-1).resolve([tokenRow(2)]); await second; await f.settle();
+  assert.match(JSON.stringify(f.render()), /synthetic-retry-secret/);
+  f.h.unmount();
+});
 
 function liveAsyncHook(h) {
   return load('lib/use-async-data.ts', {
@@ -197,7 +616,8 @@ function settingsIsolationFixture(initialTab) {
     'next/dynamic': {default: () => 'DynamicPanel'},
     'next/navigation': {usePathname: () => '/settings/' + tab},
     '@/lib/i18n': {t: String, tp: String},
-    '@/lib/display-prefs': {getExpiryDailyGroup: () => false},
+    '@/lib/display-prefs': load('lib/display-prefs.ts'),
+    '@/lib/use-expiry-daily-group': {useExpiryDailyGroup: () => false},
     '@/lib/settings-tabs': load('lib/settings-tabs.ts'),
     '@/lib/platform-context': {usePlatform: () => ({platform: 'workbuddy'})},
     '@/lib/schedule-validation': {scheduleDelayError: () => ''},
@@ -253,6 +673,181 @@ test('settings users and model mappings load independently of a stalled or faile
 
 const initialUpstream = clear => ({available: true, schedule: {checkin_enabled: true},
   upstash: {url: clear ? 'https://previous.upstash.io' : ''}});
+test('saving one upstream card preserves a draft in another card', async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(false)); await f.settle();
+  find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').onCheckedChange(false);
+  const saving = startUpstreamWrite(f, 'group');
+  f.mutations.cfg[0].resolve({}); await flush();
+  f.reads.cfg[1].resolve({available: true, schedule: {checkin_enabled: false}});
+  await saving; await f.settle();
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '自动签到').checked, false);
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').checked, false);
+  f.h.unmount();
+});
+
+for (const editDuring of ['write', 'refresh']) {
+test(`an edit made during upstream ${editDuring} survives even when it returns to the old baseline`, async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(false)); await f.settle();
+  const saving = startUpstreamWrite(f, 'group');
+  if (editDuring === 'refresh') {
+    f.mutations.cfg[0].resolve({}); await flush();
+  }
+  find(f.render(), 'Switch', props => props['aria-label'] === '自动签到').onCheckedChange(true);
+  if (editDuring === 'write') {
+    f.mutations.cfg[0].resolve({}); await flush();
+  }
+  f.reads.cfg[1].resolve({available: true, schedule: {checkin_enabled: false}});
+  await saving; await f.settle();
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '自动签到').checked, true);
+  assert.equal(nodes(scheduleCard(f)).some(node => node.type === 'Button'
+    && JSON.stringify(node.props.children).includes('settings.revert')), true);
+  const nextSave = button(scheduleCard(f), 'common.save').onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(f.mutations.cfg[1].body)), {schedule: {checkin_enabled: true}});
+  f.mutations.cfg[1].resolve({}); await flush();
+  f.reads.cfg[2].resolve(initialUpstream(false)); await nextSave; await f.settle();
+  assert.equal(nodes(scheduleCard(f)).some(node => node.type === 'Button'
+    && JSON.stringify(node.props.children).includes('settings.revert')), false);
+  f.h.unmount();
+});
+}
+
+function enableAdvanced(f) {
+  find(f.render(), 'button', props => JSON.stringify(props.children).includes('settings.advanced')).onClick();
+}
+const accessToken = f => find(f.render(), 'Input', props =>
+  props.type === 'password' && props.className === 'bg-background font-mono text-xs');
+
+test('a visual card save preserves unsubmitted JSON, URL and token drafts', async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(false)); await f.settle(); enableAdvanced(f);
+  const text = '{ "checkin_enabled": unfinished';
+  find(f.render(), 'Textarea', props => props.value.includes('checkin_enabled')).onChange({target: {value: text}});
+  find(f.render(), 'Input', props => props.placeholder === 'https://xxx-12345.upstash.io')
+    .onChange({target: {value: 'https://draft.upstash.io'}});
+  accessToken(f).onChange({target: {value: 'synthetic-unsubmitted-token'}});
+  const saving = startUpstreamWrite(f, 'group');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.mutations.cfg[0].body)), {schedule: {checkin_enabled: false}});
+  f.mutations.cfg[0].resolve({}); await flush();
+  f.reads.cfg[1].resolve({available: true, schedule: {checkin_enabled: false}}); await saving; await f.settle();
+  assert.equal(find(f.render(), 'Textarea', props => props.value.includes('checkin_enabled')).value, text);
+  assert.equal(find(f.render(), 'Input', props => props.placeholder === 'https://xxx-12345.upstash.io').value,
+    'https://draft.upstash.io');
+  assert.equal(accessToken(f).value, 'synthetic-unsubmitted-token');
+  f.h.unmount();
+});
+
+test('a JSON save preserves later JSON typing and unrelated visual changes', async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(false)); await f.settle();
+  find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').onCheckedChange(false);
+  const saving = startUpstreamWrite(f, 'json');
+  const next = '{"checkin_enabled": true}';
+  find(f.render(), 'Textarea', props => props.value.includes('checkin_enabled')).onChange({target: {value: next}});
+  f.mutations.cfg[0].resolve({}); await flush();
+  f.reads.cfg[1].resolve({available: true, schedule: {checkin_enabled: false}}); await saving; await f.settle();
+  assert.equal(find(f.render(), 'Textarea', props => props.value.includes('checkin_enabled')).value, next);
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').checked, false);
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '自动签到').checked, false);
+  f.h.unmount();
+});
+
+for (const kind of ['upstash', 'clear']) {
+test(`an Upstash ${kind} acknowledgement preserves newer URL and token typing`, async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(kind === 'clear')); await f.settle();
+  const saving = startUpstreamWrite(f, kind);
+  find(f.render(), 'Input', props => props.placeholder === 'https://xxx-12345.upstash.io')
+    .onChange({target: {value: 'https://newer.upstash.io'}});
+  accessToken(f).onChange({target: {value: 'synthetic-newer-token'}});
+  f.mutations.cfg[0].resolve({}); await flush();
+  f.reads.cfg[1].resolve({available: true, upstash: {url: kind === 'clear' ? '' : 'https://confirmed.upstash.io'}});
+  await saving; await f.settle();
+  assert.equal(find(f.render(), 'Input', props => props.placeholder === 'https://xxx-12345.upstash.io').value,
+    'https://newer.upstash.io');
+  assert.equal(accessToken(f).value, 'synthetic-newer-token');
+  f.h.unmount();
+});
+}
+
+test('changing management identity discards every draft and never echoes a server token', async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(false)); await f.settle(); enableAdvanced(f);
+  find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').onCheckedChange(false);
+  find(f.render(), 'Textarea', props => props.value.includes('checkin_enabled'))
+    .onChange({target: {value: '{"checkin_enabled": invalid-draft'}});
+  find(f.render(), 'Input', props => props.placeholder === 'https://xxx-12345.upstash.io')
+    .onChange({target: {value: 'https://old-draft.upstash.io'}});
+  accessToken(f).onChange({target: {value: 'synthetic-old-secret'}});
+  f.setUsername('different-admin'); await f.settle();
+  f.reads.cfg.at(-1).resolve({available: true, schedule: {checkin_enabled: true},
+    upstash: {url: 'https://fresh.upstash.io', token: 'synthetic-server-only-secret'}}); await f.settle();
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').checked, true);
+  assert.equal(find(f.render(), 'Textarea', props => props.value.includes('checkin_enabled')).value,
+    JSON.stringify({checkin_enabled: true}, null, 2));
+  assert.equal(find(f.render(), 'Input', props => props.placeholder === 'https://xxx-12345.upstash.io').value,
+    'https://fresh.upstash.io');
+  assert.equal(accessToken(f).value, '');
+  f.h.unmount();
+});
+
+for (const previousUnavailable of [false, true]) {
+for (const readFails of [false, true]) {
+test(`changing management identity purges private input before a new configuration ${readFails ? 'fails' : 'arrives'} (previous unavailable: ${previousUnavailable})`, async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(false)); await f.settle();
+  accessToken(f).onChange({target: {value: 'synthetic-private-draft-to-purge'}});
+  assert.match(JSON.stringify(f.h.snapshot()), /synthetic-private-draft-to-purge/);
+  if (previousUnavailable) {
+    const saving = startUpstreamWrite(f, 'group');
+    f.mutations.cfg[0].resolve({}); await flush();
+    f.reads.cfg[1].resolve({available: false, error: 'synthetic upstream unavailable'});
+    await saving; await f.settle();
+  }
+  f.setUsername('different-admin'); await f.settle();
+  if (readFails) {
+    f.reads.cfg.at(-1).reject(new Error('synthetic new-scope read failure')); await f.settle();
+  }
+  assert.doesNotMatch(JSON.stringify(f.h.snapshot()), /synthetic-private-draft-to-purge/);
+  f.h.unmount();
+});
+}
+}
+
+test('reverting a retained card draft uses the latest read baseline and releases its edit marker', async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(false)); await f.settle();
+  find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').onCheckedChange(false);
+  const saving = startUpstreamWrite(f, 'group');
+  f.mutations.cfg[0].resolve({}); await flush();
+  f.reads.cfg[1].resolve({available: true, schedule: {checkin_enabled: false}}); await saving; await f.settle();
+  const card = {type: 'div', props: find(f.render(), 'div', props =>
+    props.className === 'rounded-[20px] bg-muted px-3.5 py-3'
+    && JSON.stringify(props.children).includes('出站请求指纹脱敏'))};
+  button(card, 'settings.revert').onClick();
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').checked, true);
+  find(f.render(), 'Switch', props => props['aria-label'] === '自动签到').onCheckedChange(true);
+  const secondSave = button(scheduleCard(f), 'common.save').onClick();
+  f.mutations.cfg[1].resolve({}); await flush();
+  f.reads.cfg[2].resolve({available: true, schedule: {checkin_enabled: true}, features: {sanitize_blacklist_fingerprints: false}});
+  await secondSave; await f.settle();
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').checked, false);
+  f.h.unmount();
+});
+
+test('a failed read after saving leaves unsubmitted draft fields intact', async () => {
+  const f = settingsIsolationFixture('upstream'); await f.settle();
+  f.reads.cfg[0].resolve(initialUpstream(false)); await f.settle();
+  find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').onCheckedChange(false);
+  const saving = startUpstreamWrite(f, 'group');
+  f.mutations.cfg[0].resolve({}); await flush();
+  f.reads.cfg[1].reject(new Error('synthetic post-save read failure')); await saving; await f.settle();
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '出站请求指纹脱敏').checked, false);
+  assert.equal(find(f.render(), 'Switch', props => props['aria-label'] === '自动签到').checked, false);
+  f.h.unmount();
+});
+
 function scheduleCard(f) {
   return {type: 'div', props: find(f.render(), 'div', props =>
     props.className === 'rounded-[20px] bg-muted px-3.5 py-3'
@@ -486,7 +1081,8 @@ function modelMapFixture() {
   const loaded = load('app/(main)/settings/layout.tsx', common(h, {
     'next/dynamic': {default: () => 'DynamicPanel'}, 'next/navigation': {usePathname: () => '/settings/models'},
     '@/lib/i18n': {t: String, tp: String},
-    '@/lib/display-prefs': {getExpiryDailyGroup: () => false},
+    '@/lib/display-prefs': load('lib/display-prefs.ts'),
+    '@/lib/use-expiry-daily-group': {useExpiryDailyGroup: () => false},
     '@/lib/settings-tabs': load('lib/settings-tabs.ts'),
     '@/lib/platform-context': {usePlatform: () => ({platform: 'workbuddy'})},
     '@/lib/schedule-validation': {scheduleDelayError: () => ''},
@@ -679,10 +1275,36 @@ test('a proxy save callback captured before refresh cannot invalidate the refres
   f.writes[0].resolve(proxySettings); await flush(); f.h.unmount();
 });
 
-function keysFixture() {
+test('a disabled shared clock owns no timer and resumes with the current time', () => {
+  const h = hooks(), clock = clockFixture(h);
+  const render = enabled => h.render(() => clock.useNow(60_000, enabled));
+  render(false); h.effects(); assert.equal(clock.timers.size, 0);
+  clock.advance(120_000); render(true); h.effects();
+  assert.equal(clock.timers.size, 1); assert.equal(render(true), clock.now);
+  render(false); h.effects(); assert.equal(clock.timers.size, 0);
+  h.unmount();
+});
+
+function clockFixture(h) {
+  const timers = new Map(); let next = 0;
+  const clock = {now: Date.now(), timers};
+  const window = {setInterval(fn, ms) {timers.set(++next, {fn, ms, nextAt: clock.now + ms}); return next;}, clearInterval(id) {timers.delete(id);}};
+  const {useNow} = load('lib/use-now.ts', {react: h.react, globals: {window,
+    document: {hidden: false, addEventListener() {}, removeEventListener() {}}, Date: {now: () => clock.now}}});
+  return {get now() {return clock.now;}, timers, advance(ms) {
+    clock.now += ms;
+    for (const timer of timers.values()) if (timer.nextAt <= clock.now) {
+      timer.nextAt = clock.now + timer.ms; timer.fn();
+    }
+  }, useNow};
+}
+
+function keysFixture(liveClock = false) {
   const h = hooks(), exports = [], imports = [], statuses = [], creates = [];
+  const clock = liveClock ? clockFixture(h) : null;
   const state = {values: {keys: [], users: [], upstreams: {items: []}}, errors: {}, reload: async () => true, refresh: async () => true};
   const {default: Keys} = load('app/(main)/keys/page.tsx', common(h, {
+    ...(clock ? {'@/lib/use-now': {useNow: clock.useNow}} : {}),
     '@/lib/use-async-data': {useAsyncAll: () => state}, '@/lib/use-heartbeat': {useHeartbeat() {}},
     '@/lib/realm-context': {useRealm: () => ({realm: 'cn'})},
     '@/lib/platform-context': {usePlatform: () => ({platform: 'workbuddy'})},
@@ -706,8 +1328,43 @@ function keysFixture() {
     find(render(), 'Select', props => ['ccswitch-claude', 'ccswitch-codex', 'zcode'].includes(props.value)).onValueChange(target);
     render(); h.effects();
   };
-  return {h, state, render, issue, selectTarget, exports, imports, statuses, creates};
+  return {h, clock, state, render, issue, selectTarget, exports, imports, statuses, creates};
 }
+
+test('key expiry labels advance on the shared clock without a list refresh', () => {
+  const f = keysFixture(true);
+  f.state.values.keys = [{id: 1, name: 'synthetic key', prefix: 'synthetic', enabled: true,
+    expires_at: Math.floor(f.clock.now / 1000) + 5, models: [], ip_allowlist: [],
+    used_tokens: 0, used_credit: 0, quota: 0, quota_credit: 0, realm: 'cn'}];
+  f.render(); f.h.effects();
+  const expired = () => nodes(f.render()).some(node => node.type === 'Badge' && node.props.children === 'keys.badgeExpired');
+  assert.equal(expired(), false);
+  assert.equal(f.clock.timers.size, 1);
+  f.clock.advance(6000);
+  assert.equal(expired(), true);
+  f.h.unmount();
+  assert.equal(f.clock.timers.size, 0);
+});
+
+test('invitation expiry disables revoke using clock ticks without another API read', async () => {
+  const h = hooks(), clock = clockFixture(h); let reads = 0;
+  const t = key => key;
+  const {default: Invites} = load('app/(main)/members/RegistrationInvites.tsx', common(h, {
+    '@/lib/use-now': {useNow: clock.useNow}, '@/lib/i18n/provider': {useT: () => t},
+    '@/lib/portal-api': {portalTime: String, async portalFetch() {reads++; return {items: [
+      {id: 'synthetic-invite', expires_at: Math.floor(clock.now / 1000) + 5, used_at: null, revoked: 0},
+    ]};}},
+  }));
+  const render = () => h.render(Invites);
+  render(); h.effects(); await flush();
+  const revoke = () => find(render(), 'button', props => props.children === 'portal.invites.revoke');
+  assert.equal(revoke().disabled, false);
+  assert.equal(clock.timers.size, 1);
+  clock.advance(6000);
+  assert.equal(revoke().disabled, true);
+  assert.equal(reads, 1);
+  h.unmount(); assert.equal(clock.timers.size, 0);
+});
 
 test('failed upstream directory blocks both creating and submitting a default-bound key', async () => {
   const f = keysFixture();

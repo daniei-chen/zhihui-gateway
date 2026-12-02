@@ -502,7 +502,7 @@ async def decoded_bytes(response, maximum=None):
         raise ValueError('Truncated compressed upstream response')
 
 
-async def buffered_post(client, url, *, content, headers, deadline):
+async def _buffered_request(client, method, url, *, content, headers, deadline):
     """Bound decoded bytes and first-byte time before buffering a response."""
     import httpx
     from . import observability
@@ -510,7 +510,7 @@ async def buffered_post(client, url, *, content, headers, deadline):
     started = time.monotonic()
     request_headers=dict(headers)
     request_headers['Accept-Encoding']='gzip, deflate, identity'
-    request=client.build_request('POST',url,content=content,headers=request_headers)
+    request=client.build_request(method,url,content=content,headers=request_headers)
     response=await await_headers(client.send(request,stream=True),deadline)
     # A buffered request's first-byte SLO ends at response headers. Reading a
     # complete generated body then uses idle/total time, not first-byte again.
@@ -535,6 +535,18 @@ async def buffered_post(client, url, *, content, headers, deadline):
         return httpx.Response(response.status_code,headers=clean_headers,content=bytes(data),request=request)
     finally:
         await observability.close_stream(response,None,timeout=deadline.budgets.client_cancel_s)
+
+
+async def buffered_post(client, url, *, content, headers, deadline):
+    """Bound generated responses with the shared transport/body budgets."""
+    return await _buffered_request(client, 'POST', url, content=content,
+                                   headers=headers, deadline=deadline)
+
+
+async def buffered_get(client, url, *, headers, deadline):
+    """Bound metadata reads, including slow/oversized upstream rejections."""
+    return await _buffered_request(client, 'GET', url, content=None,
+                                   headers=headers, deadline=deadline)
 
 
 class ErrorBodyTooLarge(ValueError):

@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useRef, useState} from 'react';
+import {useCallback, useState} from 'react';
 import {ScrollText, RotateCcw, ChevronLeft, ChevronRight} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {AttemptEvidence} from '@/components/operations/AttemptEvidence';
@@ -143,9 +143,9 @@ export default function LogsPage() {
    * 结果可能短暂显示出来）。在渲染期直接 setState，React 会在本次渲染结束前
    * 立刻用新 state 重渲染，下面的取数只跑一次、拿到的就是第 1 页。
    */
-  const lastRealm = useRef(realm);
-  if (lastRealm.current !== realm) {
-    lastRealm.current = realm;
+  const [lastRealm, setLastRealm] = useState(realm);
+  if (lastRealm !== realm) {
+    setLastRealm(realm);
     if (page !== 1) setPage(1);
   }
 
@@ -223,18 +223,6 @@ export default function LogsPage() {
   useHeartbeat(refreshLogs, 60000);
 
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-
-  /**
-   * 回到第 1 页并重取。
-   *
-   * 给「清空日志」用：清完之后要看的是**第 1 页**，而不是刚才停留的那一页。
-   * 页码本来就在第 1 页时 `setPage(1)` 是空操作、依赖没变、不会触发重取，
-   * 所以得显式补一次 `reloadLogs()`；页码真的变了就交给依赖去重取，否则会连打两次。
-   */
-  function refetchFromFirstPage() {
-    if (page === 1) reloadLogs();
-    else setPage(1);
-  }
 
   /** 有没有筛选项不是默认值（决定「重置」按钮能不能点） */
   const isFiltered =

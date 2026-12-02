@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useLayoutEffect, useRef, useState} from 'react';
 import {ShieldCheck, Plus, Trash2, Ban, CircleCheck, Network} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -186,12 +186,15 @@ export default function SecurityPage() {
     configGeneration.current++;
     configFlight.current = null;
   }, []);
-  useEffect(() => { configRef.current = config; }, [config]);
-  useEffect(() => {
+  const identity = JSON.stringify([isAdmin, role, me?.username]);
+  const [configOwner, setConfigOwner] = useState(identity);
+  if (configOwner !== identity) {
+    setConfigOwner(identity);
     setOptimistic(null);
     setConfigSaving(false);
-    return invalidateConfig;
-  }, [isAdmin, role, me?.username, invalidateConfig]);
+  }
+  useLayoutEffect(() => { configRef.current = config; }, [config]);
+  useLayoutEffect(() => invalidateConfig, [identity, invalidateConfig]);
   /** 实际显示的那份配置：在途改动优先，否则用取回来的 */
   const shownConfig = optimistic && (configSaving || optimisticBase === config) ? optimistic : config;
   const configWritable = isAdmin && config !== null && !('config' in errors) && !configSaving;

@@ -268,7 +268,11 @@ class UpstreamRoutingTest(_TempDbMixin, unittest.TestCase):
                 sent.append((method,url,kw.get('headers') or {}))
                 return httpx.Request(method,url,**kw)
 
-            async def send(self_,request,**kw):return resp
+            async def send(self_,request,**kw):
+                if request.method == 'GET':
+                    import httpx
+                    return httpx.Response(200, json={'object': 'list', 'data': [{'id': 'm'}]}, request=request)
+                return resp
 
             async def aclose(self_):return None
 

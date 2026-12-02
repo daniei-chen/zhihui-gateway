@@ -639,6 +639,11 @@ async def _read_json_body(request: Request) -> tuple[dict | None, JSONResponse |
     if invalid is not None:
         return None, _oai_error(f'JSON 字符串包含孤立 Unicode surrogate：{invalid}', 400,
                                 'invalid_request_error', 'invalid_unicode')
+    # Never coerce "false", 0, arrays or objects into a different wire protocol.
+    # Null retains the existing omitted/false behavior for compatible clients.
+    if body.get('stream') is not None and not isinstance(body['stream'], bool):
+        return None, _oai_error('stream 必须是布尔值', 400,
+                                'invalid_request_error', 'invalid_stream')
     state = observability.current.get()
     if state and isinstance(body.get('model'),str):
         state.requested_model = db._clean(body['model'],128)
@@ -2172,6 +2177,17 @@ async def usage_token(request: Request):
     return {'code': True, 'message': 'ok', 'data': data}
 
 
+async def _fetch_model_catalogue(upstream: dict, *, timeout: float = 30):
+    """Metadata GETs have a total deadline and the same bounded decoding as Chat."""
+    from .. import deadline
+    budgets = deadline.Budgets(connect_s=min(3, timeout), first_byte_s=timeout,
+        stream_idle_s=timeout, total_s=timeout)
+    async with config.http_client(timeout, connect=budgets.connect_s,
+                                   bounded_response=True) as client:
+        return await deadline.buffered_get(client, f'{upstream["base_url"]}/v1/models',
+            headers=await _upstream_headers_async(upstream), deadline=deadline.Deadline(budgets))
+
+
 @router.get('/v1/models')
 async def list_models(request: Request):
     key, ip, err = _authorize(request, None, is_model_list=True)
@@ -2185,51 +2201,62 @@ async def list_models(request: Request):
         return upstream_err
     started = time.time()
     try:
-        async with config.http_client(30, connect=3) as client:
-            resp = await client.get(f'{upstream["base_url"]}/v1/models',
-                                    headers=await _upstream_headers_async(upstream))
-        latency = int((time.time() - started) * 1000)
+        resp = await _fetch_model_catalogue(upstream)
+        try:
+            catalog = await _response_json_async(resp)
+        except (ValueError, UnicodeError):
+            catalog = None
         from .. import portalpolicy
-        if portalpolicy.is_portal(key):
-            try:
-                catalog = resp.json()
-            except ValueError:
-                catalog = None
-            if (resp.status_code != 200 or not isinstance(catalog, dict) or catalog.get('error')
-                    or not isinstance(catalog.get('data'), list)):
-                await _record_async(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), '用户模型目录上游不可用', False)
-                return _oai_error('上游模型目录暂不可用，请联系管理员检查公共池连接；不是用户密钥无效',
-                                  502, 'api_error', 'portal_model_catalog_unavailable')
-        await _record_async(key, ip, '', '', resp.status_code, 0, 0, latency, request.headers.get('user-agent'), None, False)
-        request_platform = forced_platform.get() or 'workbuddy'
-        payload = _scope_models(resp.json(), key, platform=request_platform)
-        # 目录收缩（issue #239）：上游模型表可能仍列着腾讯已经下架的 id，
-        # 客户端选中后才 503。模型中心直连腾讯的目录是当前可用的权威清单，
-        # 取得到且来源是腾讯时按它裁一次；取不到就原样透传。
-        # qoder/trae 的目录不是 workbuddy/腾讯目录；拿 workbuddy 目录裁它们
-        # 会把整张列表清空（ZG-02）。只有 workbuddy 入口才走这次裁剪。
-        if request_platform == 'workbuddy':
-            payload = await _drop_models_outside_catalog(payload, key)
-        # 能力字段兜底（issue #211）：随包上游的版本可能比面板旧 —— 补丁只在上游
-        # 侧时，下游经面板拿到的清单仍缺字段，客户端会整条跳过模型。
-        payload = _listing_compat_models(payload)
-        payload = _bare_cn_model_ids(payload)
-        if portalpolicy.is_portal(key):
-            fresh = keysvc.resolve(_bearer(request))
-            if fresh is None or fresh['id'] != key['id']:
-                return _oai_error('用户密钥授权已失效，请重新登录核对', 401, 'authentication_error', 'invalid_api_key')
-        # Anthropic 客户端（Claude Code 等）也会调这个路径，但期望的结构不同
-        if request.headers.get('anthropic-version'):
-            payload = _as_anthropic_models(payload)
+        valid = (isinstance(catalog, dict) and not catalog.get('error')
+                 and isinstance(catalog.get('data'), list))
+        error = None
+        if portalpolicy.is_portal(key) and (resp.status_code != 200 or not valid):
+            error = '用户模型目录上游不可用'
+            result = _oai_error('上游模型目录暂不可用，请联系管理员检查公共池连接；不是用户密钥无效',
+                               502, 'api_error', 'portal_model_catalog_unavailable')
+        elif resp.status_code >= 400:
+            result = _upstream_error_response(catalog, resp,
+                fallback=f'上游模型目录请求失败（HTTP {resp.status_code}）')
+            error = json.loads(result.body)['error']['message'][:500]
+            if isinstance(catalog, dict) and isinstance(catalog.get('error'), dict):
+                observability.mark_error(catalog['error'].get('code'), observability.ERROR_SOURCE_UPSTREAM)
+        elif not valid:
+            error = '上游模型目录不是合法的模型列表'
+            observability.mark_error('upstream_invalid_body', observability.ERROR_SOURCE_UPSTREAM)
+            result = _oai_error(error, 502, 'api_error', 'upstream_invalid_body')
         else:
-            # 只在 OpenAI 形状上标注：Anthropic 的转换会重排结构，多出的字段留不住，
-            # 白拉一趟没有意义。
-            payload = await _annotate_other_platforms(payload, key, request_platform)
-        return JSONResponse(payload, status_code=resp.status_code)
+            request_platform = forced_platform.get() or 'workbuddy'
+            payload = _scope_models(catalog, key, platform=request_platform)
+            # Only WorkBuddy IDs belong to the Tencent realm/catalogue. Other
+            # platforms must not be emptied by a WorkBuddy-specific filter.
+            if request_platform == 'workbuddy':
+                payload = await _drop_models_outside_catalog(payload, key)
+            payload = _bare_cn_model_ids(_listing_compat_models(payload))
+            # Claude and OpenAI clients share the URL but use different shapes.
+            if request.headers.get('anthropic-version'):
+                payload = _as_anthropic_models(payload)
+            else:
+                payload = await _annotate_other_platforms(payload, key, request_platform)
+            if portalpolicy.is_portal(key):
+                fresh = keysvc.resolve(_bearer(request))
+                if fresh is None or fresh['id'] != key['id']:
+                    error = '用户密钥授权已失效，请重新登录核对'
+                    result = _oai_error(error, 401, 'authentication_error', 'invalid_api_key')
+                else:
+                    result = JSONResponse(payload, status_code=resp.status_code)
+            else:
+                result = JSONResponse(payload, status_code=resp.status_code)
+    except observability.CapacityError:
+        error = '响应处理容量已满'
+        result = _response_capacity_error()
     except Exception as exc:  # noqa: BLE001
-        latency = int((time.time() - started) * 1000)
-        await _record_async(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), str(exc), False)
-        return _oai_error_with_blip_body(_public_upstream_error(upstream), 502, exc)
+        error = str(exc)
+        result = _oai_error_with_blip_body(_public_upstream_error(upstream), 502, exc)
+    # Persist the final outcome once. A parse failure must never leave a prior
+    # success record, and persistence failure must not trigger a second write.
+    await _record_async(key, ip, '', '', result.status_code, 0, 0,
+        int((time.time() - started) * 1000), request.headers.get('user-agent'), error, False)
+    return result
 
 
 async def _annotate_other_platforms(payload: object, key: dict | None,
@@ -2276,12 +2303,10 @@ async def _annotate_other_platforms(payload: object, key: dict | None,
         if not upstream:
             continue
         try:
-            async with config.http_client(2, connect=1) as client:
-                resp = await client.get(f'{upstream["base_url"]}/v1/models',
-                                        headers=await _upstream_headers_async(upstream))
+            resp = await _fetch_model_catalogue(upstream, timeout=2)
             if resp.status_code != 200:
                 continue
-            items = (resp.json() or {}).get('data')
+            items = (await _response_json_async(resp) or {}).get('data')
             if not isinstance(items, list):
                 continue
             ids = [str(item.get('id')) for item in items

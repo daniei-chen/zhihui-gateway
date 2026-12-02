@@ -132,8 +132,6 @@ function SlidingNumber({
   });
   const isInView = !inView || inViewResult;
 
-  const prevNumberRef = React.useRef<number>(0);
-
   const effectiveNumber = React.useMemo(
       () => (!isInView ? 0 : Math.abs(Number(number))),
       [number, isInView],
@@ -150,7 +148,16 @@ function SlidingNumber({
   const newIntStr =
     padStart && newIntStrRaw?.length === 1 ? '0' + newIntStrRaw : newIntStrRaw;
 
-  const prevFormatted = formatNumber(prevNumberRef.current);
+  const [numberHistory, setNumberHistory] = React.useState({
+    current: effectiveNumber, visible: isInView, from: 0, lastVisible: isInView ? effectiveNumber : 0,
+  });
+  let history = numberHistory;
+  if (!Object.is(history.current, effectiveNumber) || history.visible !== isInView) {
+    history = {current: effectiveNumber, visible: isInView, from: history.lastVisible,
+      lastVisible: isInView ? effectiveNumber : history.lastVisible};
+    setNumberHistory(history);
+  }
+  const prevFormatted = formatNumber(history.from);
   const [prevIntStrRaw = '', prevDecStrRaw = ''] = prevFormatted.split('.');
   const prevIntStr =
     padStart && prevIntStrRaw.length === 1 ?
@@ -169,10 +176,6 @@ function SlidingNumber({
       prevDecStrRaw.slice(0, newDecStrRaw.length) :
       prevDecStrRaw.padEnd(newDecStrRaw.length, '0');
   }, [prevDecStrRaw, newDecStrRaw]);
-
-  React.useEffect(() => {
-    if (isInView) prevNumberRef.current = effectiveNumber;
-  }, [effectiveNumber, isInView]);
 
   const intDigitCount = newIntStr?.length ?? 0;
   const intPlaces = React.useMemo(

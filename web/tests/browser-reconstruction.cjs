@@ -34,6 +34,11 @@ function fixture(url, request) {
     enterprise_id: '', expires_at: 1900000000, is_expired: false, remain_seconds: 9999999, credits: amount,
     healthy: true, disabled: false, cooling: false, in_pool: true, success_count: 8, source: 'file', realm: r}));
   const version = {current: 'fixture', latest: 'fixture', has_update: false, error: '', repo: '', assets_ready: true};
+  if (p === '/api/platforms') {
+    const platforms = Object.entries({workbuddy: 'WorkBuddy', qoder: 'Qoder', trae: 'Trae', doubaowork: 'Doubao Work'})
+      .map(([id, name]) => ({id, name, upstream_id: 0, readonly: false, enabled: true, capabilities: {}, note: ''}));
+    return {platforms, total: platforms.length};
+  }
   if (p === '/api/me') return authenticated ? {username: 'reconstruction-fixture', role: fixtureRole} : [401, {detail: 'No session'}];
   // D-41：锚点状态是独立端點（`/api/me` 只回身份）。每个页面加载都会取它，
   // 缺了这个夹具就会变成未预期的 404/401，browser acceptance 会红。
@@ -277,7 +282,7 @@ if (process.env.QA_SERVE_ONLY) {
       await page.waitForTimeout(100);
       assert.equal(await page.locator('.zh-console-aura').getAttribute('data-active'), '');
       assert.equal(await card.evaluate(el => el.style.getPropertyValue('--surface-light')), '1');
-      assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).getPropertyValue('--chart-1').trim()), '#7399e8');
+      assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).getPropertyValue('--chart-1').trim()), '#3683fc');
       await page.emulateMedia({reducedMotion: 'reduce'});
       await page.waitForTimeout(100);
       assert.equal(await page.locator('.zh-console-aura').getAttribute('data-active'), null);

@@ -209,7 +209,7 @@ function VersionBlock({
 export function ChangelogPanel() {
   const t = useT();
   const [data, setData] = useState<Changelog | null>(null);
-  const [error, setError] = useState('');
+  const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState<string | null>(null);
   /** 重试计数：改变它即重新触发下面的 effect（失败态不能只能靠整页刷新） */
@@ -217,22 +217,19 @@ export function ChangelogPanel() {
 
   useEffect(() => {
     let alive = true;
-    setLoading(true);
-    setError('');
     systemApi
       .changelog()
       .then((d) => {
         if (!alive) return;
         setData(d);
-        if (!d.available) setError(d.error || t('changelog.unavailable'));
-        else if (d.versions.length) setOpen(d.versions[0].version);
+        if (d.available && d.versions.length) setOpen(d.versions[0].version);
       })
-      .catch(() => alive && setError(t('changelog.loadFailed')))
+      .catch(() => alive && setFailed(true))
       .finally(() => alive && setLoading(false));
     return () => {
       alive = false;
     };
-  }, [t, attempt]);
+  }, [attempt]);
 
   if (loading) {
     return (
@@ -243,13 +240,13 @@ export function ChangelogPanel() {
     );
   }
 
-  if (error || !data?.available) {
+  if (failed || !data?.available) {
     return (
       <div className="flex items-start gap-2.5 rounded-[20px] border border-amber-500/30 bg-amber-500/10 p-4">
         <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
         <div className="space-y-1 text-xs">
           <div className="font-medium">{t('changelog.unavailable')}</div>
-          <div className="text-muted-foreground">{error || data?.error}</div>
+          <div className="text-muted-foreground">{failed ? t('changelog.loadFailed') : data?.error || t('changelog.unavailable')}</div>
           <div className="text-muted-foreground">
             <RichText text={t('changelog.unavailableHint')} />
           </div>
@@ -257,7 +254,11 @@ export function ChangelogPanel() {
             variant="outline"
             size="sm"
             className="mt-2 h-7 rounded-full text-[11px]"
-            onClick={() => setAttempt((n) => n + 1)}
+            onClick={() => {
+              setLoading(true);
+              setFailed(false);
+              setAttempt(n => n + 1);
+            }}
           >
             <Loader2 className="h-3 w-3" />
             {t('changelog.retry')}

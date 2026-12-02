@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useMemo, useRef, useState} from 'react';
 import {
   Boxes,
   Brain,
@@ -153,20 +153,14 @@ export default function ModelsPage() {
 
   const data: ModelCatalog | null = values.catalog ?? null;
 
-  /**
-   * 切版本时清掉筛选状态，避免「上一版的系列筛选把新版过滤成空」。
-   *
-   * 这一步**不能**省：系列是按版本各自的清单来的，上一版选中的系列在新版里可能
-   * 一个模型都没有，于是页面看起来像「新版没有模型」——而数据其实是好的。
-   *
-   * 依赖从原来的 `[load]` 改成 `[realm]`：取数交给 `useAsyncAll` 之后 `load` 不存在了，
-   * 而这里要的本来就是「版本变了才清」，直接用 `realm` 更贴合意图。
-   */
-  useEffect(() => {
+  // A series filter from the previous edition can hide the entire new catalog.
+  const [filterRealm, setFilterRealm] = useState(realm);
+  if (filterRealm !== realm) {
+    setFilterRealm(realm);
     setSeries('all');
     setCap('all');
     setQ('');
-  }, [realm]);
+  }
 
   /**
    * 强制刷新：绕过服务端缓存重新拉一次（与首屏那次区分开，只有它才绕缓存）。

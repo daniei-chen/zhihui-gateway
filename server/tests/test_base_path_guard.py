@@ -86,37 +86,16 @@ class NavigationPathsTest(unittest.TestCase):
     """站内跳转 / 请求入口必须带前缀（PR 列举的那份清单）。"""
 
     def test_browser_redirects_use_base_path(self) -> None:
-        r"""整页跳转的目标要么直接带 BASE_PATH，要么来自本文件里带 BASE_PATH 的变量。
-
-        第二种是常态（`const loginPath = \`${BASE_PATH}/login\`` 之后再赋值），所以
-        判据是「赋值语句里出现 BASE_PATH，或它引用的标识符在本文件里被赋予了带
-        BASE_PATH 的值」—— 只看赋值语句本身会误报（第一版就误报了 loginPath）。
-        """
-        # 设置页的外壳在 `layout.tsx`（批次 4 起 Tab 变成子路由，见那个文件顶部）
-        for rel in ('lib/auth-context.tsx', 'lib/api.ts', 'app/(main)/settings/layout.tsx'):
+        """过期、退出和再次登录共用同一个带部署前缀的整页跳转。"""
+        api = _src('lib/api.ts')
+        self.assertRegex(api, r'window\.location\.replace\(`\$\{BASE_PATH\}/login')
+        self.assertIn('redirectToLogin(hadSession)', api)
+        for rel in ('lib/auth-context.tsx', 'app/(main)/layout.tsx',
+                    'app/(main)/settings/layout.tsx', 'components/common/settings/ResetPasswordDialog.tsx'):
             src = _src(rel)
-            for m in re.finditer(r'window\.location\.href\s*=\s*([^;\n]+)', src):
-                expr = m.group(1).strip()
-                with self.subTest(file=rel, expr=expr[:40]):
-                    if 'BASE_PATH' in expr:
-                        continue
-                    # 模板字面量形态：`${loginPath}?expired=1` —— 取里面**引用到的
-                    # 标识符**逐个判定。附加的只是固定查询串（`?expired=1`），
-                    # 不引入新的跳转目标，所以这里只要求被引用的变量带前缀。
-                    if expr.startswith('`'):
-                        names = re.findall(r'\$\{([A-Za-z_$][\w$]*)\}', expr)
-                        self.assertTrue(names, f'看不懂的模板跳转表达式：{expr}')
-                        for name in names:
-                            self.assertRegex(
-                                src, name + r'\s*=\s*[^;\n]*BASE_PATH',
-                                f'整页跳转用的 {name} 没带部署前缀 —— 子路径下会跳到域名根')
-                        continue
-                    var = re.match(r'([A-Za-z_$][\w$]*)', expr)
-                    self.assertIsNotNone(var, f'看不懂的跳转表达式：{expr}')
-                    name = var.group(1)
-                    self.assertRegex(
-                        src, name + r'\s*=\s*[^;\n]*BASE_PATH',
-                        f'整页跳转用的 {name} 没带部署前缀 —— 子路径下会跳到域名根')
+            with self.subTest(file=rel):
+                self.assertRegex(src, r'redirectToLogin\(\)|setTimeout\(redirectToLogin,')
+                self.assertNotRegex(src, r'window\.location\.(href\s*=|replace\()')
 
     def test_axios_base_url_uses_base_path(self) -> None:
         src = _src('lib/api.ts')

@@ -8,9 +8,9 @@
  * 以及「哪些组能收」——没有本地账号目录的组收不了（选了会 409），直接禁用并
  * 在选项里说明，而不是让用户点了才知道。
  */
-import {useEffect, useState} from 'react';
+import {useDialogForm} from '@/lib/use-dialog-form';
 
-import {accountApi, errText} from '@/lib/api';
+import {accountApi} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
 import type {Account, UpstreamEndpoint} from '@/lib/types';
@@ -55,28 +55,21 @@ export function MoveAccountDialog({
   onMoved?: () => void;
 }) {
   const t = useT();
-  const [target, setTarget] = useState('');
-  const [busy, setBusy] = useState(false);
+  const {form: target, setForm: setTarget, busy, disabled, run} = useDialogForm({
+    open: open && !!account, target: JSON.stringify([account?.file, fromGroupId]), initial: () => '',
+  });
   const accountName = account ? account.nickname || account.uid : '';
 
-  useEffect(() => {
-    if (open) setTarget('');
-  }, [open]);
-
   async function submit() {
-    if (!account || busy || !target) return;
-    const toId = target === DEFAULT_VALUE ? 0 : Number(target);
-    setBusy(true);
-    try {
+    await run(async current => {
+      if (!account || !target) return;
+      const toId = target === DEFAULT_VALUE ? 0 : Number(target);
       const r = await accountApi.move(account.file, toId, fromGroupId);
+      if (!current()) return;
       notify.ok(t('accounts.moved', {name: r.to.name}));
       onOpenChange(false);
       onMoved?.();
-    } catch (e) {
-      notify.err(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   // 候选：排除当前所在分组；默认行只在「当前不是默认分组」时可选
@@ -100,7 +93,7 @@ export function MoveAccountDialog({
               <Label className="text-[11px] text-muted-foreground">
                 {t('accounts.moveTargetLabel')}
               </Label>
-              <Select value={target} onValueChange={setTarget}>
+              <Select value={target} onValueChange={setTarget} disabled={disabled}>
                 <SelectTrigger aria-label={t('accounts.moveTargetLabel')}>
                   <SelectValue placeholder={t('accounts.movePick')} />
                 </SelectTrigger>
@@ -122,9 +115,9 @@ export function MoveAccountDialog({
         </DialogBody>
         <DialogFooter>
           <Button variant="outline" className="rounded-full" onClick={() => onOpenChange(false)}>
-            {t('common.cancel')}
+            {t(busy ? 'common.close' : 'common.cancel')}
           </Button>
-          <Button className="rounded-full" disabled={busy || !target} onClick={submit}>
+          <Button className="rounded-full" disabled={disabled || !target} onClick={submit}>
             {t('accounts.moveConfirm')}
           </Button>
         </DialogFooter>

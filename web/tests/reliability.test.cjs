@@ -44,6 +44,7 @@ function hookHarness() {
     },
     createContext: () => ({Provider: 'provider'}),
   };
+  react.useLayoutEffect = react.useEffect;
   return {
     react,
     render(fn) { cursor = 0; return fn(); },
@@ -73,6 +74,145 @@ function load(relative, mocks) {
   vm.runInNewContext(code, context, {filename: relative});
   return compiled.exports;
 }
+
+function animationFixture() {
+  const h = hookHarness(), starts = [];
+  const controls = {stop() {}, start(target) {const work = {...deferred(), target}; starts.push(work); return work.promise;}};
+  const react = {...h.react, useContext: () => null,
+    Children: {only: value => value},
+    cloneElement: (child, props) => ({...child, props: {...child.props, ...props}})};
+  const loaded = load('components/animate-ui/icons/icon.tsx', {
+    react, 'react/jsx-runtime': {jsx: (type, props) => ({type, props})},
+    'motion/react': {useAnimation: () => controls}, '@/lib/utils': {cn: () => ''},
+  });
+  return {h, starts, render: (props = {}) => h.render(() => loaded.AnimateIcon({
+    children: {type: 'button', props: {}}, ...props}))};
+}
+
+test('an icon string trigger selects its variant on the first render', () => {
+  const f = animationFixture();
+  assert.equal(f.render({animate: 'path-loop'}).props.value.animation, 'path-loop');
+});
+
+test('changing an active icon trigger starts the newly selected variant', () => {
+  const f = animationFixture(), props = {animateOnHover: 'first', animateOnTap: 'second'};
+  let tree = f.render(props); f.h.effects();
+  tree.props.children.props.onMouseEnter({});
+  tree = f.render(props); f.h.effects();
+  assert.equal(tree.props.value.animation, 'first');
+  tree.props.children.props.onPointerDown({});
+  tree = f.render(props); f.h.effects();
+  assert.equal(tree.props.value.animation, 'second');
+  assert.equal(f.starts.length, 3);
+  f.h.unmount();
+});
+
+test('stopped or unmounted icon animations cannot announce stale completion', async () => {
+  const f = animationFixture(); let ended = 0;
+  const onAnimateEnd = () => ended++;
+  f.render({animate: true, onAnimateEnd}); f.h.effects();
+  f.render({animate: false, onAnimateEnd}); f.h.effects();
+  f.starts[0].resolve(); await flush();
+  assert.equal(ended, 0);
+  f.render({animate: true, onAnimateEnd}); f.h.effects();
+  f.h.unmount();
+  f.starts[2].resolve(); await flush();
+  assert.equal(ended, 0);
+});
+
+test('updating an icon completion callback does not restart its animation', async () => {
+  const f = animationFixture(); let old = 0, latest = 0;
+  f.render({animate: true, onAnimateEnd: () => old++}); f.h.effects();
+  f.render({animate: true, onAnimateEnd: () => latest++}); f.h.effects();
+  assert.equal(f.starts.length, 1);
+  f.starts[0].resolve(); await flush();
+  assert.equal(old, 0); assert.equal(latest, 1);
+  f.h.unmount();
+});
+
+function variantsFixture() {
+  let context = {animation: 'default', loop: true, loopDelay: 2};
+  const loaded = load('components/animate-ui/icons/icon.tsx', {
+    react: {createContext: () => ({}), useContext: () => context},
+    'react/jsx-runtime': {}, 'motion/react': {}, '@/lib/utils': {},
+  });
+  return {...loaded, setContext: value => {context = value;}};
+}
+
+test('looping an icon cannot mutate variants shared by non-looping icons', () => {
+  const f = variantsFixture();
+  const animations = {default: {path: {animate: {rotate: 360, transition: {duration: 0.3}}}}};
+  const original = JSON.stringify(animations);
+  const loop = f.getVariants(animations);
+  assert.equal(loop.path.animate.transition.repeat, Infinity);
+  assert.equal(loop.path.animate.transition.repeatDelay, 2);
+  assert.equal(JSON.stringify(animations), original);
+  f.setContext({animation: 'default', loop: false, loopDelay: 0});
+  assert.equal(f.getVariants(animations).path.animate.transition.repeat, undefined);
+});
+
+test('nested loop options preserve timing arrays and shared built-in variants', () => {
+  const f = variantsFixture();
+  const animations = {default: {path: {animate: {opacity: [0, 1], transition: {
+    opacity: {duration: 1}, times: [0, 0.5, 1],
+  }}}}};
+  const original = JSON.stringify(animations);
+  const loop = f.getVariants(animations);
+  assert.equal(loop.path.animate.transition.opacity.repeat, Infinity);
+  assert.equal(Array.isArray(loop.path.animate.transition.times), true);
+  assert.equal(JSON.stringify(animations), original);
+  const builtIn = JSON.stringify(f.staticAnimations);
+  f.setContext({animation: 'path', loop: true, loopDelay: 4}); f.getVariants(animations);
+  assert.equal(JSON.stringify(f.staticAnimations), builtIn);
+});
+
+test('icon variant lookup ignores inherited names but accepts explicit custom names', () => {
+  const f = variantsFixture();
+  const fallback = {path: {animate: {opacity: 1}}};
+  const custom = {path: {animate: {rotate: 90}}};
+  f.setContext({animation: 'constructor', loop: false, loopDelay: 0});
+  assert.equal(f.getVariants({default: fallback}), fallback);
+  assert.equal(f.getVariants({default: fallback, constructor: custom}), custom);
+});
+
+test('tooltip provider cancels queued work and releases its reference on unmount', () => {
+  const h = hookHarness(), timers = new Map(); let sequence = 0;
+  const window = {setTimeout(fn) {timers.set(++sequence, fn); return sequence;},
+    addEventListener() {}, removeEventListener() {}};
+  const {TooltipProvider} = load('components/animate-ui/primitives/animate/tooltip.tsx', {
+    react: h.react, 'react/jsx-runtime': {jsx: (type, props) => ({type, props}), jsxs: (type, props) => ({type, props})},
+    'motion/react': {motion: {create: () => 'arrow'}}, '@floating-ui/react': {},
+    '@/lib/get-strict-context': {getStrictContext: () => ['provider', () => ({})]},
+    '@/components/animate-ui/primitives/animate/slot': {},
+    globals: {window, clearTimeout: id => timers.delete(id), Date: {now: () => 1000}},
+  });
+  const value = h.render(() => TooltipProvider({children: null})).props.value;
+  h.effects();
+  value.setReferenceEl({id: 'detached-button'});
+  value.showTooltip({id: 'synthetic-tooltip'});
+  assert.equal(timers.size, 1);
+  h.unmount();
+  assert.equal(timers.size, 0);
+  assert.equal(value.referenceElRef.current, null);
+});
+
+test('credit countdown uses fast ticks only near a future expiry', () => {
+  const h = hookHarness(); let now = 1000000;
+  const intervals = [];
+  const {CreditCountdown} = load('components/common/accounts/CreditCountdown.tsx', {
+    react: h.react, 'react/jsx-runtime': {jsx: (type, props) => ({type, props}), jsxs: (type, props) => ({type, props})},
+    '@/lib/i18n/provider': {useT: () => key => key}, '@/lib/format': {fmtNumber: String, fmtDateTime: String},
+    '@/lib/use-now': {useNow(interval) {intervals.push(interval); return now;}},
+    globals: {Date: {now: () => now}},
+  });
+  const outer = CreditCountdown({expiries: [{at: now / 1000 + 300, amount: 1}]});
+  const render = () => h.render(() => outer.type(outer.props));
+  render(); render(); assert.equal(intervals.at(-1), 60000);
+  now += 210000;
+  render(); render(); assert.equal(intervals.at(-1), 1000);
+  now += 91000;
+  render(); render(); assert.equal(intervals.at(-1), 60000);
+});
 
 function reviewPanelFixture() {
   const harness = hookHarness();
@@ -427,7 +567,11 @@ test('fast cards render before slow billing finishes and stale partial writes ca
   assert.equal(render().values.pool, 34);
   assert.equal(render().isInitialLoading, false);
   assert.equal(render().isRefreshing, true);
-  realm = 'global'; render(); harness.effects(); await flush();
+  realm = 'global';
+  const firstNewRender = render();
+  assert.equal(firstNewRender.values.pool, undefined, 'the new realm must never render the old pool');
+  assert.equal(firstNewRender.isInitialLoading, true);
+  harness.effects(); await flush();
   assert.equal(render().values.pool, undefined);
   oldSlow.resolve(999); await flush();
   assert.equal(render().values.billing, undefined);
@@ -539,13 +683,104 @@ test('queued heartbeat does not call an unmounted page', async () => {
   tick(); harness.unmount(); await flush(); assert.equal(calls, 0);
 });
 
+test('heartbeat publishes callback changes only after the render commits', async () => {
+  const harness = hookHarness();
+  let tick;
+  const calls = [];
+  const document = {hidden: false, addEventListener() {}, removeEventListener() {}};
+  const window = {setInterval: fn => {tick = fn; return 1;}, clearInterval() {}};
+  const {useHeartbeat} = load('lib/use-heartbeat.ts', {react: harness.react, globals: {document, window}});
+  harness.render(() => useHeartbeat(() => calls.push('committed'), 10)); harness.effects();
+  harness.render(() => useHeartbeat(() => calls.push('pending'), 10));
+  tick(); await flush();
+  assert.deepEqual(calls, ['committed']);
+  harness.effects();
+  tick(); await flush();
+  assert.deepEqual(calls, ['committed', 'pending']);
+  harness.unmount();
+});
+
+test('manual refresh cannot use a fetcher from an uncommitted render', async () => {
+  const {harness, useAsyncAll} = asyncHook();
+  const calls = [];
+  const old = harness.render(() => useAsyncAll({count: async () => {calls.push('committed'); return 1;}}));
+  harness.effects(); await flush();
+  harness.render(() => useAsyncAll({count: async () => {calls.push('pending'); return 2;}}));
+  await old.reload();
+  assert.deepEqual(calls, ['committed', 'committed']);
+  harness.effects();
+  await old.reload();
+  assert.deepEqual(calls, ['committed', 'committed', 'pending']);
+  harness.unmount();
+});
+
+test('an uncommitted pause cannot disable the committed data scope', async () => {
+  const {harness, useAsyncAll} = asyncHook();
+  let calls = 0;
+  const fetchers = {count: async () => ++calls};
+  const old = harness.render(() => useAsyncAll(fetchers));
+  harness.effects(); await flush();
+  harness.render(() => useAsyncAll(fetchers, [], [], {enabled: false}));
+  await old.reload();
+  assert.equal(calls, 2);
+  harness.effects();
+  await old.reload();
+  assert.equal(calls, 2);
+  harness.unmount();
+});
+
+test('debounce apply uses only committed settlement callbacks', () => {
+  const harness = hookHarness();
+  const calls = [];
+  const timers = new Set();
+  const {useDebounced} = load('lib/use-debounce.ts', {react: harness.react, globals: {
+    setTimeout(callback) {timers.add(callback); return callback;},
+    clearTimeout(callback) {timers.delete(callback);},
+  }});
+  const [, apply] = harness.render(() => useDebounced('first', 400, () => calls.push('committed')));
+  harness.effects();
+  harness.render(() => useDebounced('second', 400, () => calls.push('pending')));
+  apply('now');
+  assert.deepEqual(calls, ['committed']);
+  harness.effects();
+  apply('later');
+  assert.deepEqual(calls, ['committed', 'pending']);
+  harness.unmount();
+  assert.equal(timers.size, 0);
+});
+
+const slotElements = {
+  Fragment: Symbol.for('react.fragment'),
+  isValidElement: value => !!value && typeof value === 'object' && 'type' in value,
+  createElement: (type, props) => ({type, props}),
+  cloneElement: (element, props) => ({...element, props: {...element.props, ...props}}),
+};
+
+test('animation slot accepts empty children without throwing', () => {
+  const harness = hookHarness();
+  const {Slot} = load('components/animate-ui/primitives/animate/slot.tsx', {
+    react: {...harness.react, ...slotElements},
+    'react/jsx-runtime': {jsx: (type, props) => ({type, props})},
+    'motion/react': {isMotionComponent: () => false, motion: {button: 'button', create: type => type}},
+    '@/lib/utils': {cn: (...values) => values.filter(Boolean).join(' ')},
+  });
+  for (const children of [undefined, null, false, 'text', []]) {
+    assert.equal(harness.render(() => Slot({children})), null);
+  }
+  const valid = harness.render(() => Slot({children: {type: 'button', props: {children: 'action'}}, id: 'action'}));
+  assert.equal(valid.type, 'button');
+  assert.equal(valid.props.id, 'action');
+});
+
 test('API platform query defaults preserve explicit values and storage failure does not break 401', async () => {
   let requestInterceptor, responseError, explicit = 'qoder';
   const axios = {create: () => ({interceptors: {
     request: {use: fn => { requestInterceptor = fn; }},
     response: {use: (_success, failure) => { responseError = failure; }},
   }})};
-  const window = {sessionStorage: {getItem() { throw new Error('denied'); }}, location: {pathname: '/dashboard', href: '/dashboard'}};
+  const window = {sessionStorage: {getItem() { throw new Error('denied'); }}, location: {
+    pathname: '/dashboard', href: '/dashboard', replace(path) {this.href = path;},
+  }};
   load('lib/api.ts', {axios: {default: axios}, './base-path': {BASE_PATH: ''}, './err-envelope': {}, './i18n': {}, './origin-check': {},
     './public-demo': {}, './platform-store': {platformStore: {explicit: () => explicit}},
     globals: {window, URLSearchParams, process: {env: {}}}});
@@ -564,6 +799,24 @@ test('API platform query defaults preserve explicit values and storage failure d
   assert.equal(requestInterceptor({headers: {}}).params, undefined);
   await assert.rejects(responseError({response: {status: 401}}));
   assert.equal(window.location.href, '/login');
+});
+
+test('parallel unauthorized reads navigate once and preserve the expired-session hint under a base path', async () => {
+  let unauthorized;
+  const navigations = [];
+  const cache = new Map([['wb-me', 'synthetic cached identity']]);
+  const window = {sessionStorage: {getItem: key => cache.get(key), removeItem: key => cache.delete(key)},
+    location: {pathname: '/gateway/dashboard/', replace: path => navigations.push(path)}};
+  const axios = {create: () => ({interceptors: {request: {use() {}},
+    response: {use: (_success, failure) => {unauthorized = failure;}}}})};
+  load('lib/api.ts', {axios: {default: axios}, './base-path': {BASE_PATH: '/gateway'},
+    './err-envelope': {}, './i18n': {}, './origin-check': {}, './public-demo': {}, './platform-store': {},
+    globals: {window, process: {env: {}}}});
+  const error = {response: {status: 401}};
+  const results = await Promise.allSettled([unauthorized(error), unauthorized(error)]);
+  assert.ok(results.every(result => result.status === 'rejected'));
+  assert.equal(cache.has('wb-me'), false);
+  assert.deepEqual(navigations, ['/gateway/login?expired=1']);
 });
 
 test('authorization popup nulls its opener and never reads a cross-origin location', () => {
@@ -586,7 +839,7 @@ test('logout failure keeps identity/cache/location; confirmed success clears the
     getItem: key => cache.get(key) ?? null,
     setItem: (key, value) => cache.set(key, value),
     removeItem: key => cache.delete(key),
-  }, location: {href: '/dashboard'}};
+  }, location: {href: '/dashboard', replace(path) {this.href = path;}}};
   let logoutImpl = async () => { throw new Error('network offline'); };
   const authApi = {me: async () => ({username: 'fixture', role: 'admin'}), logout: () => logoutImpl()};
   const {AuthProvider} = load('lib/auth-context.tsx', {
@@ -594,8 +847,9 @@ test('logout failure keeps identity/cache/location; confirmed success clears the
     '@/lib/use-hydrated': {useHydrated: () => true},
     // D-41：锚点状态是另一个端点（`/api/me` 只回身份）。桩成立即兑现的值，
     // 这些用例只关心身份读的合并/取消语义。
-    '@/lib/api': {authApi, systemApi: {originStatus: async () => ORIGIN_STATUS_FIXTURE}},
-    '@/lib/base-path': {BASE_PATH: ''}, globals: {window, AbortController},
+    '@/lib/api': {authApi, redirectToLogin: () => window.location.replace('/login'),
+      systemApi: {originStatus: async () => ORIGIN_STATUS_FIXTURE}},
+    globals: {window, AbortController},
   });
   const render = () => harness.render(() => AuthProvider({children: null})).props.value;
   render(); harness.effects(); await flush();
@@ -1421,7 +1675,7 @@ function authRaceFixture() {
     getItem: key => cache.get(key) ?? null,
     setItem: (key, value) => cache.set(key, value),
     removeItem: key => cache.delete(key),
-  }, location: {href: '/login'}};
+  }, location: {href: '/login', replace(path) {this.href = path;}}};
   const authApi = {
     me: signal => {const read = {...deferred(), signal}; reads.push(read); return read.promise;},
     login: async username => ({ok: true, username, role: 'viewer'}),
@@ -1434,11 +1688,11 @@ function authRaceFixture() {
     '@/lib/use-hydrated': {useHydrated: () => true},
     // D-41：锚点状态是另一个端点（`/api/me` 只回身份）。桩成立即兑现的值，
     // 这些用例只关心身份读的合并/取消语义。
-    '@/lib/api': {authApi, systemApi: {originStatus: signal => {
+    '@/lib/api': {authApi, redirectToLogin: () => window.location.replace('/login'), systemApi: {originStatus: () => {
       const read = originStatusImpl();
       return read && typeof read.then === 'function' ? read : Promise.resolve(read);
     }}},
-    '@/lib/base-path': {BASE_PATH: ''}, globals: {window, AbortController},
+    globals: {window, AbortController},
   });
   return {harness, cache, reads, window, authApi,
     failOriginStatus: () => { originStatusImpl = async () => { throw new Error('origin read failed'); }; },
@@ -1537,26 +1791,302 @@ test('the origin banner renders from the context value and stays silent when anc
 });
 
 function taskRunFixture() {
-  const harness = hookHarness(), reads = [], starts = [], scheduled = [];
+  const harness = hookHarness(), reads = [], starts = [], startRequests = [], stops = [], scheduled = [], notices = [];
   let finished = 0;
+  let username = 'admin-one', admin = true, platform = 'workbuddy', realm = 'cn';
   const start = deferred();
   const {useTaskRun} = load('lib/use-task-run.ts', {
     react: harness.react,
     '@/lib/api': {errText: String, accountApi: {
-      taskRunStatus() { const read = deferred(); reads.push(read); return read.promise; },
-      taskRunStart(...args) { starts.push(args); return start.promise; },
-      taskRunStop: async () => ({ok: true, message: 'stopped'}),
+      taskRunStatus(signal) { const read = deferred(); reads.push({...read, signal, rawResolve: read.resolve,
+        resolve: value => read.resolve({available: true, running: false, mode: 'preview', target: 'ALL', lines: [], ...value})}); return read.promise; },
+      taskRunStart(...args) { starts.push(args); const work = starts.length === 1 ? start : deferred(); startRequests.push(work); return work.promise; },
+      taskRunStop() {const work = deferred(); stops.push(work); return work.promise;},
     }},
+    '@/lib/auth-context': {useAuth: () => ({isAdmin: admin, me: {username, role: admin ? 'admin' : 'viewer'}})},
+    '@/lib/platform-context': {usePlatform: () => ({platform})},
+    '@/lib/realm-context': {useRealm: () => ({realm})},
     '@/lib/i18n/provider': {useI18n: () => ({t: key => key, tp: key => key})},
-    '@/lib/toast': {notify: {ok() {}, err() {}, info() {}}},
+    '@/lib/toast': {notify: {ok: (...args) => notices.push(['ok', ...args]),
+      err: (...args) => notices.push(['err', ...args]), info: (...args) => notices.push(['info', ...args])}},
     globals: {
+      AbortController,
       setTimeout(callback, delay) { const entry = {callback, delay}; scheduled.push(entry); return entry; },
       clearTimeout(entry) { entry.cancelled = true; },
     },
   });
-  return {harness, reads, starts, start, scheduled, finished: () => finished,
-    render: () => harness.render(() => useTaskRun({target: 'ALL', onFinished: () => {finished++;}}))};
+  return {harness, reads, starts, start, startRequests, stops, notices, scheduled, finished: () => finished,
+    setUsername: value => {username = value;}, setAdmin: value => {admin = value;},
+    setPlatform: value => {platform = value;}, setRealm: value => {realm = value;},
+    render: (options = {}) => harness.render(() => useTaskRun({target: 'ALL', onFinished: () => {finished++;}, ...options}))};
 }
+
+test('an older task poll cannot resurrect a task after a newer stop status', async () => {
+  const f = taskRunFixture(); f.render(); f.harness.effects();
+  f.reads[0].resolve({running: true}); await flush();
+  const oldTick = f.scheduled[0].callback();
+  const stopping = f.render().stop(); f.stops[0].resolve({ok: true, message: 'stopped'}); await flush();
+  f.reads[2].resolve({running: false}); await stopping;
+  f.reads[1].resolve({running: true}); await oldTick;
+  assert.equal(f.render().status.running, false);
+  assert.equal(f.finished(), 1);
+  assert.equal(f.reads[1].signal.aborted, true);
+  assert.equal(f.scheduled.at(-1).delay, 15000);
+  assert.equal(f.scheduled.filter(timer => !timer.cancelled).length, 1);
+  f.harness.unmount();
+});
+
+test('a closed task controller rejects a previously captured start handler', async () => {
+  const f = taskRunFixture(); const old = f.render(); f.harness.effects();
+  f.reads[0].resolve({running: false}); await flush();
+  f.render({enabled: false}); f.harness.effects();
+  const pending = old.run('preview');
+  assert.equal(f.starts.length, 0);
+  await pending; f.harness.unmount();
+});
+
+test('task actions after unmount neither notify nor dispatch a new status read', async () => {
+  const f = taskRunFixture(); f.render(); f.harness.effects();
+  f.reads[0].resolve({running: false}); await flush();
+  const pending = f.render().run('preview'); f.harness.unmount();
+  f.start.resolve({ok: true}); await flush();
+  if (f.reads[1]) f.reads[1].resolve({running: true});
+  await pending;
+  assert.deepEqual(f.notices, []); assert.equal(f.reads.length, 1);
+});
+
+test('task starts require a successfully read available status', async () => {
+  const f = taskRunFixture(); f.render(); f.harness.effects();
+  const pending = f.render().run('preview');
+  assert.equal(f.starts.length, 0);
+  await pending; f.harness.unmount();
+});
+
+test('task status retries join the current read and recover explicit failure', async () => {
+  const f = taskRunFixture(); f.render(); f.harness.effects();
+  f.reads[0].reject(new Error('synthetic status failure')); await flush();
+  assert.equal(f.render().error, true); assert.equal(f.render().ready, false);
+  const first = f.render().retry(), second = f.render().retry();
+  assert.equal(f.reads.length, 2);
+  f.reads[1].resolve({running: false}); await Promise.all([first, second]);
+  assert.equal(f.render().error, false); assert.equal(f.render().ready, true);
+  assert.equal(f.scheduled.filter(timer => !timer.cancelled).length, 1);
+  f.harness.unmount();
+});
+
+for (const [name, body] of [
+  ['null', null], ['running string', {running: 'false', available: true, mode: '', target: 'ALL', lines: []}],
+  ['available string', {running: false, available: 'true', mode: '', target: 'ALL', lines: []}],
+  ['invalid lines', {running: false, available: true, mode: '', target: 'ALL', lines: [42]}],
+  ['invalid summary', {running: false, available: true, mode: '', target: 'ALL', lines: [],
+    tasks: [{code: 'task', state: 'invented', line: '', count: 1}]}],
+]) {
+test(`invalid task status (${name}) cannot authorize a task start`, async () => {
+  const f = taskRunFixture(); f.render(); f.harness.effects();
+  f.reads[0].rawResolve(body); await flush();
+  const state = f.render();
+  assert.equal(state.status, null); assert.equal(state.error, true); assert.equal(state.ready, false);
+  await state.run('preview'); assert.equal(f.starts.length, 0);
+  f.harness.unmount();
+});
+}
+
+test('task readers retain status visibility while all command paths reject non-admins', async () => {
+  const f = taskRunFixture(); f.setAdmin(false); f.render(); f.harness.effects();
+  f.reads[0].resolve({running: true}); await flush();
+  const state = f.render();
+  assert.equal(state.status.running, true); assert.equal(state.ready, false); assert.equal(state.canStop, false);
+  await state.run('preview'); await state.stop(); state.setConfirmFull(true);
+  assert.equal(f.starts.length, 0); assert.equal(f.stops.length, 0); assert.equal(f.render().confirmFull, false);
+  f.harness.unmount();
+});
+
+test('the global task command lock survives target changes until a current status is verified', async () => {
+  const f = taskRunFixture(); f.render({target: 'account-A'}); f.harness.effects();
+  f.reads[0].resolve({running: false}); await flush();
+  const pending = f.render({target: 'account-A'}).run('preview');
+  f.render({target: 'account-B'}); f.harness.effects();
+  f.reads[1].resolve({running: false}); await flush();
+  const current = f.render({target: 'account-B'});
+  assert.equal(current.busy, true); await current.run('preview'); assert.equal(f.starts.length, 1);
+  f.start.resolve({ok: true}); await flush();
+  assert.equal(f.render({target: 'account-B'}).busy, true);
+  f.reads[2].resolve({running: true, target: 'account-A'}); await pending;
+  const settled = f.render({target: 'account-B'});
+  assert.equal(settled.busy, false); assert.equal(settled.status.target, 'account-A');
+  await settled.run('preview'); assert.equal(f.starts.length, 1); assert.deepEqual(f.notices, []);
+  assert.equal(f.scheduled.at(-1).delay, 2000);
+  f.harness.unmount();
+});
+
+for (const change of ['identity', 'permission', 'platform', 'realm']) {
+test(`stale task handlers from an older ${change} cannot issue commands or clear a new confirmation`, async () => {
+  const f = taskRunFixture(); const old = f.render(); f.harness.effects();
+  f.reads[0].resolve({running: false}); await flush();
+  ({identity: () => f.setUsername('admin-two'), permission: () => f.setAdmin(false),
+    platform: () => f.setPlatform('doubaowork'), realm: () => f.setRealm('global')})[change]();
+  f.render(); f.harness.effects(); f.reads[1].resolve({running: false}); await flush();
+  f.render().setConfirmFull(true); old.setConfirmFull(false);
+  assert.equal(f.render().confirmFull, change !== 'permission');
+  await old.run('preview'); await old.stop(); await old.retry();
+  assert.equal(f.starts.length, 0); assert.equal(f.stops.length, 0); assert.equal(f.reads.length, 2);
+  assert.deepEqual(f.notices, []); f.harness.unmount();
+});
+}
+
+for (const options of [{target: 'account-B'}, {enabled: false}]) {
+test(`task confirmation is scoped to ${options.enabled === false ? 'the open lifecycle' : 'the exact target'}`, async () => {
+  const f = taskRunFixture(); f.render(); f.harness.effects();
+  f.reads[0].resolve({running: false}); await flush();
+  const old = f.render(); old.setConfirmFull(true); assert.equal(f.render().confirmFull, true);
+  assert.equal(f.render(options).confirmFull, false); f.harness.effects();
+  old.setConfirmFull(true); assert.equal(f.render(options).confirmFull, false);
+  if (options.enabled === false) {
+    await f.render(options).run('full', true); assert.equal(f.starts.length, 0);
+  } else {
+    f.reads[1].resolve({running: false}); await flush();
+    await f.render(options).run('full', false); assert.equal(f.starts.length, 0);
+    const pending = f.render(options).run('full', true);
+    assert.deepEqual(f.starts, [['full', 'account-B', true]]);
+    f.start.resolve({ok: true}); await flush(); f.reads[2].resolve({running: true}); await pending;
+  }
+  f.harness.unmount();
+});
+}
+
+test('an uncertain task command cannot be repeated before a successful status read', async () => {
+  const f = taskRunFixture(); f.render(); f.harness.effects();
+  f.reads[0].resolve({running: false}); await flush();
+  const pending = f.render().run('preview');
+  f.start.reject(new Error('synthetic command response lost')); await flush();
+  assert.equal(f.render().busy, true);
+  f.reads[1].reject(new Error('synthetic follow-up read failure')); await pending;
+  assert.equal(f.render().busy, false); assert.equal(f.render().ready, false); assert.equal(f.render().error, true);
+  await f.render().run('preview'); assert.equal(f.starts.length, 1);
+  const retry = f.render().retry();
+  f.reads[2].resolve({running: true}); await retry;
+  await f.render().run('preview'); assert.equal(f.starts.length, 1);
+  assert.equal(f.notices.length, 1); assert.equal(f.notices[0][0], 'err');
+  f.harness.unmount();
+});
+
+test('task status transport is aborted when the observer unmounts', async () => {
+  const f = taskRunFixture(); f.render(); f.harness.effects();
+  assert.equal(f.reads[0].signal.aborted, false); f.harness.unmount();
+  assert.equal(f.reads[0].signal.aborted, true);
+  f.reads[0].resolve({running: true}); await flush();
+  assert.equal(f.scheduled.length, 0);
+});
+
+test('task completion ignores callbacks from an uncommitted render', async () => {
+  const fixture = taskRunFixture();
+  const calls = [];
+  fixture.render({onFinished: () => calls.push('committed')}); fixture.harness.effects();
+  fixture.reads[0].resolve({running: true}); await flush();
+  fixture.render({onFinished: () => calls.push('pending')});
+  const oldTick = fixture.scheduled[0].callback();
+  fixture.reads[1].resolve({running: false}); await oldTick;
+  assert.deepEqual(calls, ['committed']);
+  fixture.harness.effects();
+  const restartTick = fixture.scheduled[1].callback();
+  fixture.reads[2].resolve({running: true}); await restartTick;
+  const finishTick = fixture.scheduled[2].callback();
+  fixture.reads[3].resolve({running: false}); await finishTick;
+  assert.deepEqual(calls, ['committed', 'pending']);
+  fixture.harness.unmount();
+});
+
+test('animation slot uses a single custom wrapper and preserves already animated children', () => {
+  const harness = hookHarness();
+  let created = 0;
+  const {Slot} = load('components/animate-ui/primitives/animate/slot.tsx', {
+    react: {...harness.react, ...slotElements},
+    'react/jsx-runtime': {jsx: (type, props) => ({type, props})},
+    'motion/react': {isMotionComponent: type => type?.alreadyMotion === true,
+      motion: {button: 'motion.button', create: () => {created++; return function AnimatedFixture() {};}}},
+    '@/lib/utils': {cn: (...values) => values.filter(Boolean).join(' ')},
+  });
+  function Custom() {}
+  function Other() {}
+  const alreadyMotion = {alreadyMotion: true};
+  for (const type of ['button', Custom, alreadyMotion, Symbol.for('react.fragment')]) {
+    const first = harness.render(() => Slot({children: {type, props: {children: 'first'}}}));
+    const second = harness.render(() => Slot({children: {type, props: {children: 'second'}}}));
+    assert.equal(first.type, second.type);
+    assert.equal(second.props.children, 'second');
+  }
+  const custom = harness.render(() => Slot({children: {type: Custom, props: {}}}));
+  const other = harness.render(() => Slot({children: {type: Other, props: {}}}));
+  assert.equal(created, 1);
+  assert.equal(custom.type, other.type);
+  assert.equal(custom.props.slotElementType, Custom);
+  assert.equal(other.props.slotElementType, Other);
+});
+
+test('animation slot runs React 19 callback-ref cleanup and clears object refs', () => {
+  const harness = hookHarness();
+  const events = [];
+  const objectRef = {current: null};
+  const childRef = node => {
+    assert.notEqual(node, null, 'React 19 cleanup refs must use their returned disposer');
+    events.push('mount');
+    return () => events.push('cleanup');
+  };
+  const {Slot} = load('components/animate-ui/primitives/animate/slot.tsx', {
+    react: {...harness.react, ...slotElements},
+    'react/jsx-runtime': {jsx: (type, props) => ({type, props})},
+    'motion/react': {isMotionComponent: () => false, motion: {button: 'button', create: type => type}},
+    '@/lib/utils': {cn: (...values) => values.filter(Boolean).join(' ')},
+  });
+  const output = harness.render(() => Slot({children: {type: 'button', props: {ref: childRef}}, ref: objectRef}));
+  const node = {id: 'synthetic-button'};
+  const cleanup = output.props.ref(node);
+  assert.equal(objectRef.current, node);
+  assert.equal(typeof cleanup, 'function');
+  cleanup();
+  assert.equal(objectRef.current, null);
+  assert.deepEqual(events, ['mount', 'cleanup']);
+  const legacyNodes = [];
+  const legacy = harness.render(() => Slot({children: {type: 'button', props: {ref: value => {legacyNodes.push(value);}}}}));
+  const detach = legacy.props.ref(node);
+  detach();
+  assert.deepEqual(legacyNodes, [node, null]);
+});
+
+test('animation slot renders empty, DOM and Fragment children with real React and Motion', () => {
+  const React = require('react');
+  const {renderToStaticMarkup} = require('react-dom/server');
+  const {Slot} = load('components/animate-ui/primitives/animate/slot.tsx', {
+    react: React, 'react/jsx-runtime': require('react/jsx-runtime'),
+    'motion/react': require('motion/react'),
+    '@/lib/utils': {cn: (...values) => values.filter(Boolean).join(' ')},
+  });
+  assert.equal(renderToStaticMarkup(React.createElement(Slot, {}, null)), '');
+  const button = React.createElement('button', {}, 'action');
+  assert.equal(renderToStaticMarkup(React.createElement(Slot, {}, button)), '<button>action</button>');
+  assert.equal(renderToStaticMarkup(React.createElement(Slot, {}, React.createElement(React.Fragment, {}, button))), '<button>action</button>');
+  const Custom = ({children, ...props}) => React.createElement('a', props, children);
+  const link = React.createElement(Custom, {href: '/fixture', className: 'child'}, 'action');
+  assert.equal(renderToStaticMarkup(React.createElement(Slot, {className: 'slot'}, link)),
+    '<a href="/fixture" class="child slot">action</a>');
+});
+
+test('a disabled highlight preserves one accessible control even with an empty sibling', () => {
+  const React = require('react');
+  const {renderToStaticMarkup} = require('react-dom/server');
+  const {MotionHighlight, MotionHighlightItem} = load('components/animate-ui/effects/motion-highlight.tsx', {
+    react: React, 'react/jsx-runtime': require('react/jsx-runtime'), 'motion/react': require('motion/react'),
+    '@/lib/utils': {cn: (...values) => values.filter(Boolean).join(' ')},
+  });
+  const e = React.createElement;
+  const html = renderToStaticMarkup(e(MotionHighlight, {controlledItems: true, value: 'active', disabled: true},
+    e(MotionHighlightItem, {value: 'empty'}, null),
+    e(MotionHighlightItem, {value: 'active', asChild: true}, e('button', {type: 'button'}, 'Select'))));
+  assert.equal((html.match(/<button\b/g) ?? []).length, 1);
+  assert.match(html, /data-disabled="true"/);
+  assert.doesNotMatch(html, /data-slot="motion-highlight"/);
+  assert.match(html, /Select/);
+});
 
 test('task status read failures preserve running cadence and never announce false completion', async () => {
   const fixture = taskRunFixture();
@@ -1593,6 +2123,8 @@ test('task actions coalesce same-tick clicks before React rerenders', async () =
   fixture.start.resolve({ok: true}); await flush();
   fixture.reads[1].resolve({running: true});
   await Promise.all([first, second]);
+  assert.equal(fixture.scheduled.at(-1).delay, 2000);
+  assert.equal(fixture.scheduled.filter(timer => !timer.cancelled).length, 1);
   fixture.harness.unmount();
 });
 
@@ -1776,6 +2308,7 @@ function clipboardFixture() {
     'lucide-react': {Check:'icon', Copy:'icon', Loader2:'icon', Share2:'icon'},
     '@/components/ui/button': {Button:'button'}, '@/lib/utils': {cn: (...parts) => parts.join(' ')},
     '@/lib/i18n/provider': {useT: () => key => key},
+    '@/lib/use-hydrated': {useHydrated: () => true},
     '@/lib/toast': {notify: {ok: value => notices.push(value), err: value => notices.push(value)}},
     '@/lib/format': {copyText: value => { copies.push(value); return pending.promise; }},
     globals: {window: {setTimeout: fn => { const id=timers.size+1;timers.set(id,fn);return id; },

@@ -108,25 +108,28 @@ function TokenPlanSection({onRan}: {onRan?: () => void}) {
     setHour(p.hour);
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(() => {
     const scope = lifecycle.current;
     if (!scope.active) return;
     const generation = ++readGeneration.current;
     const current = () => scope.active && generation === readGeneration.current;
-    setLoading(true);
-    try {
-      const next = await accountApi.refreshPlan();
+    return accountApi.refreshPlan().then(next => {
       if (!current()) return;
       apply(next);
       setLoadError(false);
-    } catch (e) {
+    }, e => {
       if (!current()) return;
       setLoadError(true);
       notify.err(errText(e));
-    } finally {
+    }).finally(() => {
       if (current()) setLoading(false);
-    }
+    });
   }, [apply]);
+
+  const reload = useCallback(() => {
+    setLoading(true);
+    return load();
+  }, [load]);
 
   useEffect(() => {
     const scope = {active: true, writing: false};
@@ -176,7 +179,7 @@ function TokenPlanSection({onRan}: {onRan?: () => void}) {
       } else {
         notify.warn(t('tasks.planRunPartial', {failed: r.failed}), detail);
       }
-      await load();
+      await reload();
       if (current()) onRan?.();
     } catch (e) {
       if (current()) notify.err(errText(e));
@@ -186,7 +189,7 @@ function TokenPlanSection({onRan}: {onRan?: () => void}) {
         setRunning(false);
       }
     }
-  }, [isAdmin, plan, loading, loadError, load, onRan, t]);
+  }, [isAdmin, plan, loading, loadError, reload, onRan, t]);
 
   if (loading && !plan) {
     return (
@@ -198,14 +201,14 @@ function TokenPlanSection({onRan}: {onRan?: () => void}) {
   }
 
   if (!plan) {
-    return <LoadError onRetry={() => void load()} message={t('tasks.planTokenSection') + ': ' + t('state.loadFailed')} />;
+    return <LoadError onRetry={reload} message={t('tasks.planTokenSection') + ': ' + t('state.loadFailed')} />;
   }
 
   const disabled = !isAdmin || loading || loadError || saving || running;
 
   return (
     <div aria-busy={loading}>
-      {loadError && <LoadError onRetry={loading ? undefined : () => void load()} />}
+      {loadError && <LoadError onRetry={loading ? undefined : reload} />}
       <fieldset disabled={!isAdmin} className="min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
@@ -281,26 +284,29 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
   const lifecycle = useRef({active: false, writing: false});
   const readGeneration = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(() => {
     const scope = lifecycle.current;
     if (!scope.active) return;
     const generation = ++readGeneration.current;
     const current = () => scope.active && generation === readGeneration.current;
-    setLoading(true);
-    try {
-      const p = await accountApi.dailyPlan();
+    return accountApi.dailyPlan().then(p => {
       if (!current()) return;
       setPlan(p);
       setDraft(draftOf(p));
       setLoadError(false);
-    } catch (e) {
+    }, e => {
       if (!current()) return;
       setLoadError(true);
       notify.err(errText(e));
-    } finally {
+    }).finally(() => {
       if (current()) setLoading(false);
-    }
+    });
   }, []);
+
+  const reload = useCallback(() => {
+    setLoading(true);
+    return load();
+  }, [load]);
 
   useEffect(() => {
     const scope = {active: true, writing: false};
@@ -354,7 +360,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
       } else {
         notify.warn(t('tasks.dailyRunFailed'), r.message);
       }
-      await load();
+      await reload();
       if (current()) onRan?.();
     } catch (e) {
       if (current()) notify.err(errText(e));
@@ -364,7 +370,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
         setRunning(null);
       }
     }
-  }, [isAdmin, plan, draft, loading, loadError, load, onRan, t]);
+  }, [isAdmin, plan, draft, loading, loadError, reload, onRan, t]);
 
   if (loading && !draft) {
     return (
@@ -376,7 +382,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
   }
 
   if (!plan || !draft) {
-    return <LoadError onRetry={() => void load()} message={t('tasks.dailyTitle') + ': ' + t('state.loadFailed')} />;
+    return <LoadError onRetry={reload} message={t('tasks.dailyTitle') + ': ' + t('state.loadFailed')} />;
   }
 
   const disabled = !isAdmin || loading || loadError || saving || running !== null;
@@ -386,7 +392,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
 
   return (
     <div aria-busy={loading}>
-      {loadError && <LoadError onRetry={loading ? undefined : () => void load()} />}
+      {loadError && <LoadError onRetry={loading ? undefined : reload} />}
       <fieldset disabled={!isAdmin} className="min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs font-medium">{t('tasks.dailyTitle')}</div>

@@ -10,11 +10,22 @@ const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 
 function render(file, name, data, isAdmin = true, state = []) {
   const compiled = {exports: {}}, calls = [];
-  let cursor = 0;
+  let cursor = 0, refIndex = 0, effectIndex = 0;
+  const refs = [], layouts = [];
+  let committing = [];
   const values = state.slice();
   const jsx = (type, props) => ({type, props});
   const mocks = {
-    react: {useEffect() {}, useRef: value => ({current: value}), useState: value => {
+    react: {useEffect() {}, useRef: value => refs[refIndex++] ??= {current: value}, useLayoutEffect(effect, deps) {
+      const index = effectIndex++;
+      const previous = layouts[index];
+      if (!previous || !deps || !previous.deps || deps.some((value, i) => !Object.is(value, previous.deps[i]))) {
+        committing.push(() => {
+          previous?.cleanup?.();
+          layouts[index] = {deps, cleanup: effect()};
+        });
+      }
+    }, useState: value => {
       const index = cursor++;
       if (!(index in values)) values[index] = value;
       return [values[index], next => {values[index] = typeof next === 'function' ? next(values[index]) : next;}];
@@ -60,7 +71,13 @@ function render(file, name, data, isAdmin = true, state = []) {
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX,
   }}).outputText, {exports: compiled.exports, module: compiled, AbortController,
     require(dependency) {assert.ok(dependency in mocks, dependency); return mocks[dependency];}}, {filename: file});
-  const rerender = () => {cursor = 0; return compiled.exports[name](data.props);};
+  const rerender = () => {
+    cursor = 0; refIndex = 0; effectIndex = 0;
+    const tree = compiled.exports[name](data.props);
+    const effects = committing; committing = [];
+    effects.forEach(commit => commit());
+    return tree;
+  };
   return {tree: rerender(), calls, values, rerender, helper: helper.exports};
 }
 function nodes(tree) {

@@ -32,23 +32,6 @@ sys.path.insert(0, str(ROOT))
 from tools import ci_regression as gate  # noqa: E402
 
 
-class _SkipEverything(unittest.TestCase):
-    """夹具：两条用例，一条真跑、一条 skip。"""
-
-    def test_passes(self):
-        self.assertTrue(True)
-
-    @unittest.skip('夹具：故意 skip')
-    def test_skipped(self):
-        self.fail('被 skip 的用例不该执行到断言')
-
-
-class _AllSkipped(unittest.TestCase):
-    @unittest.skip('夹具：整模块全 skip')
-    def test_only(self):
-        self.fail('整模块全 skip，这条不该跑')
-
-
 class ModuleAttributionTests(unittest.TestCase):
     MODULES = ('server.tests.test_alpha', 'server.tests.test_alpha_extra')
 
@@ -228,13 +211,26 @@ class CountingComesFromRealExecutionTests(unittest.TestCase):
         return result.run(unittest.TestSuite([case]))
 
     def test_counts_come_from_executed_cases(self):
-        result = self._run(unittest.defaultTestLoader.loadTestsFromTestCase(_SkipEverything))
+        class Fixture(unittest.TestCase):
+            def test_runs(self):
+                self.assertTrue(True)
+
+            @unittest.skip('夹具：故意 skip')
+            def test_skipped(self):
+                self.fail('被 skip 的用例不该执行到断言')
+
+        result = self._run(unittest.defaultTestLoader.loadTestsFromTestCase(Fixture))
         row = result.per_module['server.tests.test_ci_skip_floor']
         self.assertEqual(row, {'tests': 2, 'skipped': 1})
         self.assertTrue(result.wasSuccessful())
 
     def test_was_successful_is_not_enough_by_itself(self):
-        result = self._run(unittest.defaultTestLoader.loadTestsFromTestCase(_AllSkipped))
+        class Fixture(unittest.TestCase):
+            @unittest.skip('夹具：整模块全 skip')
+            def test_only(self):
+                self.fail('整模块全 skip，这条不该跑')
+
+        result = self._run(unittest.defaultTestLoader.loadTestsFromTestCase(Fixture))
         self.assertTrue(result.wasSuccessful(), 'wasSuccessful() 对全 skip 返回 True')
         row = result.per_module['server.tests.test_ci_skip_floor']
         self.assertEqual(row, {'tests': 1, 'skipped': 1})

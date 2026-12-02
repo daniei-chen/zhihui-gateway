@@ -20,18 +20,32 @@ type SlotProps<T extends HTMLElement = HTMLElement> = {
   children?: any;
 } & DOMMotionProps<T>;
 
+function CustomSlotContent({slotElementType, ...props}: AnyProps & {slotElementType: React.ElementType}) {
+  return React.createElement(slotElementType, props);
+}
+
+const MotionCustomSlot = motion.create(CustomSlotContent);
+
 function mergeRefs<T>(
     ...refs: (React.Ref<T> | undefined)[]
 ): React.RefCallback<T> {
   return (node) => {
-    refs.forEach((ref) => {
+    const cleanups = refs.map((ref) => {
       if (!ref) return;
       if (typeof ref === 'function') {
-        ref(node);
+        return ref(node);
       } else {
         (ref as React.RefObject<T | null>).current = node;
       }
     });
+    return () => {
+      refs.forEach((ref, index) => {
+        const cleanup = cleanups[index];
+        if (typeof cleanup === 'function') cleanup();
+        else if (typeof ref === 'function') ref(null);
+        else if (ref) (ref as React.RefObject<T | null>).current = null;
+      });
+    };
   };
 }
 
@@ -63,28 +77,20 @@ function Slot<T extends HTMLElement = HTMLElement>({
   ref,
   ...props
 }: SlotProps<T>) {
-  const isAlreadyMotion =
-    typeof children.type === 'object' &&
-    children.type !== null &&
-    isMotionComponent(children.type);
-
-  const Base = React.useMemo(
-      () =>
-      isAlreadyMotion ?
-        (children.type as React.ElementType) :
-        motion.create(children.type as React.ElementType),
-      [isAlreadyMotion, children.type],
-  );
-
-  if (!React.isValidElement(children)) return null;
-
-  const {ref: childRef, ...childProps} = children.props as AnyProps;
-
-  const mergedProps = mergeProps(childProps, props);
-
-  return (
-    <Base {...mergedProps} ref={mergeRefs(childRef as React.Ref<T>, ref)} />
-  );
+  const element = React.isValidElement<AnyProps>(children) ? children : null;
+  const {ref: childRef, ...childProps} = element?.props ?? {};
+  const attach = React.useCallback((node: T | null) => mergeRefs(childRef as React.Ref<T>, ref)(node),
+    [childRef, ref]);
+  if (!element || element.type === React.Fragment) return element;
+  const merged = {...mergeProps(childProps, props), ref: attach};
+  if (isMotionComponent(element.type)) return React.cloneElement(element, merged);
+  const type = element.type;
+  if (typeof type === 'string' && type !== 'create') {
+    // Motion caches intrinsic wrappers and selects the correct HTML/SVG renderer.
+    const NativeSlot = motion[type as keyof HTMLElementTagNameMap];
+    return React.createElement(NativeSlot as React.ElementType, merged);
+  }
+  return <MotionCustomSlot {...merged} slotElementType={type as React.ElementType} />;
 }
 
 export {

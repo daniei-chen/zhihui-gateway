@@ -1,5 +1,6 @@
 'use client';
 
+import {useState} from 'react';
 import {useT} from '@/lib/i18n/provider';
 import {fmtDateTime, fmtNumber} from '@/lib/format';
 import {useNow} from '@/lib/use-now';
@@ -34,16 +35,17 @@ export function CreditCountdown({expiries}: {expiries?: CreditExpiry[] | null}) 
 
 function Countdown({next, all}: {next: CreditExpiry; all: CreditExpiry[]}) {
   const t = useT();
-  // 用渲染时刻粗算一次剩余时间，只用来决定刷新频率（精度要求 = 文案变化频率）：
+  // 按共享时钟决定刷新频率（精度要求 = 文案变化频率）：
   // 最后一分钟必须秒级，否则「即将到期」出现得不及时；再往后分钟级足够，
-  // 一秒一次纯属让几十上百行账号跟着空转。
+  // 一秒一次纯属让几十上百行账号跟着空转；已经过期后也回到分钟档。
   //
   // 阈值取 120 秒而非 60：这个判断只在每次刷新时重做，分钟级档最坏会晚 60 秒
   // 才发现自己该升级到秒级，留一倍余量才能保证进最后一分钟时已经是秒级在跑。
-  const roughLeft = next.at - Math.floor(Date.now() / 1000);
-  const now = useNow(roughLeft < 120 ? 1000 : 60_000);
-
+  const [interval, setInterval] = useState(60_000);
+  const now = useNow(interval);
   const left = next.at - Math.floor(now / 1000);
+  const nextInterval = left > 0 && left < 120 ? 1000 : 60_000;
+  if (interval !== nextInterval) setInterval(nextInterval);
   // 三档紧迫度：1 天内红 → 7 天内琥珀 → 更远常规色。
   // 分档的意义在于「一眼看出哪笔该先花掉」；全列都染成暖色就等于没有优先级。
   const cls =

@@ -1,9 +1,11 @@
 'use client';
 
-import {useEffect, useMemo, useState} from 'react';
+import {useMemo} from 'react';
+import {useDialogForm} from '@/lib/use-dialog-form';
+import {useNow} from '@/lib/use-now';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
-import {accountApi, errText} from '@/lib/api';
+import {accountApi} from '@/lib/api';
 import type {Account} from '@/lib/types';
 import {fmtDateTime, fmtRemain} from '@/lib/format';
 import {Button} from '@/components/ui/button';
@@ -21,35 +23,40 @@ import {
 type PresetId = '1h' | '6h' | '12h' | '24h' | '3d' | '7d' | 'next_04' | 'permanent' | 'custom';
 type CustomUnit = 'hours' | 'days' | 'minutes';
 
+function secondsUntilNextFour(at: number): number {
+  const now = new Date(at);
+  const next = new Date(now);
+  if (now.getHours() >= 4) next.setDate(next.getDate() + 1);
+  next.setHours(4, 0, 0, 0);
+  return Math.max(60, Math.floor((next.getTime() - now.getTime()) / 1000));
+}
+
 export function AccountCoolingDialog({
   account,
+  observedAt,
   open,
   onOpenChange,
   onSuccess,
   upstreamId,
 }: {
   account: Account | null;
+  observedAt: number | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSuccess: () => void;
   upstreamId?: number | null;
 }) {
   const t = useT();
-  const [preset, setPreset] = useState<PresetId>('24h');
-  const [customVal, setCustomVal] = useState('2');
-  const [customUnit, setCustomUnit] = useState<CustomUnit>('hours');
-  const [reason, setReason] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (open) {
-      setPreset('24h');
-      setCustomVal('2');
-      setCustomUnit('hours');
-      setReason('');
-      setBusy(false);
-    }
-  }, [open, account?.file]);
+  const {form, setForm, busy, disabled, run} = useDialogForm({
+    open: open && !!account, target: JSON.stringify([account?.file, upstreamId ?? null]),
+    initial: () => ({preset: '24h' as PresetId, customVal: '2', customUnit: 'hours' as CustomUnit, reason: ''}),
+  });
+  const {preset, customVal, customUnit, reason} = form;
+  const setPreset = (value: PresetId) => setForm(previous => ({...previous, preset: value}));
+  const setCustomVal = (value: string) => setForm(previous => ({...previous, customVal: value}));
+  const setCustomUnit = (value: CustomUnit) => setForm(previous => ({...previous, customUnit: value}));
+  const setReason = (value: string) => setForm(previous => ({...previous, reason: value}));
+  const now = useNow(60_000, open && !!account);
 
   const targetSeconds = useMemo(() => {
     if (preset === 'permanent') return 73 * 365 * 86400;
@@ -60,13 +67,7 @@ export function AccountCoolingDialog({
     if (preset === '3d') return 3 * 86400;
     if (preset === '7d') return 7 * 86400;
     if (preset === 'next_04') {
-      const now = new Date();
-      const next4 = new Date(now);
-      if (now.getHours() >= 4) {
-        next4.setDate(next4.getDate() + 1);
-      }
-      next4.setHours(4, 0, 0, 0);
-      return Math.max(60, Math.floor((next4.getTime() - now.getTime()) / 1000));
+      return secondsUntilNextFour(now);
     }
     if (preset === 'custom') {
       const v = Math.max(1, parseInt(customVal, 10) || 1);
@@ -75,24 +76,31 @@ export function AccountCoolingDialog({
       return v * 3600;
     }
     return 86400;
-  }, [preset, customVal, customUnit]);
+  }, [preset, customVal, customUnit, now]);
 
   const etaText = useMemo(() => {
     if (preset === 'permanent') return t('accounts.forceCoolingPermanentETA');
-    const at = Date.now() + targetSeconds * 1000;
+    const at = now + targetSeconds * 1000;
     return fmtDateTime(at);
-  }, [preset, targetSeconds, t]);
+  }, [preset, targetSeconds, t, now]);
 
-  const currentCoolingNotice = useMemo(() => {
-    if (!account?.cooling) return null;
-    const secs = account.cool_remaining_sec;
+  const cooling = account?.cooling;
+  const remaining = account?.cool_remaining_sec;
+  const coolingUntil = open && cooling && observedAt !== null && typeof remaining === 'number' && remaining > 0
+    ? observedAt + remaining * 1000 : null;
+
+  const currentCoolingNotice = (() => {
+    if (!cooling) return null;
+    // The clock bucket may predate the latest read; never increase its remaining time.
+    const secs = typeof remaining === 'number' && coolingUntil !== null
+      ? Math.min(remaining, Math.max(0, Math.floor((coolingUntil - now) / 1000))) : remaining;
     if (typeof secs === 'number' && secs >= 365 * 86400 * 5) {
       return t('accounts.forceCoolingPermanentCurrent');
     }
     const left = typeof secs === 'number' && secs > 0 ? fmtRemain(secs) : '';
-    const until = typeof secs === 'number' && secs > 0 ? fmtDateTime(Date.now() + secs * 1000) : '';
+    const until = coolingUntil === null ? '' : fmtDateTime(coolingUntil);
     return t('accounts.forceCoolingCurrent', {left: left || '—', until: until || '—'});
-  }, [account?.cooling, account?.cool_remaining_sec, t]);
+  })();
 
   const PRESETS: {id: PresetId; label: string}[] = [
     {id: '1h', label: `1 ${t('accounts.forceCoolingUnitHours')}`},
@@ -107,20 +115,21 @@ export function AccountCoolingDialog({
   ];
 
   async function submit() {
-    if (!account || busy) return;
-    setBusy(true);
-    try {
+    await run(async current => {
+      if (!account) return;
       const isPerm = preset === 'permanent';
       const res = await accountApi.forceCooling(
         account.file,
         {
-          duration_seconds: isPerm ? undefined : targetSeconds,
+          duration_seconds: isPerm ? undefined
+            : preset === 'next_04' ? secondsUntilNextFour(Date.now()) : targetSeconds,
           until: isPerm ? '2099-12-31T23:59:59Z' : undefined,
           permanent: isPerm,
           reason: reason.trim() || (isPerm ? t('accounts.forceCoolingPermanentReason') : t('accounts.forceCoolingReasonPlaceholder')),
         },
         upstreamId,
       );
+      if (!current()) return;
       if (res.ok === false) {
         notify.err(res.message || t('accounts.forceCoolingFail'));
         return;
@@ -128,11 +137,7 @@ export function AccountCoolingDialog({
       notify.ok(t('accounts.forceCoolingDone'));
       onOpenChange(false);
       onSuccess();
-    } catch (e) {
-      notify.err(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (
@@ -161,6 +166,7 @@ export function AccountCoolingDialog({
                   <Button
                     key={p.id}
                     type="button"
+                    disabled={disabled}
                     size="sm"
                     variant={preset === p.id ? 'default' : 'outline'}
                     className="h-8 text-xs rounded-lg"
@@ -178,6 +184,7 @@ export function AccountCoolingDialog({
                     min="1"
                     max="365"
                     value={customVal}
+                    disabled={disabled}
                     onChange={(e) => setCustomVal(e.target.value)}
                     className="h-8 text-sm"
                     placeholder={t('accounts.forceCoolingCustomPlaceholder')}
@@ -185,6 +192,7 @@ export function AccountCoolingDialog({
                   />
                   <select
                     value={customUnit}
+                    disabled={disabled}
                     onChange={(e) => setCustomUnit(e.target.value as CustomUnit)}
                     className="h-8 rounded-md border border-input bg-background px-2 text-xs"
                   >
@@ -206,6 +214,7 @@ export function AccountCoolingDialog({
               </label>
               <Input
                 value={reason}
+                disabled={disabled}
                 onChange={(e) => setReason(e.target.value)}
                 placeholder={t('accounts.forceCoolingReasonPlaceholder')}
                 maxLength={50}
@@ -216,9 +225,9 @@ export function AccountCoolingDialog({
         </DialogBody>
         <DialogFooter>
           <Button variant="outline" className="rounded-full" onClick={() => onOpenChange(false)}>
-            {t('common.cancel')}
+            {t(busy ? 'common.close' : 'common.cancel')}
           </Button>
-          <Button className="rounded-full" onClick={submit} disabled={busy}>
+          <Button className="rounded-full" onClick={submit} disabled={disabled}>
             {account?.cooling ? t('accounts.forceCoolingConfirmUpdate') : t('accounts.forceCoolingConfirm')}
           </Button>
         </DialogFooter>

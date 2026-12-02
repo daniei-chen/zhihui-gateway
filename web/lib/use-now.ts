@@ -67,9 +67,10 @@ function subscribe(intervalMs: number, fn: Listener): () => void {
  *
  * 调用方按**文案变化的频率**选间隔：秒级文案用 1000，分钟级文案用 60000。
  * 精度取得比需要的高，就是让整页跟着做无用的重渲染。
+ * `enabled=false` 时取消订阅；弹窗关闭期间无需保留定时器或可见性监听。
  */
-export function useNow(intervalMs = 1000): number {
+export function useNow(intervalMs = 1000, enabled = true): number {
   const [now, setNow] = useState(() => Date.now());
-  useEffect(() => subscribe(intervalMs, setNow), [intervalMs]);
+  useEffect(() => enabled ? subscribe(intervalMs, setNow) : undefined, [intervalMs, enabled]);
   return now;
 }

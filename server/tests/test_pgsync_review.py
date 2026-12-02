@@ -375,7 +375,7 @@ class PgSyncPanelPollingTest(unittest.TestCase):
 
     def test_回填表单要过脏检查(self) -> None:
         loader = re.search(
-            r'^  const load = useCallback\(async \(\) => \{\n([\s\S]*?)'
+            r'^  const load = useCallback\((?:async )?\(\) => \{\n([\s\S]*?)'
             r'^  \}, \[([^\]]*)\]\);', self.src, flags=re.M)
         self.assertIsNotNone(loader, '找不到配置加载函数')
         body = loader.group(1)
@@ -384,7 +384,7 @@ class PgSyncPanelPollingTest(unittest.TestCase):
         self.assertIn('setForm((f) =>', body,
                       '回填要走函数式更新（基于当前表单判断，而不是闭包里的旧值）')
         self.assertIn('acceptStatus', loader.group(2), '配置读取必须跟随状态提交回调的依赖')
-        self.assertIn('await pgSyncApi.config(controller.signal)', body)
+        self.assertRegex(body, r'\b(?:await|return) pgSyncApi\.config\(controller\.signal\)')
         self.assertIn('mounted.current && !controller.signal.aborted && generation === configGeneration.current', body,
                       '旧身份/已取消的配置读取不能回填表单')
         self.assertIn('if (!current()) return;', body)

@@ -101,50 +101,53 @@ export function UpdatePanel() {
   const t = useT();
   const {isAdmin} = useAuth();
   const [snapshot, setSnapshot] = useState<{versions: Versions | null; status: UpdateStatus | null}>({versions: null, status: null});
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [check, setCheck] = useState<UpdateCheck | null>(null);
-  const [checking, setChecking] = useState(false);
+  const [checking, setChecking] = useState(true);
   const [archiving, setArchiving] = useState(false);
   const generation = useRef(0);
   const checkGeneration = useRef(0);
   const active = useRef(true);
 
-  const load = useCallback(async () => {
+  const load = useCallback(() => {
     const request = ++generation.current;
-    setLoading(true);
-    const responses = await Promise.allSettled([systemApi.versions(), systemApi.updateStatus()]);
-    if (!active.current || request !== generation.current) return;
-    const [versions, status] = responses;
-    setSnapshot({versions: versions.status === 'fulfilled' ? versions.value : null,
-      status: status.status === 'fulfilled' ? status.value : null});
-    setError(responses.some(response => response.status === 'rejected') ? t('releaseCenter.loadFailed') : '');
-    setLoading(false);
-  }, [t]);
-
-  const checkLatest = useCallback(async (force = false) => {
-    const request = ++checkGeneration.current;
-    setChecking(true);
-    try {
-      const value = await systemApi.checkUpdate(force);
-      if (active.current && request === checkGeneration.current) setCheck(value);
-    } catch {
-      if (active.current && request === checkGeneration.current) setCheck(null);
-    } finally {
-      if (active.current && request === checkGeneration.current) setChecking(false);
-    }
+    return Promise.allSettled([systemApi.versions(), systemApi.updateStatus()]).then(([versions, status]) => {
+      if (!active.current || request !== generation.current) return;
+      setSnapshot({versions: versions.status === 'fulfilled' ? versions.value : null,
+        status: status.status === 'fulfilled' ? status.value : null});
+      setLoadFailed(versions.status === 'rejected' || status.status === 'rejected');
+      setLoading(false);
+    });
   }, []);
 
+  const checkLatest = useCallback((force = false) => {
+    const request = ++checkGeneration.current;
+    return systemApi.checkUpdate(force).then(value => {
+      if (active.current && request === checkGeneration.current) setCheck(value);
+    }, () => {
+      if (active.current && request === checkGeneration.current) setCheck(null);
+    }).finally(() => {
+      if (active.current && request === checkGeneration.current) setChecking(false);
+    });
+  }, []);
+
+  const deactivate = useCallback(() => {
+    active.current = false;
+    generation.current++;
+    checkGeneration.current++;
+  }, []);
   useEffect(() => {
     active.current = true;
     void load();
     void checkLatest();
-    return () => {
-      active.current = false;
-      generation.current++;
-      checkGeneration.current++;
-    };
-  }, [load, checkLatest]);
+    return deactivate;
+  }, [load, checkLatest, deactivate]);
+
+  function reload() {
+    setLoading(true);
+    return load();
+  }
 
   const {versions, status} = snapshot;
   const identity = versions?.product ?? status?.product;
@@ -162,7 +165,7 @@ export function UpdatePanel() {
       await systemApi.clearUpdateStatus();
       if (active.current) {
         notify.ok(t('releaseCenter.historyArchived'));
-        await load();
+        await reload();
       }
     } catch (failure) {
       if (active.current) notify.err(errText(failure));
@@ -173,14 +176,14 @@ export function UpdatePanel() {
 
   return (
     <div className="space-y-4" data-slot="zhihui-release-center">
-      {error && <LoadError message={error} onRetry={load} />}
+      {loadFailed && <LoadError message={t('releaseCenter.loadFailed')} onRetry={reload} />}
       <section className="rounded-[20px] border bg-muted/40 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2"><ShieldCheck className="h-5 w-5 text-primary" /><h2 className="font-semibold">{t('releaseCenter.title')}</h2></div>
             <p className="mt-2 text-xs leading-5 text-muted-foreground">{t('releaseCenter.description')}</p>
           </div>
-          <Button size="sm" variant="outline" disabled={loading} onClick={() => void load()}><RefreshCw className={loading ? 'animate-spin' : ''} />{t('common.refresh')}</Button>
+          <Button size="sm" variant="outline" disabled={loading} onClick={reload}><RefreshCw className={loading ? 'animate-spin' : ''} />{t('common.refresh')}</Button>
         </div>
         <div className="mt-4 grid gap-3 sm:grid-cols-3">
           <div className="rounded-2xl bg-background p-3"><p className="text-xs text-muted-foreground">{t('releaseCenter.product')}</p><p className="mt-1 font-medium">{PRODUCT_NAME}</p></div>
@@ -195,7 +198,10 @@ export function UpdatePanel() {
       </section>
 
       <section className="rounded-[20px] border p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="text-sm font-medium">{t('releaseCenter.releaseCheck')}</h3><Button size="sm" variant="outline" disabled={checking} onClick={() => void checkLatest(isAdmin)}><RefreshCw className={checking ? 'animate-spin' : ''} />{t('releaseCenter.check')}</Button></div>
+        <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="text-sm font-medium">{t('releaseCenter.releaseCheck')}</h3><Button size="sm" variant="outline" disabled={checking} onClick={() => {
+          setChecking(true);
+          void checkLatest(isAdmin);
+        }}><RefreshCw className={checking ? 'animate-spin' : ''} />{t('releaseCenter.check')}</Button></div>
         <p role="status" className="mt-3 text-sm">{checking ? t('releaseCenter.checking') : !checkValid ? t('releaseCenter.checkUnknown') : latest?.has_update ? t('releaseCenter.available', {version: latest.latest}) : t('releaseCenter.noNewRelease')}</p>
         {checkValid && latest?.has_update && <p className="mt-2 text-xs text-muted-foreground">{latest.assets_ready === false ? t('releaseCenter.assetsPending') : t('releaseCenter.notVerified')}</p>}
         {checkValid && latest?.release_notes && <details className="mt-3"><summary className="cursor-pointer text-xs text-primary">{t('releaseCenter.releaseNotes')}</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-muted p-3 font-sans text-xs leading-5">{latest.release_notes.slice(0, 8000)}</pre></details>}

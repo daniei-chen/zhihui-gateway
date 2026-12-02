@@ -109,6 +109,7 @@ class PackRoundTripTest(unittest.TestCase):
 
     def test_packed_scripts_have_lf(self) -> None:
         mod = _load_packer()
+        original_lock = mod.DEFAULT_LOCK.read_bytes()
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'src'
             (src / 'scripts').mkdir(parents=True)
@@ -116,7 +117,8 @@ class PackRoundTripTest(unittest.TestCase):
             (src / 'login.sh').write_bytes(b'#!/usr/bin/env bash\r\necho hi\r\n')
             (src / 'logo.png').write_bytes(b'\x89PNG\r\n\x1a\n\x00\r\n')
             out = Path(tmp) / 'out'
-            argv = ['pack_upstream_src.py', str(src), '-o', str(out)]
+            lock = Path(tmp) / 'upstream-source.lock'
+            argv = ['pack_upstream_src.py', str(src), '-o', str(out), '--lock', str(lock)]
             import sys
             old = sys.argv
             sys.argv = argv
@@ -124,6 +126,10 @@ class PackRoundTripTest(unittest.TestCase):
                 self.assertEqual(mod.main(), 0)
             finally:
                 sys.argv = old
+
+            self.assertEqual(mod.DEFAULT_LOCK.read_bytes(), original_lock,
+                             'Synthetic package tests must not rewrite the reviewed release pin')
+            self.assertIn('sha256=', lock.read_text(encoding='utf-8'))
 
             with tarfile.open(out / 'workbuddy2api-src.tar.gz') as tf:
                 names = tf.getnames()

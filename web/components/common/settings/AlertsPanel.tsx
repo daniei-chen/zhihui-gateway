@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useRef, useState, type FormEvent} from 'react';
+import {useLayoutEffect, useRef, useState, type FormEvent} from 'react';
 import {Bell, Mail, Plus, RefreshCw, ShieldCheck, X} from 'lucide-react';
 import {useAuth} from '@/lib/auth-context';
 import {useI18n} from '@/lib/i18n/provider';
@@ -18,65 +18,80 @@ import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle} fro
 
 function AlertSettings({settings, reload, unavailable}: {settings: StewardSettings; reload: () => Promise<unknown>; unavailable: boolean}) {
   const {t} = useI18n();
-  const {isAdmin} = useAuth();
+  const {isAdmin, me} = useAuth();
+  const permitted = isAdmin && settings.can_edit;
   const [policy, setPolicy] = useState(settings.policy);
-  const [recipients, setRecipients] = useState(settings.policy.recipients);
+  const [recipients, setRecipients] = useState(permitted ? settings.policy.recipients : []);
   const [adding, setAdding] = useState(false);
   const [address, setAddress] = useState('');
   const [addressError, setAddressError] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => {
-    if (isAdmin && settings.can_edit) return;
-    setRecipients([]);
+  const owner = JSON.stringify([permitted, me?.username, me?.role]);
+  const [formOwner, setFormOwner] = useState(owner);
+  if (formOwner !== owner) {
+    setFormOwner(owner);
+    setPolicy(settings.policy);
+    setRecipients(permitted ? settings.policy.recipients : []);
     setAdding(false); setAddress(''); setAddressError('');
+    setBusy(false);
     setNotice('');
     setError('');
-  }, [isAdmin, settings.can_edit]);
-  const editable = isAdmin && settings.can_edit && !unavailable;
+  }
+  const editable = permitted && !unavailable;
+  const active = useRef<{owner: string} | null>(null);
+  useLayoutEffect(() => {
+    active.current = {owner};
+    return () => { active.current = null; };
+  }, [owner]);
+
+  function begin() {
+    const scope = active.current;
+    return editable && !busy && scope?.owner === owner ? () => active.current === scope : null;
+  }
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!editable || busy) return;
+    const current = begin();
+    if (!current) return;
     setBusy(true); setError(''); setNotice('');
     try {
       const result = await stewardApi.save({...policy, recipients});
-      if (mounted.current) {
+      if (current()) {
         setPolicy(result.policy); setRecipients(result.policy.recipients);
         setNotice(t('steward.saved'));
         try {
-          if (await reload() === false && mounted.current) setNotice(t('steward.savedRefreshFailed'));
+          if (await reload() === false && current()) setNotice(t('steward.savedRefreshFailed'));
         } catch {
-          if (mounted.current) setNotice(t('steward.savedRefreshFailed'));
+          if (current()) setNotice(t('steward.savedRefreshFailed'));
         }
       }
     } catch (failure) {
-      if (mounted.current) setError(errText(failure));
-    } finally { if (mounted.current) setBusy(false); }
+      if (current()) setError(errText(failure));
+    } finally { if (current()) setBusy(false); }
   }
 
   async function changeRecipient(email: string, remove = false) {
-    if (!editable || busy || dirty) return;
+    const current = begin();
+    if (!current || dirty) return;
     setBusy(true); setError(''); setNotice('');
     try {
       const method = remove ? stewardApi.removeRecipient : stewardApi.addRecipient;
       const result = await method(policy.revision, email);
-      if (mounted.current) {
+      if (current()) {
         setPolicy(result.policy); setRecipients(result.policy.recipients);
         setAdding(false); setAddress(''); setAddressError('');
         setNotice(t('steward.saved'));
         try {
-          if (await reload() === false && mounted.current) setNotice(t('steward.savedRefreshFailed'));
+          if (await reload() === false && current()) setNotice(t('steward.savedRefreshFailed'));
         } catch {
-          if (mounted.current) setNotice(t('steward.savedRefreshFailed'));
+          if (current()) setNotice(t('steward.savedRefreshFailed'));
         }
       }
     } catch (failure) {
-      if (mounted.current) {setError(errText(failure)); setAddressError(errText(failure));}
-    } finally { if (mounted.current) setBusy(false); }
+      if (current()) {setError(errText(failure)); setAddressError(errText(failure));}
+    } finally { if (current()) setBusy(false); }
   }
 
   async function addRecipient(event: FormEvent) {
@@ -90,13 +105,14 @@ function AlertSettings({settings, reload, unavailable}: {settings: StewardSettin
     && policy[key as keyof StewardPolicy] !== settings.policy[key as keyof StewardPolicy]);
 
   async function test() {
-    if (!editable || busy || dirty) return;
+    const current = begin();
+    if (!current || dirty) return;
     setBusy(true); setNotice(''); setError('');
     try {
       const result = await stewardApi.test();
-      if (mounted.current) setNotice(t('steward.testQueued', {n: result.queued.length}));
-    } catch (failure) { if (mounted.current) setError(errText(failure)); }
-    finally { if (mounted.current) setBusy(false); }
+      if (current()) setNotice(t('steward.testQueued', {n: result.queued.length}));
+    } catch (failure) { if (current()) setError(errText(failure)); }
+    finally { if (current()) setBusy(false); }
   }
 
   const fields: {key: keyof StewardPolicy; label: string; min: number; max: number}[] = [
@@ -157,8 +173,9 @@ function AlertSettings({settings, reload, unavailable}: {settings: StewardSettin
 
 export function AlertsPanel() {
   const {t} = useI18n();
-  const {isAdmin} = useAuth();
-  const data = useAsyncAll({settings: stewardApi.settings, alerts: stewardApi.alerts, status: stewardApi.status}, []);
+  const {isAdmin, me} = useAuth();
+  const data = useAsyncAll({settings: stewardApi.settings, alerts: stewardApi.alerts, status: stewardApi.status},
+    [isAdmin, me?.username, me?.role]);
   const alertAccess = evidenceAccess(data.errors.alerts);
   const settingsAccess = evidenceAccess(data.errors.settings);
   const rows = alertAccess === 'forbidden' || alertAccess === 'unavailable' ? undefined : data.values.alerts;

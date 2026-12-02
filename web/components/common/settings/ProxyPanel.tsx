@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useLayoutEffect, useRef, useState} from 'react';
 import {
   Activity,
   Copy,
@@ -86,7 +86,24 @@ export function ProxyPanel() {
   const [autoCount, setAutoCount] = useState('10');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
+  const owner = JSON.stringify([isAdmin, me?.username, me?.role]);
+  const [formOwner, setFormOwner] = useState(owner);
+  if (formOwner !== owner) {
+    setFormOwner(owner);
+    setRoutes([]);
+    setPool(null);
+    setSettings(null);
+    setSaving(false);
+    setEditing(null);
+    setCreating(false);
+    setForm({name: '', url: '', weight: '100', enabled: true});
+    setGlobalForm({http: '', update: '', enabled: true});
+    setIntervalText(null);
+    setLoading(true);
+    setLoadError(false);
+  }
   const mounted = useRef(false);
+  const activeOwner = useRef<string | null>(null);
   const loadGeneration = useRef(0);
   const reading = useRef(false);
   const writing = useRef<symbol | null>(null);
@@ -98,14 +115,11 @@ export function ProxyPanel() {
     writing.current = null;
   }, []);
 
-  const load = useCallback(async (writer?: symbol) => {
-    if (writing.current && writing.current !== writer) return;
+  const loadData = useCallback(() => {
     const generation = ++loadGeneration.current;
     const current = () => mounted.current && generation === loadGeneration.current;
     reading.current = true;
-    setLoading(true);
-    try {
-      const [list, cfg] = await Promise.all([proxyApi.routes(), proxyApi.settings()]);
+    return Promise.all([proxyApi.routes(), proxyApi.settings()]).then(([list, cfg]) => {
       if (!current()) return;
       setRoutes(list.routes);
       setPool(list.pool);
@@ -116,33 +130,38 @@ export function ProxyPanel() {
         enabled: cfg.global_proxy_enabled,
       });
       setLoadError(false);
-    } catch (e) {
+    }, e => {
       if (!current()) return;
       setLoadError(true);
       notify.err(errText(e));
-    } finally {
+    }).finally(() => {
       if (current()) {
         reading.current = false;
         setLoading(false);
       }
-    }
+    });
   }, []);
 
-  useEffect(() => {
+  const load = useCallback((writer?: symbol) => {
+    if (writing.current && writing.current !== writer) return;
+    setLoading(true);
+    return loadData();
+  }, [loadData]);
+
+  useLayoutEffect(() => {
     mounted.current = true;
+    activeOwner.current = owner;
     globalDirty.current = false;
-    setPool(null);
-    setSettings(null);
-    setSaving(false);
-    void load();
+    void loadData();
     return () => {
       mounted.current = false;
+      activeOwner.current = null;
       invalidate();
     };
-  }, [load, isAdmin, me?.username, invalidate]);
+  }, [loadData, owner, invalidate]);
 
   function beginWrite() {
-    if (!writable || reading.current || writing.current) return null;
+    if (activeOwner.current !== owner || !writable || reading.current || writing.current) return null;
     const request = Symbol('proxy-write');
     writing.current = request;
     loadGeneration.current++;

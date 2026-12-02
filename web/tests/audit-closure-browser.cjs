@@ -318,6 +318,194 @@ const originReady = new Promise((resolve, reject) => {
     assert.doesNotMatch(await page.getByRole('table').innerText(), /stale-filter/);
     assert.match(await page.getByRole('table').innerText(), /model-current/);
     result.scenarios.push('obsolete filter requests settle before current rows are asserted; terminals recorded separately');
+    const saveEntered = deferred(), saveRelease = deferred();
+    const writes = [];
+    let saveRequest;
+    let config = {available: true, schedule: {checkin_enabled: true},
+      features: {sanitize_blacklist_fingerprints: true}};
+    await page.route('**/api/settings/upstream*', async route => {
+      if (!sameOrigin(route)) return route.abort();
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        writes.push(body);
+        saveRequest = heldRequest(page, route.request(), 'upstream save with newer draft');
+        held.push(saveRequest);
+        saveEntered.resolve();
+        await saveRelease.promise;
+        config = {...config, schedule: {...config.schedule, ...body.schedule}};
+        await fulfillHeld(route, saveRequest, {json: {ok: true}});
+      } else await route.fulfill({json: config});
+    });
+    await readyResponses(page, origin, ['/api/settings/upstream'], () => page.goto(origin + '/settings/upstream/'));
+    const checkin = page.getByRole('switch', {name: '自动签到', exact: true});
+    const fingerprint = page.getByRole('switch', {name: '出站请求指纹脱敏', exact: true});
+    const schedule = page.getByText('定时任务', {exact: true})
+      .locator('xpath=ancestor::div[contains(@class, "bg-muted")][1]');
+    await checkin.click();
+    await fingerprint.click();
+    await schedule.getByRole('button', {name: zh.common.save, exact: true}).click();
+    await observed(saveEntered);
+    assert.deepEqual(writes, [{schedule: {checkin_enabled: false}}]);
+    // Returning to the old value is still a newer edit than the held write.
+    await checkin.click();
+    const refreshed = page.waitForResponse(response => response.request().method() === 'GET'
+      && new URL(response.url()).pathname === '/api/settings/upstream');
+    saveRelease.resolve();
+    const fresh = await refreshed;
+    assert.equal(fresh.status(), 200);
+    assert.equal(await observed({promise: fresh.finished()}), null);
+    await consumedHeld(page, saveRequest, result);
+    await rendered(page);
+    assert.equal(await checkin.isChecked(), true);
+    assert.equal(await fingerprint.isChecked(), false);
+    await assertEnabled(schedule.getByRole('button', {name: zh.common.save, exact: true}));
+    assert.equal(await schedule.getByRole('button', {name: zh.settings.revert, exact: true}).isVisible(), true);
+    await page.screenshot({path: path.join(output, 'upstream-draft-preservation.png'), fullPage: false});
+    result.scenarios.push('saving one card preserves other drafts and typing during the save, including a return to the old baseline');
+    const tokenReadEntered = deferred(), tokenReadRelease = deferred();
+    const tokenCreateEntered = deferred(), tokenCreateRelease = deferred(), tokenRefreshFailed = deferred();
+    let tokenReads = 0, failedTokenRead, tokenCreation, failedTokenRefresh;
+    const tokenWrites = [];
+    const row = {id: 91, name: 'browser-synthetic-token', prefix: 'wb_synthetic', scope: 'readonly',
+      enabled: true, expires_at: null, created_at: 1, created_by: 'synthetic-admin', last_used_at: null, last_used_ip: null};
+    const secret = 'synthetic-browser-created-token-never-production';
+    await page.route('**/api/tokens*', async route => {
+      if (!sameOrigin(route)) return route.abort();
+      if (route.request().method() === 'POST') {
+        tokenWrites.push(route.request().postDataJSON());
+        tokenCreation = heldRequest(page, route.request(), 'management token creation');
+        held.push(tokenCreation); tokenCreateEntered.resolve();
+        await tokenCreateRelease.promise;
+        await fulfillHeld(route, tokenCreation, {json: {...row, token: secret}});
+        return;
+      }
+      tokenReads++;
+      if (tokenReads === 1 || tokenReads === 3) {
+        const request = heldRequest(page, route.request(), 'failed management token list');
+        held.push(request); expectedHttpFailures.set(route.request(), 503);
+        if (tokenReads === 1) {
+          failedTokenRead = request; tokenReadEntered.resolve(); await tokenReadRelease.promise;
+        } else {
+          failedTokenRefresh = request; tokenRefreshFailed.resolve();
+        }
+        await fulfillHeld(route, request, {status: 503, json: {detail: 'Synthetic token list unavailable'}});
+      } else await route.fulfill({json: tokenReads >= 4 ? [row] : []});
+    });
+    await page.goto(origin + '/settings/tokens/'); await observed(tokenReadEntered); await rendered(page);
+    assert.equal(await page.getByText(zh.settings.tokensEmpty, {exact: true}).count(), 0);
+    tokenReadRelease.resolve(); await consumedHeld(page, failedTokenRead, result);
+    assert.equal(await page.getByText(zh.state.loadFailed, {exact: true}).isVisible(), true);
+    assert.equal(await page.getByText(zh.settings.tokensEmpty, {exact: true}).count(), 0);
+    await readyResponses(page, origin, ['/api/tokens'], () => page.getByRole('button', {name: zh.state.retry, exact: true}).click());
+    await page.getByText(zh.settings.tokensEmpty, {exact: true}).waitFor();
+    const tokenName = page.getByLabel(zh.settings.tokensName, {exact: true});
+    await tokenName.fill(row.name);
+    const createToken = page.getByRole('button', {name: zh.keys.create, exact: true});
+    await createToken.click(); await observed(tokenCreateEntered); await rendered(page);
+    assert.equal(await createToken.isDisabled(), true);
+    assert.equal(await tokenName.isDisabled(), true);
+    assert.deepEqual(tokenWrites, [{name: row.name, scope: 'readonly', expires_at: null}]);
+    tokenCreateRelease.resolve(); await observed(tokenRefreshFailed);
+    await Promise.all([consumedHeld(page, tokenCreation, result), consumedHeld(page, failedTokenRefresh, result)]);
+    await page.getByText(secret, {exact: true}).waitFor();
+    assert.equal(await page.getByText(zh.state.loadFailed, {exact: true}).isVisible(), true);
+    assert.equal(await page.getByText(zh.settings.tokensEmpty, {exact: true}).count(), 0);
+    await assertEnabled(createToken);
+    await readyResponses(page, origin, ['/api/tokens'], () => page.getByRole('button', {name: zh.state.retry, exact: true}).click());
+    await page.getByRole('cell', {name: row.name, exact: true}).waitFor();
+    assert.equal(await page.getByText(secret, {exact: true}).isVisible(), true);
+    await page.screenshot({path: path.join(output, 'management-token-recovery.png'), fullPage: false});
+    result.scenarios.push('token list failures stay unknown with retry; creation remains successful when its list refresh fails');
+    const noteEntered = deferred(), noteRelease = deferred();
+    let savedNote;
+    const dialogAccounts = ['A', 'B'].map(suffix => ({file: `dialog-${suffix}.json`, uid: `dialog-${suffix}`,
+      nickname: `dialog-${suffix}`, note: `stored-${suffix}`, realm: 'cn', enterprise_id: '',
+      expires_at: 1900000000, is_expired: false, remain_seconds: 9999999, credits: 10,
+      healthy: true, disabled: false, cooling: false, in_pool: true, success_count: 1, source: 'file'}));
+    await page.route(/\/api\/accounts(?:\/|\?|$)/, async route => {
+      if (!sameOrigin(route)) return route.abort();
+      const url = new URL(route.request().url());
+      if (url.pathname === '/api/accounts/dialog-A.json/note') {
+        assert.equal(route.request().method(), 'PUT');
+        assert.deepEqual(route.request().postDataJSON(), {note: 'saved-A'});
+        savedNote = heldRequest(page, route.request(), 'account note from a closed dialog');
+        held.push(savedNote); noteEntered.resolve(); await noteRelease.promise;
+        await fulfillHeld(route, savedNote, {json: {ok: true, note: 'saved-A'}});
+      } else if (url.pathname === '/api/accounts') {
+        await route.fulfill({json: {accounts: dialogAccounts, total: 2, manageable: true,
+          pool_available: true, upstream: {id: null, name: 'Synthetic local group', is_default: true}}});
+      } else if (url.pathname === '/api/accounts/credits-cached') {
+        await route.fulfill({json: {total: 2, succeeded: 2, credits: {'dialog-A': 10, 'dialog-B': 10},
+          meta: {}, failed: [], provider_called: false}});
+      } else await route.fallback();
+    });
+    await readyResponses(page, origin, ['/api/accounts'], () => page.goto(origin + '/accounts/'));
+    const accountA = page.getByRole('row').filter({hasText: 'dialog-A'});
+    const accountB = page.getByRole('row').filter({hasText: 'dialog-B'});
+    await accountA.getByTitle(zh.accounts.noteEditTitle, {exact: true}).click();
+    await page.getByRole('dialog').getByPlaceholder(zh.accounts.notePlaceholder, {exact: true}).fill('saved-A');
+    await page.getByRole('dialog').getByRole('button', {name: zh.common.save, exact: true}).click();
+    await observed(noteEntered);
+    await page.keyboard.press('Escape'); await page.getByRole('dialog').waitFor({state: 'hidden'});
+    await accountB.getByTitle(zh.accounts.noteEditTitle, {exact: true}).click();
+    await page.getByRole('dialog').getByPlaceholder(zh.accounts.notePlaceholder, {exact: true}).fill('draft-B');
+    noteRelease.resolve(); await consumedHeld(page, savedNote, result);
+    assert.equal(await page.getByRole('dialog').getAttribute('data-state'), 'open');
+    assert.equal(await page.getByRole('dialog').isVisible(), true);
+    assert.equal(await page.getByRole('dialog').getByPlaceholder(zh.accounts.notePlaceholder, {exact: true}).inputValue(), 'draft-B');
+    await assertEnabled(page.getByRole('dialog').getByRole('button', {name: zh.common.save, exact: true}));
+    await page.screenshot({path: path.join(output, 'account-note-owned-dialog.png'), fullPage: false});
+    await page.keyboard.press('Escape'); await page.getByRole('dialog').waitFor({state: 'hidden'});
+    result.scenarios.push('a completed save from a closed account dialog cannot close a newer account dialog or discard its draft');
+    const taskReadEntered = deferred(), taskReadRelease = deferred();
+    const taskPollEntered = deferred(), taskPollRelease = deferred();
+    let taskReads = 0, failedTaskRead, olderTaskPoll;
+    let taskRunning = true;
+    const taskSnapshot = running => ({running, available: true, mode: 'preview', target: 'ALL',
+      started_at: 1, finished_at: running ? 0 : 2, exit_code: running ? null : 0,
+      timed_out: false, error: '', lines: [], tasks: [], unavailable_reason: '', schedule: {enabled: false, hours: []}});
+    await page.route(/\/api\/task-run(?:\/|\?|$)/, async route => {
+      if (!sameOrigin(route)) return route.abort();
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith('/stop')) {
+        assert.equal(route.request().method(), 'POST'); taskRunning = false;
+        await route.fulfill({json: {ok: true, message: '已停止'}}); return;
+      }
+      assert.equal(route.request().method(), 'GET', 'acceptance must never start a real task');
+      taskReads++;
+      if (taskReads === 1) {
+        failedTaskRead = heldRequest(page, route.request(), 'initial task status failure');
+        held.push(failedTaskRead); expectedHttpFailures.set(route.request(), 503);
+        taskReadEntered.resolve(); await taskReadRelease.promise;
+        await fulfillHeld(route, failedTaskRead, {status: 503, json: {detail: 'Synthetic task status unavailable'}});
+      } else if (taskReads === 3) {
+        olderTaskPoll = heldRequest(page, route.request(), 'obsolete running task poll');
+        held.push(olderTaskPoll); taskPollEntered.resolve(); await taskPollRelease.promise;
+        await fulfillHeld(route, olderTaskPoll, {json: taskSnapshot(true)});
+      } else await route.fulfill({json: taskSnapshot(taskRunning)});
+    });
+    await page.goto(origin + '/tasks/'); await observed(taskReadEntered); await rendered(page);
+    const previewTask = page.getByRole('button', {name: zh.tasks.runPreview, exact: true});
+    assert.equal(await previewTask.isDisabled(), true);
+    taskReadRelease.resolve(); await consumedHeld(page, failedTaskRead, result);
+    assert.equal(await page.getByText(zh.state.loadFailed, {exact: true}).isVisible(), true);
+    assert.equal(await previewTask.isDisabled(), true);
+    await readyResponses(page, origin, ['/api/task-run'], () => page.getByRole('button', {name: zh.state.retry, exact: true}).click());
+    const stopTask = page.getByRole('button', {name: zh.tasks.runStop, exact: true});
+    await assertEnabled(stopTask); await observed(taskPollEntered);
+    const stopped = page.waitForResponse(response => response.request().method() === 'GET'
+      && new URL(response.url()).pathname === '/api/task-run');
+    await stopTask.click();
+    const stoppedStatus = await stopped;
+    assert.equal(stoppedStatus.status(), 200);
+    assert.equal(await observed({promise: stoppedStatus.finished()}), null);
+    await rendered(page); taskPollRelease.resolve();
+    assert.equal(await consumedHeld(page, olderTaskPoll, result), 'cancelled');
+    await assertEnabled(previewTask);
+    assert.equal(await page.getByRole('button', {name: zh.tasks.runStop, exact: true}).count(), 0);
+    assert.equal(await page.getByText(zh.state.loadFailed, {exact: true}).count(), 0);
+    await page.screenshot({path: path.join(output, 'task-status-owned-read.png'), fullPage: false});
+    result.scenarios.push('unknown task status blocks starts and supports retry; stopping cancels an older poll and keeps the stopped state');
     assertHealthy();
     result.ok = true;
     fs.writeFileSync(path.join(output, 'acceptance.json'), JSON.stringify(result, null, 2));

@@ -1,4 +1,4 @@
-import {useState, useEffect, useRef, useCallback} from 'react';
+import {useState, useEffect, useLayoutEffect, useRef, useCallback} from 'react';
 import {FloatingDock} from '@/components/ui/floating-dock';
 import packageJson from '../../../package.json';
 import {
@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import {useThemeUtils} from '@/hooks/use-theme-utils';
 import {useAuth} from '@/lib/auth-context';
+import {useHydrated} from '@/lib/use-hydrated';
 import {accountApi, authApi, errText, systemApi} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
@@ -90,13 +91,27 @@ export function ManagementBar() {
   const themeUtils = useThemeUtils();
   const {me, isAdmin, canAddAccounts, logout} = useAuth();
   const t = useT();
-  const [mounted, setMounted] = useState(false);
+  const mounted = useHydrated();
   const [dockViewport, setDockViewport] = useState<DockViewport>('desktop');
   const [profileOpen, setProfileOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [dockPosition, setDockPosition] = useState<DockPosition | null>(null);
-  const [dockMode, setDockMode] = useState<DockMode>('floating');
-  const [showDockTip, setShowDockTip] = useState(false);
+  const [preferredDockMode, setDockMode] = useState<DockMode>(() => {
+    try {
+      return window.localStorage.getItem(DOCK_MODE_STORAGE_KEY) === 'pinned' ? 'pinned' : 'floating';
+    } catch {
+      return 'floating';
+    }
+  });
+  const dockMode = mounted ? preferredDockMode : 'floating';
+  const [tipDismissed, setTipDismissed] = useState(() => {
+    try {
+      return window.localStorage.getItem(DOCK_TIP_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const showDockTip = mounted && !tipDismissed;
   const [dockTipStep, setDockTipStep] = useState(0);
   /** 受管账号数量（真实数据，供个人信息面板展示） */
   const [accountCount, setAccountCount] = useState<number | null>(null);
@@ -258,14 +273,7 @@ export function ManagementBar() {
     syncDockPosition();
   }, [syncDockPosition]);
 
-  useEffect(() => {
-    setMounted(true);
-    if (typeof window === 'undefined') return;
-    let stored: DockMode = 'floating';
-    try { if (window.localStorage.getItem(DOCK_MODE_STORAGE_KEY) === 'pinned') stored = 'pinned'; } catch {}
-    dockModeRef.current = stored;
-    setDockMode(stored);
-  }, []);
+  useLayoutEffect(() => { dockModeRef.current = dockMode; }, [dockMode]);
 
   // 取真实运行版本（后端为准）。失败就退回 package.json，不让面板空白。
   useEffect(() => {
@@ -327,16 +335,6 @@ export function ManagementBar() {
   }, [mounted, t]);
 
   useEffect(() => {
-    if (!mounted || typeof window === 'undefined') return;
-
-    let dismissed = false;
-    try { dismissed = window.localStorage.getItem(DOCK_TIP_STORAGE_KEY) === 'true'; } catch {}
-    if (!dismissed) {
-      setShowDockTip(true);
-    }
-  }, [mounted]);
-
-  useEffect(() => {
     if (!mounted) return;
 
     const frameId = window.requestAnimationFrame(() => {
@@ -377,7 +375,7 @@ export function ManagementBar() {
   };
 
   const handleDismissDockTip = useCallback(() => {
-    setShowDockTip(false);
+    setTipDismissed(true);
     setDockTipStep(0);
     if (typeof window !== 'undefined') {
       try { window.localStorage.setItem(DOCK_TIP_STORAGE_KEY, 'true'); } catch {}

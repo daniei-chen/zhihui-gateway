@@ -21,6 +21,8 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
+import httpx
+
 from server.routers import gateway
 
 
@@ -36,30 +38,21 @@ class AnnotateOtherPlatformsTests(unittest.IsolatedAsyncioTestCase):
                     response=None):
         calls = []
 
-        class _Resp:
-            status_code = response[0] if response else 200
+        def respond(request):
+            calls.append(str(request.url))
+            if isinstance(upstream, Exception):
+                raise upstream
+            return httpx.Response(response[0] if response else 200,
+                json=response[1] if response else {'data': [{'id': 'Doubao-Seed-2.1-Turbo'}]})
 
-            def json(self):
-                return response[1] if response else {'data': [{'id': 'Doubao-Seed-2.1-Turbo'}]}
-
-        class _Client:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
-            async def get(self, url, headers=None):
-                calls.append(url)
-                if isinstance(upstream, Exception):
-                    raise upstream
-                return _Resp()
+        def factory(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(respond))
 
         with mock.patch.object(gateway, '_threeway_upstream',
                                return_value=(None if upstream is None else
                                              {'base_url': 'http://127.0.0.1:8080',
                                               'api_key': 'k'})), \
-             mock.patch.object(gateway.config, 'http_client', return_value=_Client()), \
+             mock.patch.object(gateway.config, 'http_client', side_effect=factory), \
              mock.patch.object(gateway, '_upstream_headers_async',
                                new=mock.AsyncMock(return_value={})):
             result = await gateway._annotate_other_platforms(payload, key, current)

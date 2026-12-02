@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {ConfigurationEvidence} from '@/components/operations/ConfigurationEvidence';
 import {
   Settings as SettingsIcon,
@@ -27,13 +27,13 @@ import {
 } from 'lucide-react';
 import dynamic from 'next/dynamic';
 import {usePathname} from 'next/navigation';
-import {BASE_PATH} from '@/lib/base-path';
 import {notify} from '@/lib/toast';
-import {getExpiryDailyGroup, setExpiryDailyGroup} from '@/lib/display-prefs';
+import {setExpiryDailyGroup} from '@/lib/display-prefs';
+import {useExpiryDailyGroup} from '@/lib/use-expiry-daily-group';
 import {useI18n} from '@/lib/i18n/provider';
 import {t as tGlobal, tp as tpGlobal} from '@/lib/i18n';
 import {RichText} from '@/lib/i18n/rich-text';
-import {settingsApi, upstreamApi, errText} from '@/lib/api';
+import {errText, redirectToLogin, settingsApi, upstreamApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {UpstreamEndpoints} from '@/components/settings/UpstreamEndpoints';
 import {usePlatform} from '@/lib/platform-context';
@@ -774,11 +774,22 @@ const GROUPS: GroupDef[] = [
 ];
 
 type FieldValue = boolean | number | string;
+type FormValues = Record<Group, Record<string, FieldValue>>;
+type EditVersions = Partial<Record<string, number>>;
 
 function defaultValues(fields: Field[]): Record<string, FieldValue> {
   const out: Record<string, FieldValue> = {};
   for (const f of fields) out[f.key] = f.kind === 'hours' ? hoursToText(f.def) : f.def;
   return out;
+}
+
+function newSettingsDraft(scope: object) {
+  const form = Object.fromEntries(GROUPS.map(g => [g.id, defaultValues(g.fields)])) as FormValues;
+  return {
+    scope, config: null as UpstreamConfig | null, form, original: form, revision: 0, edits: {} as EditVersions,
+    json: Object.fromEntries(GROUPS.map(g => [g.section, ''])) as Record<WireSection, string>,
+    access: {url: '', token: ''},
+  };
 }
 
 /** 从配置中取出某个分组的已知字段（缺失或类型不符时回退到默认值） */
@@ -1001,7 +1012,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const ownsWrite = useCallback(() => writeOwner.current === writeScope, [writeScope]);
   const refreshCfg = cfgRead.refresh;
   const refreshUsers = usersRead.refresh;
-  useEffect(() => {
+  useLayoutEffect(() => {
     writeOwner.current = writeScope;
     pendingWrites.current = {cfg: false, users: false};
     return () => {
@@ -1056,12 +1067,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     mapFlight.current = null;
     mapRefreshPending.current = false;
   }, []);
-  useEffect(() => { mapRef.current = values.modelMap; }, [values.modelMap]);
-  useEffect(() => {
-    setOptimisticMap(null);
-    setMapSaving(false);
-    return invalidateMap;
-  }, [isAdmin, me?.username, me?.role, invalidateMap]);
+  useLayoutEffect(() => { mapRef.current = values.modelMap; }, [values.modelMap]);
+  useLayoutEffect(() => invalidateMap, [writeScope, invalidateMap]);
   useEffect(() => {
     mapVisible.current = needsModelMap;
     if (needsModelMap && mapRefreshPending.current && !mapFlight.current) {
@@ -1071,11 +1078,6 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       void refreshModelMap();
     }
   }, [needsModelMap, refreshModelMap]);
-  const modelMap = (optimisticMap && (mapSaving || mapBase === values.modelMap)
-    ? optimisticMap : values.modelMap) ?? {};
-  const modelMapReady = values.modelMap !== undefined && !('modelMap' in errors);
-  const modelMapWritable = isAdmin && modelMapReady && !mapSaving;
-
   const [models, setModels] = useState<ModelInfo[]>([]);
   /** 模型列表来源：dynamic = 上游实时拉取，static = 上游内置回退表 */
   const [modelSource, setModelSource] = useState<ModelSource>('unknown');
@@ -1088,81 +1090,83 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
    * 它决定仪表盘那个数字怎么算，不改变系统的任何行为，所以不进 GROUPS：
    * 那套分组每条都对应 config.json 的一个段，混进来会被当成上游配置去保存
    * （保存时还会因为段名对不上而被拒）。与语言、版本切换同类。
-   *
-   * 首屏后读 localStorage：直接读会让服务端渲染与客户端不一致。
    */
-  const [expiryDaily, setExpiryDaily] = useState(false);
-  useEffect(() => {
-    setExpiryDaily(getExpiryDailyGroup());
-  }, []);
+  const expiryDaily = useExpiryDailyGroup();
 
-  /** 可视化表单状态 */
-  const [form, setForm] = useState<Record<Group, Record<string, FieldValue>>>({
-    schedule: defaultValues(SCHEDULE_FIELDS),
-    prompt: defaultValues(PROMPT_FIELDS),
-    cooldown: defaultValues(COOLDOWN_FIELDS),
-    pool: defaultValues(POOL_FIELDS),
-    features: defaultValues(FEATURES_FIELDS),
-    session: defaultValues(SESSION_FIELDS),
-    server: defaultValues(SERVER_FIELDS),
-    upstream: defaultValues(UPSTREAM_FIELDS),
-    global: defaultValues(GLOBAL_FIELDS),
-    admin: defaultValues(ADMIN_FIELDS),
-  });
-  /** 加载时的原始值，用于只提交改动过的项 */
-  const original = useRef<Record<Group, Record<string, FieldValue>>>({
-    schedule: defaultValues(SCHEDULE_FIELDS),
-    prompt: defaultValues(PROMPT_FIELDS),
-    cooldown: defaultValues(COOLDOWN_FIELDS),
-    pool: defaultValues(POOL_FIELDS),
-    features: defaultValues(FEATURES_FIELDS),
-    session: defaultValues(SESSION_FIELDS),
-    server: defaultValues(SERVER_FIELDS),
-    upstream: defaultValues(UPSTREAM_FIELDS),
-    global: defaultValues(GLOBAL_FIELDS),
-    admin: defaultValues(ADMIN_FIELDS),
-  });
+  // Keep the draft and its read baseline in one state snapshot. Each edit has
+  // a version so an acknowledgement cannot discard typing made during a save,
+  // even if that typing returns a field to its previous baseline value.
+  const [storedDraft, setDraft] = useState(() => newSettingsDraft(writeScope));
   /** 高级模式（直接编辑 JSON） */
   const [advanced, setAdvanced] = useState(false);
-  const [schedText, setSchedText] = useState('');
-  const [coolText, setCoolText] = useState('');
-  const [poolText, setPoolText] = useState('');
-  const [featText, setFeatText] = useState('');
-  const [sessText, setSessText] = useState('');
-  const [promptText, setPromptText] = useState('');
-  const [serverText, setServerText] = useState('');
-  const [upText, setUpText] = useState('');
-  const [globalText, setGlobalText] = useState('');
+  function setJsonText(section: WireSection, text: string) {
+    setDraft(previous => ({...previous, revision: previous.revision + 1,
+      edits: {...previous.edits, [`json.${section}`]: previous.revision + 1},
+      json: {...previous.json, [section]: text}}));
+  }
+  const setSchedText = (text: string) => setJsonText('schedule', text);
+  const setCoolText = (text: string) => setJsonText('cooldown', text);
+  const setPoolText = (text: string) => setJsonText('pool', text);
+  const setFeatText = (text: string) => setJsonText('features', text);
+  const setSessText = (text: string) => setJsonText('session_sticky', text);
+  const setPromptText = (text: string) => setJsonText('prompt', text);
+  const setServerText = (text: string) => setJsonText('server', text);
+  const setUpText = (text: string) => setJsonText('upstream', text);
+  const setGlobalText = (text: string) => setJsonText('global', text);
+
+  function setAccessField(field: 'url' | 'token', value: string) {
+    setDraft(previous => ({...previous, revision: previous.revision + 1,
+      edits: {...previous.edits, [`access.${field}`]: previous.revision + 1},
+      access: {...previous.access, [field]: value}}));
+  }
+
+  function acceptDraft(submitted: typeof draft, keys: string[], clearAccess = false) {
+    setDraft(current => {
+      if (current.scope !== writeScope) return current;
+      const edits = {...current.edits};
+      const access = {...current.access};
+      for (const key of keys) {
+        if (edits[key] !== submitted.edits[key]) continue;
+        delete edits[key];
+        if (key === 'access.token') access.token = '';
+        if (clearAccess && key === 'access.url') access.url = '';
+      }
+      return {...current, edits, access};
+    });
+  }
 
   const [mapAlias, setMapAlias] = useState('');
   const [mapTarget, setMapTarget] = useState('');
-  useEffect(() => {
-    setMapAlias('');
-    setMapTarget('');
-  }, [isAdmin, me?.username, me?.role]);
   const [newUser, setNewUser] = useState({username: '', password: '', role: 'account_admin'});
   const [busy, setBusy] = useState(false);
-  /** Upstash（Redis 持久化）表单 */
-  const [upstashForm, setUpstashForm] = useState({url: '', token: ''});
   const [upstashBusy, setUpstashBusy] = useState(false);
-  useEffect(() => {
+  let draft = storedDraft;
+  const changedOwner = draft.scope !== writeScope;
+  if (changedOwner) {
+    // Discard private input even if the new scope cannot read configuration.
+    draft = newSettingsDraft(writeScope);
+    setOptimisticMap(null);
+    setMapSaving(false);
+    setMapAlias('');
+    setMapTarget('');
+    setModels([]);
+    setModelSource('unknown');
+    setModelsLoading(false);
     setBusy(false);
     setUpstashBusy(false);
     setNewUser({username: '', password: '', role: 'account_admin'});
-    setUpstashForm({url: '', token: ''});
-  }, [writeScope]);
+  }
 
   /**
-   * 配置到达（首屏取到 / 手动刷新 / 保存后重取）时，把表单重置为服务端的值。
+   * 配置到达时更新服务端基线，只同步没有未提交编辑的字段。
    *
    * 依赖 `cfg` 的**引用**而不是 `values`：刷新失败时 useAsyncAll 把上一次的值合并
    * 回来，`cfg` 仍是同一个对象，于是不会把用户正在编辑的内容冲掉。
    *
    * `available === false` 表示「配置读到了、但上游连不上」——那份配置本身仍是可读的，
-   * 只是所有写入路径都被 `upstreamReady` 禁掉；此时不重置表单（与改造前一致）。
+   * 只是所有写入路径都被 `upstreamReady` 禁掉；此时保留草稿。
    */
-  useEffect(() => {
-    if (!cfg || cfg.available === false) return;
+  if (cfg && cfg.available !== false && cfg !== draft.config) {
     const picked = {
       schedule: pickValues(SCHEDULE_FIELDS, cfg.schedule),
       prompt: pickValues(PROMPT_FIELDS, cfg.prompt),
@@ -1181,31 +1185,27 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       global: pickValues(GLOBAL_FIELDS, cfg.global),
       admin: pickValues(ADMIN_FIELDS, cfg.admin),
     };
-    setForm(picked);
-    original.current = {
-      schedule: {...picked.schedule},
-      prompt: {...picked.prompt},
-      cooldown: {...picked.cooldown},
-      pool: {...picked.pool},
-      features: {...picked.features},
-      session: {...picked.session},
-      server: {...picked.server},
-      upstream: {...picked.upstream},
-      global: {...picked.global},
-      admin: {...picked.admin},
-    };
-    setSchedText(JSON.stringify(cfg.schedule ?? {}, null, 2));
-    setCoolText(JSON.stringify(cfg.cooldown ?? {}, null, 2));
-    setPoolText(JSON.stringify(cfg.pool ?? {}, null, 2));
-    setFeatText(JSON.stringify(cfg.features ?? {}, null, 2));
-    setSessText(JSON.stringify(cfg.session_sticky ?? {}, null, 2));
-    setPromptText(JSON.stringify(cfg.prompt ?? {}, null, 2));
-    setServerText(JSON.stringify(cfg.server ?? {}, null, 2));
-    setUpText(JSON.stringify(cfg.upstream ?? {}, null, 2));
-    setGlobalText(JSON.stringify(cfg.global ?? {}, null, 2));
-    // url 可回显；token 不回显明文，留空表示不修改
-    setUpstashForm({url: cfg.upstash?.url || '', token: ''});
-  }, [cfg]);
+    const edited = (key: string) => draft.edits[key] !== undefined;
+    const form = Object.fromEntries(GROUPS.map(g => [g.id,
+      Object.fromEntries(g.fields.map(f => [f.key, edited(`form.${g.id}.${f.key}`)
+        ? draft.form[g.id][f.key] : picked[g.id][f.key]])),
+    ])) as FormValues;
+    const json = Object.fromEntries(GROUPS.map(g => [g.section, edited(`json.${g.section}`)
+      ? draft.json[g.section] : JSON.stringify(cfg[g.section] ?? {}, null, 2),
+    ])) as Record<WireSection, string>;
+    draft = {...draft, config: cfg, form, original: picked, json,
+      access: {url: edited('access.url') ? draft.access.url : cfg.upstash?.url || '',
+        token: edited('access.token') ? draft.access.token : ''}};
+  }
+  if (draft !== storedDraft) setDraft(draft);
+  const {form, original, access: upstashForm} = draft;
+  const {schedule: schedText, cooldown: coolText, pool: poolText, features: featText,
+    session_sticky: sessText, prompt: promptText, server: serverText,
+    upstream: upText, global: globalText} = draft.json;
+  const modelMap = (!changedOwner && optimisticMap && (mapSaving || mapBase === values.modelMap)
+    ? optimisticMap : values.modelMap) ?? {};
+  const modelMapReady = values.modelMap !== undefined && !('modelMap' in errors);
+  const modelMapWritable = isAdmin && modelMapReady && !mapSaving && !changedOwner;
 
   /**
    * 上游模型列表。
@@ -1217,26 +1217,29 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
    * 注：上游 2026-09-15（commit 1b7ce4a）起删除了静态兜底表，改为纯动态——
    * 取不到就是空列表。下面的 static 分支只为仍在跑旧版上游的部署保留。
    */
-  const loadModels = useCallback(async (silent = true) => {
+  const loadModels = useCallback(() => {
     modelsFlight.current?.abort();
     const controller = new AbortController();
     modelsFlight.current = controller;
     const current = () => modelsFlight.current === controller && !controller.signal.aborted;
-    setModelsLoading(!silent);
-    try {
-      const res = await upstreamApi.models(undefined, controller.signal);
+    return Promise.resolve().then(() => upstreamApi.models(undefined, controller.signal)).then(res => {
       if (!current()) return;
       setModels(res.models || []);
       setModelSource(res.source || 'unknown');
-    } catch {
+    }, () => {
       if (current()) {
         setModels([]);
         setModelSource('unknown');
       }
-    } finally {
+    }).finally(() => {
       if (current()) setModelsLoading(false);
-    }
+    });
   }, []);
+
+  function refreshModels() {
+    setModelsLoading(true);
+    return loadModels();
+  }
 
   // 配置 / 映射 / 用户由 useAsyncAll 在挂载时自己取（首屏一次），这里只管模型列表。
   useEffect(() => {
@@ -1256,6 +1259,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       notify.err(t('settings.upstashUrlRequired'));
       return;
     }
+    const submitted = draft;
     setUpstashBusy(true);
     try {
       await settingsApi.saveUpstream({
@@ -1267,7 +1271,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       if (!ownsWrite()) return;
       notify.ok(t('settings.upstashSaved'), t('settings.applying'));
       // （Upstash 属于上游外部依赖，改完无需重启上游容器）
-      setUpstashForm((f) => ({...f, token: ''}));
+      acceptDraft(submitted, ['access.url', ...(upstashForm.token.trim() ? ['access.token'] : [])]);
       await refreshWritten('cfg');
     } catch (e) {
       if (ownsWrite()) notify.err(errText(e));
@@ -1277,13 +1281,15 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }
 
   function setField(group: Group, key: string, value: FieldValue) {
-    setForm((prev) => ({...prev, [group]: {...prev[group], [key]: value}}));
+    setDraft(previous => ({...previous, revision: previous.revision + 1,
+      edits: {...previous.edits, [`form.${group}.${key}`]: previous.revision + 1},
+      form: {...previous.form, [group]: {...previous.form[group], [key]: value}}}));
   }
 
   /** 是否有未保存的改动 */
   function isDirty(group: Group): boolean {
     const cur = form[group];
-    const org = original.current[group];
+    const org = original[group];
     return Object.keys(cur).some((k) => cur[k] !== org[k]);
   }
 
@@ -1298,7 +1304,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
         return;
       }
     }
-    const org = original.current[group];
+    const org = original[group];
+    const submitted = draft;
+    const submittedKeys: string[] = [];
     const patch: Record<string, boolean | number | number[] | string> = {};
     // 顶层键单独收：它们不属于任何段，必须放在请求体根上
     const topPatch: Record<string, boolean | number | number[] | string> = {};
@@ -1312,6 +1320,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
         return;
       }
       (TOP_LEVEL_KEYS.has(k) ? topPatch : patch)[k] = w.value;
+      submittedKeys.push(`form.${group}.${k}`);
     }
     if (!Object.keys(patch).length && !Object.keys(topPatch).length) {
       notify.info(t('settings.noChanges'));
@@ -1325,6 +1334,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       if (Object.keys(patch).length) body[def?.section ?? group] = patch;
       const saved = await settingsApi.saveUpstream(body);
       if (!ownsWrite()) return;
+      acceptDraft(submitted, submittedKeys);
       // 容器部署下无法自动重载上游（需 docker 命令，而容器刻意不挂 docker 套接字），
       // 后端会带回 reload_hint —— 如实转达，不让人以为改完就生效了
       if (saved?.reload_hint) {
@@ -1341,7 +1351,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }
 
   function resetGroup(group: Group) {
-    setForm((prev) => ({...prev, [group]: {...original.current[group]}}));
+    setDraft(previous => ({...previous,
+      edits: Object.fromEntries(Object.entries(previous.edits)
+        .filter(([key]) => !key.startsWith(`form.${group}.`))),
+      form: {...previous.form, [group]: {...previous.original[group]}}}));
   }
 
   /** 高级模式：直接保存 JSON（字段名即上游 config.json 的段名） */
@@ -1358,10 +1371,16 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       notify.err(t('settings.jsonNotObject'));
       return;
     }
+    const submitted = draft;
+    const group = GROUPS.find(g => g.section === field);
+    const submittedKeys = group ? group.fields
+      .filter(f => Object.prototype.hasOwnProperty.call(parsed, f.key))
+      .map(f => `form.${group.id}.${f.key}`) : [];
     setBusy(true);
     try {
       await settingsApi.saveUpstream({[field]: parsed});
       if (!ownsWrite()) return;
+      acceptDraft(submitted, [...submittedKeys, `json.${field}`]);
       notify.ok(t('settings.saved'), t('settings.applying'));
       await refreshWritten('cfg');
     } catch (e) {
@@ -1426,7 +1445,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             disabled={isRefreshing}
             onClick={() => {
               void reload();
-              if (needsModelCatalog) void loadModels(false);
+              if (needsModelCatalog) void refreshModels();
             }}
           >
             <RefreshCw />
@@ -1587,7 +1606,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   className="h-7 shrink-0 gap-1.5 text-[11px]"
                   disabled={modelsLoading}
                   title={t('settings.refetchModelsTitle')}
-                  onClick={() => loadModels(false)}
+                  onClick={refreshModels}
                 >
                   {modelsLoading ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1646,7 +1665,6 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                 aria-label={t('settings.expiryDailyLabel')}
                 checked={expiryDaily}
                 onCheckedChange={(v) => {
-                  setExpiryDaily(v);
                   setExpiryDailyGroup(v);
                 }}
               />
@@ -1874,7 +1892,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                 <Input
                   value={upstashForm.url}
                   disabled={!isAdmin || !upstreamReady}
-                  onChange={(e) => setUpstashForm({...upstashForm, url: e.target.value})}
+                  onChange={(e) => setAccessField('url', e.target.value)}
                   placeholder="https://xxx-12345.upstash.io"
                   className="bg-background font-mono text-xs"
                 />
@@ -1888,7 +1906,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   type="password"
                   value={upstashForm.token}
                   disabled={!isAdmin || !upstreamReady}
-                  onChange={(e) => setUpstashForm({...upstashForm, token: e.target.value})}
+                  onChange={(e) => setAccessField('token', e.target.value)}
                   placeholder={
                     cfg?.upstash?.has_token
                       ? t('settings.upstashTokenSaved', {masked: cfg.upstash.token_masked})
@@ -1913,11 +1931,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   destructive
                   onConfirm={async () => {
                     if (!isAdmin || !upstreamReady || !ownsWrite()) return;
+                    const submitted = draft;
                     setUpstashBusy(true);
                     try {
                       await settingsApi.saveUpstream({upstash: {clear: true}});
                       if (!ownsWrite()) return;
-                      setUpstashForm({url: '', token: ''});
+                      acceptDraft(submitted, ['access.url', 'access.token'], true);
                       notify.ok(t('settings.upstashCleared'), t('settings.applyingShort'));
                       await refreshWritten('cfg');
                     } catch (e) {
@@ -2296,7 +2315,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                         try {
                           const result = await settingsApi.updateUser(u.username, {role});
                           if (!ownsWrite()) return;
-                          if (result.relogin_required) { window.location.href = `${BASE_PATH}/login`; return; }
+                          if (result.relogin_required) { redirectToLogin(); return; }
                           await refreshWritten('users');
                         }
                         catch (error) { if (ownsWrite()) notify.err(errText(error)); }

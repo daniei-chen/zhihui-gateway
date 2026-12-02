@@ -1,11 +1,8 @@
 'use client';
 
 import {AlertTriangle} from 'lucide-react';
-import {useEffect, useState} from 'react';
-
-import {platformApi} from '@/lib/api';
+import {usePlatformEnabled} from '@/components/common/states/PlatformDisabledPanel';
 import {useT} from '@/lib/i18n/provider';
-import {usePlatform} from '@/lib/platform-context';
 import {cn} from '@/lib/utils';
 
 /**
@@ -19,32 +16,9 @@ import {cn} from '@/lib/utils';
  * `note`：后者既脆弱又不可翻译。
  */
 export function PlatformDisabledNotice({className}: {className?: string}) {
-  const {platform} = usePlatform();
   const t = useT();
-  const [note, setNote] = useState('');
-
-  useEffect(() => {
-    let alive = true;
-    setNote('');
-    void (async () => {
-      try {
-        const data = await platformApi.list();
-        if (!alive) return;
-        const row = data.platforms.find(p => p.id === platform);
-        // `enabled === false` 才提示；字段缺失（旧后端）按「已启用」处理，
-        // 免得升级顺序不一致时凭空弹出警告。
-        setNote(row && row.enabled === false ? (row.note || t('platform.disabledNotice')) : '');
-      } catch {
-        // 拿不到能力矩阵就不提示：当前页自己的请求失败会把问题暴露出来，
-        // 这里再叠一条只会让用户看到两个错误。
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [platform, t]);
-
-  if (!note) return null;
+  const {enabled, note} = usePlatformEnabled();
+  if (enabled !== false) return null;
   return (
     <div
       role="status"
@@ -54,7 +28,7 @@ export function PlatformDisabledNotice({className}: {className?: string}) {
       )}
     >
       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-      <span>{note}</span>
+      <span>{note || t('platform.disabledNotice')}</span>
     </div>
   );
 }

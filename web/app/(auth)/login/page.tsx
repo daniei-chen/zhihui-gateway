@@ -1,6 +1,7 @@
 'use client';
 
 import {useEffect, useState} from 'react';
+import Image from 'next/image';
 import {useRouter} from 'next/navigation';
 import {motion} from 'motion/react';
 import {Loader2, LogIn} from 'lucide-react';
@@ -14,6 +15,7 @@ import {needsOriginNotice} from '@/lib/origin-check';
 import type {OriginCheck} from '@/lib/types';
 import {AlertTriangle} from 'lucide-react';
 import {withBasePath} from '@/lib/base-path';
+import {useHydrated} from '@/lib/use-hydrated';
 import {LanguageToggle} from '@/components/common/layout/LanguageToggle';
 
 export default function LoginPage() {
@@ -27,7 +29,8 @@ export default function LoginPage() {
   // 会话过期跳转（`api.ts` 的 401 拦截器会带 `?expired=1`）。读
   // `window.location.search` 而不是 `useSearchParams`：静态导出下后者必须包一层
   // Suspense，为一行提示不值得改整页结构。
-  const [expired, setExpired] = useState(false);
+  const hydrated = useHydrated();
+  const expired = hydrated && new URLSearchParams(window.location.search).get('expired') === '1';
   // D-41：没有锚点时登录本身也会 403 —— 必须在**填表之前**说清楚，否则用户
   // 只会看到「请求失败」，永远进不去面板。判据来自匿名可读的 /api/origin-check。
   const [originCheck, setOriginCheck] = useState<OriginCheck | null>(null);
@@ -35,11 +38,6 @@ export default function LoginPage() {
   useEffect(() => {
     if (!loading && me) router.replace('/dashboard');
   }, [loading, me, router]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    setExpired(new URLSearchParams(window.location.search).get('expired') === '1');
-  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -99,7 +97,7 @@ export default function LoginPage() {
         className="w-full max-w-sm"
       >
         <div className="mb-6 flex flex-col items-center gap-3 text-center">
-          <img src={withBasePath('/favicon/zhihui-z-20261029/favicon.svg')} width={44} height={44} alt="" />
+          <Image src={withBasePath('/favicon/zhihui-z-20261029/favicon.svg')} width={44} height={44} alt="" />
           <div className="space-y-1">
             <h1 className="text-lg font-semibold tracking-[-0.01em]">{t('brand.name')}</h1>
             <p className="text-xs text-muted-foreground">

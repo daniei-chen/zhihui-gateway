@@ -11,6 +11,8 @@ import type {CreditExpiry} from './types';
 
 /** 仪表盘「最近到期积分」是否按天归并。 */
 const EXPIRY_DAILY_KEY = 'wb.expiry-daily-group';
+const expiryListeners = new Set<() => void>();
+let sessionExpiryDaily: boolean | undefined;
 
 /**
  * 读取「到期积分按天模糊统计」开关。
@@ -20,6 +22,7 @@ const EXPIRY_DAILY_KEY = 'wb.expiry-daily-group';
  * 默认为关，升级后看到的还是原来那个数，想按天看的人自己打开。
  */
 export function getExpiryDailyGroup(): boolean {
+  if (sessionExpiryDaily !== undefined) return sessionExpiryDaily;
   try {
     return window.localStorage.getItem(EXPIRY_DAILY_KEY) === '1';
   } catch {
@@ -30,10 +33,23 @@ export function getExpiryDailyGroup(): boolean {
 export function setExpiryDailyGroup(on: boolean): void {
   try {
     window.localStorage.setItem(EXPIRY_DAILY_KEY, on ? '1' : '0');
+    sessionExpiryDaily = undefined;
   } catch {
-    /* 写不进去就算了：本次会话仍按用户的选择渲染（state 在调用方），
-       只是下次打开会回到默认值 */
+    sessionExpiryDaily = on;
   }
+  for (const listener of expiryListeners) listener();
+}
+
+export function subscribeExpiryDaily(listener: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === EXPIRY_DAILY_KEY || event.key === null) listener();
+  };
+  expiryListeners.add(listener);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    expiryListeners.delete(listener);
+    window.removeEventListener('storage', onStorage);
+  };
 }
 
 /**

@@ -7,7 +7,7 @@
     "build": "next build --webpack",
     "build:export": "cross-env NEXT_OUTPUT_EXPORT=1 next build --webpack && node scripts/normalize-static-export.cjs",
     "start": "next start",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
     "test": "node --test lib/*.test.mjs tests/*.test.cjs",
     "test:browser": "node tests/audit-closure-browser.cjs"
@@ -72,9 +72,10 @@
     "typescript": "^5"
   },
   "overrides": {
+    "cross-spawn": "7.1.0",
     "postcss": "8.5.28",
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.1"
+      "minimatch": "11.0.8"
     }
   }
 }

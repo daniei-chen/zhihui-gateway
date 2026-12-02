@@ -15,7 +15,8 @@
  * **密钥**（怎么认证）、**调用地址**（往哪儿发请求）。前两样来自接口，
  * 调用地址只能由浏览器自己算（`origin + basePath`），见 `endpoint`。
  */
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {useHydrated} from '@/lib/use-hydrated';
 import {Gift, Copy, Check, Loader2, Sparkles} from 'lucide-react';
 import {notify} from '@/lib/toast';
 import {claimApi, errText} from '@/lib/api';
@@ -91,46 +92,52 @@ function Confetti({seed}: {seed: string}) {
 
 export default function ClaimPage() {
   const t = useT();
-  const [code, setCode] = useState('');
+  const hydrated = useHydrated();
+  const code = hydrated ? new URLSearchParams(window.location.search).get('code') || '' : '';
+  const [activeCode, setActiveCode] = useState(code);
   const [info, setInfo] = useState<ClaimInfo | null>(null);
   const [got, setGot] = useState<DrawResult | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
+  const [failure, setFailure] = useState('');
   const generation = useRef(0);
+  const committedCode = useRef('');
   // 成功后继续锁住旧按钮回调，直到切换页面上下文；失败才允许重试领取。
   const claimLocked = useRef(false);
+  if (activeCode !== code) {
+    setActiveCode(code);
+    setInfo(null);
+    setGot(null);
+    setFailure('');
+    setPending(true);
+    setBusy(false);
+  }
+  const loading = !hydrated || (!!code && pending);
+  const err = code ? failure : t('claim.noCode');
 
   // 下游调用地址：只有浏览器知道当前 origin（静态导出阶段为空）。
   // 子路径部署时网关也挂在前缀下，所以必须带上 basePath，否则会给一个 404 的地址。
-  const endpoint =
-    typeof window !== 'undefined' ? `${window.location.origin}${BASE_PATH}/v1` : '';
+  const endpoint = hydrated ? `${window.location.origin}${BASE_PATH}/v1` : '';
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const request = ++generation.current;
     const current = () => request === generation.current;
-    const c = new URLSearchParams(window.location.search).get('code') || '';
-    setCode(c);
-    setInfo(null);
-    setGot(null);
-    setErr('');
-    setLoading(true);
-    setBusy(false);
+    committedCode.current = code;
     claimLocked.current = false;
-    if (!c) {
-      setErr(t('claim.noCode'));
-      setLoading(false);
-    } else {
-      claimApi.info(c)
+    if (code) {
+      claimApi.info(code)
         .then((next) => { if (current()) setInfo(next); })
-        .catch((e) => { if (current()) setErr(errText(e)); })
-        .finally(() => { if (current()) setLoading(false); });
+        .catch((e) => { if (current()) setFailure(errText(e)); })
+        .finally(() => { if (current()) setPending(false); });
     }
-    return () => { if (current()) generation.current = request + 1; };
-  }, [t]);
+    return () => {
+      if (generation.current === request) generation.current = request + 1;
+      committedCode.current = '';
+    };
+  }, [code]);
 
   const draw = useCallback(async () => {
-    if (!code || loading || !info || info.claimed || info.expired || info.left <= 0 || claimLocked.current) return;
+    if (!code || committedCode.current !== code || loading || !info || info.claimed || info.expired || info.left <= 0 || claimLocked.current) return;
     claimLocked.current = true;
     const request = generation.current;
     const current = () => request === generation.current;

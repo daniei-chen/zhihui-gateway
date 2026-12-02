@@ -13,6 +13,7 @@ type Bounds = {
   width: number;
   height: number;
 };
+const DEFAULT_TRANSITION: Transition = {type: 'spring', stiffness: 350, damping: 35};
 
 type MotionHighlightContextType<T extends string> = {
   mode: MotionHighlightMode;
@@ -116,7 +117,7 @@ function MotionHighlight<T extends string>({
     defaultValue,
     onValueChange,
     className,
-    transition = {type: 'spring', stiffness: 350, damping: 35},
+    transition = DEFAULT_TRANSITION,
     hover = false,
     enabled = true,
     controlledItems,
@@ -128,39 +129,30 @@ function MotionHighlight<T extends string>({
   const localRef = React.useRef<HTMLDivElement>(null);
   React.useImperativeHandle(ref, () => localRef.current as HTMLDivElement);
 
-  const [activeValue, setActiveValue] = React.useState<T | null>(
-      value ?? defaultValue ?? null,
-  );
+  const [selected, setSelected] = React.useState<T | null>(defaultValue ?? null);
+  const activeValue = value === undefined ? selected : value;
   const [boundsState, setBoundsState] = React.useState<Bounds | null>(null);
   const [activeClassNameState, setActiveClassNameState] =
     React.useState<string>('');
 
-  const safeSetActiveValue = React.useCallback(
-      (id: T | null) => {
-        setActiveValue((prev) => (prev === id ? prev : id));
-        if (id !== activeValue) onValueChange?.(id as T);
-      },
-      [activeValue, onValueChange],
-  );
+  function safeSetActiveValue(id: T | null) {
+    if (id === activeValue) return;
+    if (value === undefined) setSelected(id);
+    onValueChange?.(id);
+  }
 
+  const {top = 0, left = 0, width = 0, height = 0} =
+    (props as ParentModeMotionHighlightProps).boundsOffset ?? {};
   const safeSetBounds = React.useCallback(
       (bounds: DOMRect) => {
         if (!localRef.current) return;
 
-        const boundsOffset = (props as ParentModeMotionHighlightProps)
-            ?.boundsOffset ?? {
-          top: 0,
-          left: 0,
-          width: 0,
-          height: 0,
-        };
-
         const containerRect = localRef.current.getBoundingClientRect();
         const newBounds: Bounds = {
-          top: bounds.top - containerRect.top + (boundsOffset.top ?? 0),
-          left: bounds.left - containerRect.left + (boundsOffset.left ?? 0),
-          width: bounds.width + (boundsOffset.width ?? 0),
-          height: bounds.height + (boundsOffset.height ?? 0),
+          top: bounds.top - containerRect.top,
+          left: bounds.left - containerRect.left,
+          width: bounds.width,
+          height: bounds.height,
         };
 
         setBoundsState((prev) => {
@@ -176,39 +168,32 @@ function MotionHighlight<T extends string>({
           return newBounds;
         });
       },
-      [props],
+      [],
   );
 
   const clearBounds = React.useCallback(() => {
     setBoundsState((prev) => (prev === null ? prev : null));
   }, []);
 
-  React.useEffect(() => {
-    if (value !== undefined) setActiveValue(value);
-    else if (defaultValue !== undefined) setActiveValue(defaultValue);
-  }, [value, defaultValue]);
-
   const id = React.useId();
 
   React.useEffect(() => {
-    if (mode !== 'parent') return;
+    if (mode !== 'parent' || !enabled || disabled) return;
     const container = localRef.current;
     if (!container) return;
 
     const onScroll = () => {
-      if (!activeValue) return;
-      const activeEl = container.querySelector<HTMLElement>(
-          `[data-value="${activeValue}"][data-highlight="true"]`,
-      );
+      if (activeValue === null) return;
+      const activeEl = Array.from(container.querySelectorAll<HTMLElement>('[data-highlight="true"]'))
+          .find(item => item.dataset.value === activeValue && item.dataset.disabled !== 'true');
       if (activeEl) safeSetBounds(activeEl.getBoundingClientRect());
     };
 
     container.addEventListener('scroll', onScroll, {passive: true});
     return () => container.removeEventListener('scroll', onScroll);
-  }, [mode, activeValue, safeSetBounds]);
+  }, [mode, enabled, disabled, activeValue, safeSetBounds]);
 
-  const render = React.useCallback(
-      (children: React.ReactNode) => {
+  function render(children: React.ReactNode) {
         if (mode === 'parent') {
           return (
             <div
@@ -220,21 +205,21 @@ function MotionHighlight<T extends string>({
               )}
             >
               <AnimatePresence initial={false}>
-                {boundsState && (
+                {!disabled && activeValue !== null && boundsState && (
                   <motion.div
                     data-slot="motion-highlight"
                     animate={{
-                      top: boundsState.top,
-                      left: boundsState.left,
-                      width: boundsState.width,
-                      height: boundsState.height,
+                      top: boundsState.top + top,
+                      left: boundsState.left + left,
+                      width: boundsState.width + width,
+                      height: boundsState.height + height,
                       opacity: 1,
                     }}
                     initial={{
-                      top: boundsState.top,
-                      left: boundsState.left,
-                      width: boundsState.width,
-                      height: boundsState.height,
+                      top: boundsState.top + top,
+                      left: boundsState.left + left,
+                      width: boundsState.width + width,
+                      height: boundsState.height + height,
                       opacity: 0,
                     }}
                     exit={{
@@ -259,17 +244,7 @@ function MotionHighlight<T extends string>({
         }
 
         return children;
-      },
-      [
-        mode,
-        props,
-        boundsState,
-        transition,
-        exitDelay,
-        className,
-        activeClassNameState,
-      ],
-  );
+  }
 
   return (
     <MotionHighlightContext.Provider
@@ -296,14 +271,13 @@ function MotionHighlight<T extends string>({
         controlledItems ?
           render(children) :
           render(
-              React.Children.map(children, (child, index) => (
+              React.Children.map(children, child => React.isValidElement(child) ? (
                 <MotionHighlightItem
-                  key={index}
                   className={props?.itemsClassName}
                 >
                   {child}
                 </MotionHighlightItem>
-              )),
+              ) : child),
           ) :
         children}
     </MotionHighlightContext.Provider>
@@ -355,7 +329,7 @@ function MotionHighlightItem({
   value,
   className,
   transition,
-  disabled = false,
+  disabled,
   activeClassName,
   exitDelay,
   asChild = false,
@@ -380,18 +354,19 @@ function MotionHighlightItem({
     setActiveClassName,
   } = useMotionHighlight();
 
-  const element = children as React.ReactElement<ExtendedChildProps>;
+  const element = React.isValidElement<ExtendedChildProps>(children) ? children : null;
+  const hasElement = element !== null;
   const childValue =
-    id ?? value ?? element.props?.['data-value'] ?? element.props?.id ?? itemId;
+    id ?? value ?? element?.props['data-value'] ?? element?.props.id ?? itemId;
   const isActive = activeValue === childValue;
-  const isDisabled = disabled === undefined ? contextDisabled : disabled;
+  const isDisabled = disabled ?? contextDisabled ?? false;
   const itemTransition = transition ?? contextTransition;
 
   const localRef = React.useRef<HTMLDivElement>(null);
   React.useImperativeHandle(ref, () => localRef.current as HTMLDivElement);
 
   React.useEffect(() => {
-    if (mode !== 'parent') return;
+    if (mode !== 'parent' || !enabled || !hasElement) return;
     let rafId: number;
     let previousBounds: Bounds | null = null;
     const shouldUpdateBounds =
@@ -421,15 +396,18 @@ function MotionHighlightItem({
       setBounds(bounds);
     };
 
-    if (isActive) {
+    if (isActive && !isDisabled) {
       updateBounds();
       setActiveClassName(activeClassName ?? '');
-    } else if (!activeValue) clearBounds();
+    } else if (isActive || activeValue === null) clearBounds();
 
     if (shouldUpdateBounds) return () => cancelAnimationFrame(rafId);
   }, [
     mode,
+    enabled,
+    hasElement,
     isActive,
+    isDisabled,
     activeValue,
     setBounds,
     clearBounds,
@@ -439,7 +417,7 @@ function MotionHighlightItem({
     contextForceUpdateBounds,
   ]);
 
-  if (!React.isValidElement(children)) return children;
+  if (!element || !enabled) return children;
 
   const dataAttributes = {
     'data-active': isActive ? 'true' : 'false',
@@ -452,17 +430,17 @@ function MotionHighlightItem({
   const commonHandlers = hover ?
     {
       onMouseEnter: (e: React.MouseEvent<HTMLDivElement>) => {
-        setActiveValue(childValue);
+        if (!isDisabled) setActiveValue(childValue);
         element.props.onMouseEnter?.(e);
       },
       onMouseLeave: (e: React.MouseEvent<HTMLDivElement>) => {
-        setActiveValue(null);
+        if (!isDisabled) setActiveValue(null);
         element.props.onMouseLeave?.(e);
       },
     } :
     {
       onClick: (e: React.MouseEvent<HTMLDivElement>) => {
-        setActiveValue(childValue);
+        if (!isDisabled) setActiveValue(childValue);
         element.props.onClick?.(e);
       },
     };
@@ -515,7 +493,7 @@ function MotionHighlightItem({
               className={cn('relative z-[1]', className)}
               {...dataAttributes}
             >
-              {children}
+              {element.props.children}
             </div>
           </>,
       );
