@@ -179,6 +179,18 @@ class AdminBodyLimitSettings(unittest.TestCase):
         self.assertEqual(reset.json()['effective_mb'], 64)
         self.assertEqual(gateway.max_body_bytes(), 64 * 1024**2)
 
+    def test_in_progress_read_cannot_restore_invalidated_cache(self):
+        before_save = gateway.body_limit_settings()
+
+        def read_during_save():
+            self.saved[gateway.BODY_LIMIT_SETTING] = 32
+            gateway.invalidate_body_limit_cache()
+            return before_save
+
+        with mock.patch.object(gateway, 'body_limit_settings', side_effect=read_during_save):
+            self.assertEqual(gateway.max_body_bytes(), 64 * 1024**2)
+        self.assertEqual(gateway.max_body_bytes(), 32 * 1024**2)
+
     def test_selection_cannot_exceed_deployment_or_accept_non_integers(self):
         self.cfg.write_text('{"server":{"max_body_mb":16}}', encoding='utf-8')
         self.assertEqual(self.client.put(self.path, json={'max_body_mb': 64}).status_code, 400)

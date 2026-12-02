@@ -189,6 +189,15 @@
       "unit": "connections",
       "consumers": ["manager/server/relay_app.py"]
     },
+    "WB_RELAY_MAX_BODY_MB": {
+      "type": "integer",
+      "sensitive": false,
+      "default": 64,
+      "minimum": 1,
+      "maximum": 128,
+      "unit": "MiB",
+      "consumers": ["manager/server/relay_app.py"]
+    },
     "WB_RELAY_ROUTE_FILE": {
       "type": "string",
       "sensitive": false,

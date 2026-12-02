@@ -120,6 +120,8 @@ location ~ ^/(dashboard|accounts|tasks|keys|models|playground|stats|logs|traffic
 面板「设置 → 上游配置 → API 请求体上限」允许管理员保存网关限制，留空时使用部署上限。
 部署默认值为 64 MiB，仍受宿主机配置和旧版上游的较小上限约束。管理员的选择随数据保留，
 保存后无需重启，多个实例最多 10 秒同步。公网实际大小上限还取决于 nginx、中继及上游的限制。
+有自定义宿主机容量的部署可通过中继服务环境变量 `WB_RELAY_MAX_BODY_MB` 设定 1 到 128 MiB，
+同时对齐 nginx 的推理位置和网关的部署限制。当前模板默认保留 64 MiB。
 
 ### 三个必须注意的点
 

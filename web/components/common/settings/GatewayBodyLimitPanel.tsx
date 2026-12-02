@@ -6,13 +6,17 @@ import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
 import {settingsApi} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
+import {usePlatform} from '@/lib/platform-context';
+import {useRealm} from '@/lib/realm-context';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useDialogForm} from '@/lib/use-dialog-form';
 
 export function GatewayBodyLimitPanel() {
   const t = useT();
   const id = useId();
-  const {values, isInitialLoading, reload} = useAsyncAll({limit: settingsApi.gatewayBodyLimit});
+  const {platform} = usePlatform();
+  const {realm} = useRealm();
+  const {values, isInitialLoading, reload} = useAsyncAll({limit: settingsApi.gatewayBodyLimit}, [platform, realm]);
   const limit = values.limit;
   const {form, setForm, run, disabled, busy} = useDialogForm({
     open: limit != null,

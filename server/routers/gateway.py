@@ -485,20 +485,22 @@ def body_limit_settings() -> dict:
 
 
 def invalidate_body_limit_cache() -> None:
-    _body_limit_cache['at'] = 0.0
+    global _body_limit_cache
+    _body_limit_cache = {'at': 0.0, 'bytes': 0, 'source': ''}
 
 
 def max_body_bytes() -> int:
     """Cache the effective ingress limit for at most ten seconds across workers."""
     now = time.time()
-    cached = int(_body_limit_cache['bytes'])
-    if cached and 0 <= now - float(_body_limit_cache['at']) < _BODY_LIMIT_TTL:
+    cache = _body_limit_cache
+    cached = int(cache['bytes'])
+    if cached and 0 <= now - float(cache['at']) < _BODY_LIMIT_TTL:
+        _BODY_LIMIT_SOURCE['value'] = str(cache['source'])
         return cached
     settings = body_limit_settings()
     limit = settings['effective_mb'] * 1024 * 1024
-    _body_limit_cache['at'] = now
-    _body_limit_cache['bytes'] = limit
-    _body_limit_cache['source'] = settings['source']
+    # A save can replace the cache while this request reads the old value.
+    cache.update(at=now, bytes=limit, source=settings['source'])
     _BODY_LIMIT_SOURCE['value'] = settings['source']
     return limit
 

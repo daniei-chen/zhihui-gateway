@@ -150,9 +150,12 @@ class BodyCapacityExceeded(RuntimeError):
 
 
 class StreamingRelay:
-    def __init__(self, backends, route_file, *, maximum=128, client=None, allowed_paths=INFERENCE_PATHS):
+    def __init__(self, backends, route_file, *, maximum=128, client=None,
+                 allowed_paths=INFERENCE_PATHS, max_body_bytes: int | None = None):
         if not 1 <= maximum <= 1024 or not 1 <= len(backends) <= 8:
             raise ValueError('invalid_relay_bounds')
+        if max_body_bytes is not None and not 1 <= max_body_bytes <= MAX_TOTAL_BUFFERED_BODY:
+            raise ValueError('invalid_relay_body_limit')
         self.backends = {}
         for name, address in backends.items():
             url = httpx.URL(address)
@@ -165,6 +168,7 @@ class StreamingRelay:
         self.maximum = maximum
         self.allowed_paths = frozenset(allowed_paths)
         self.active = {name: 0 for name in self.backends}
+        self.max_body_bytes = max_body_bytes
         self.buffered_body_bytes = 0
         self.epoch, self.target = 0, None
         self.accepted, self.transport_errors = 0, 0
@@ -215,6 +219,7 @@ class StreamingRelay:
         代价是失去流式上传能力，但 relay 只转发 JSON 推理请求，本来就没有流式
         上传的用法；换来的是部署空窗期可以安全重试。
         """
+        limit = self.max_body_bytes or MAX_BUFFERED_BODY
         while True:
             event = await receive()
             if event['type'] == 'http.disconnect':
@@ -222,7 +227,7 @@ class StreamingRelay:
             if event['type'] != 'http.request':
                 continue
             chunk = event.get('body') or b''
-            if len(buffer) + len(chunk) > MAX_BUFFERED_BODY:
+            if len(buffer) + len(chunk) > limit:
                 raise RouteError('relay_body_too_large')
             if chunk:
                 if self.buffered_body_bytes + len(chunk) > MAX_TOTAL_BUFFERED_BODY:

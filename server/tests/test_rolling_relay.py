@@ -85,6 +85,19 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.relay.snapshot()['active'], {'old': 0, 'new': 0})
         self.assertEqual((await self.request()).status_code, 200)
 
+    async def test_configured_relay_limit_stays_within_the_shared_buffer_budget(self):
+        with self.assertRaisesRegex(ValueError, 'invalid_relay_body_limit'):
+            StreamingRelay({'old': 'http://127.0.0.1:10001'}, self.path,
+                           max_body_bytes=rollingrelay.MAX_TOTAL_BUFFERED_BODY + 1)
+        relay = StreamingRelay({'old': 'http://127.0.0.1:10001'}, self.path,
+                               client=self.client, max_body_bytes=4)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay), base_url='http://ingress') as client:
+            path = '/v1/chat/completions'
+            self.assertEqual((await client.post(path, content=b'1234')).status_code, 200)
+            self.assertEqual((await client.post(path, content=b'12345')).status_code, 413)
+        self.assertEqual(relay.buffered_body_bytes, 0)
+        self.assertEqual(len(self.calls), 1)
+
     async def test_supplier_refusal_is_never_rewritten_or_retried(self):
         async def rejection(request):
             self.calls.append(request.url)
