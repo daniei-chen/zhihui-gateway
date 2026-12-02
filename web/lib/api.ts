@@ -884,7 +884,16 @@ export const proxyApi = {
   probeGlobal: () => post<ProxyProbe>('/api/settings/proxy/probe', {}),
 };
 
+export interface GatewayBodyLimit {
+  configured_mb: number | null;
+  deployment_mb: number;
+  effective_mb: number;
+}
+
 export const settingsApi = {
+  gatewayBodyLimit: () => get<GatewayBodyLimit>('/api/settings/gateway-body-limit'),
+  saveGatewayBodyLimit: (max_body_mb: number | null) =>
+    put<GatewayBodyLimit>('/api/settings/gateway-body-limit', {max_body_mb}),
   upstream: () => get<UpstreamConfig>('/api/settings/upstream'),
   saveUpstream: (body: Record<string, unknown>) =>
     post<UpstreamConfig>('/api/settings/upstream', body),

@@ -3,10 +3,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import httpx
 
 from deploy.cohort_rollout import atomic_json
+from server import rollingrelay
 from server.rollingrelay import StreamingRelay, RouteError
 
 
@@ -56,6 +58,32 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[0][2], body)
         self.assertEqual(self.calls[0][1]['authorization'], 'Bearer synthetic')
         self.assertEqual(self.calls[0][1]['x-request-id'], 'fixture-correlation')
+
+    async def test_partial_upload_counts_toward_capacity_and_cancellation_releases_it(self):
+        waiting = asyncio.Event()
+
+        async def partial_body():
+            yield b'1234'
+            waiting.set()
+            await asyncio.Future()
+
+        request = asyncio.create_task(self.request(body=partial_body()))
+        try:
+            await asyncio.wait_for(waiting.wait(), 2)
+            self.assertEqual(self.relay.buffered_body_bytes, 4)
+            with mock.patch.object(rollingrelay, 'MAX_TOTAL_BUFFERED_BODY', 6):
+                result = await self.request(body=b'abc')
+                self.assertEqual(result.status_code, 503)
+                self.assertEqual(result.json()['error']['code'], 'relay_capacity_exceeded')
+            self.relay.maximum = 1
+            self.assertEqual((await self.request()).status_code, 503)
+            self.assertEqual(self.calls, [])
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+        self.assertEqual(self.relay.snapshot()['active'], {'old': 0, 'new': 0})
+        self.assertEqual((await self.request()).status_code, 200)
 
     async def test_supplier_refusal_is_never_rewritten_or_retried(self):
         async def rejection(request):
@@ -175,7 +203,11 @@ class RelayUnitContractTest(unittest.TestCase):
         self.assertNotIn('NoNewPrivileges=yes', unit)
 
     def test_nginx_relay_locations_inherit_gateway_admission_contract(self):
-        config = (Path(__file__).parents[2] / 'deploy' / 'rolling-relay-nginx.conf').read_text()
+        deploy = Path(__file__).parents[2] / 'deploy'
+        config = (deploy / 'rolling-relay-nginx.conf').read_text()
+        snippet = (deploy / 'nginx' / 'zh-relay-inference.location.conf').read_text()
+        self.assertEqual(rollingrelay.MAX_BUFFERED_BODY, 64 * 1024 * 1024)
+        self.assertIn('client_max_body_size 64m;', snippet)
         paths = ('/v1/chat/completions', '/v2/chat/completions', '/v1/responses',
                  '/responses', '/v1/messages', '/v1/messages/count_tokens', '/v1/models')
         for path in paths:
@@ -183,5 +215,6 @@ class RelayUnitContractTest(unittest.TestCase):
                 start = config.index(f'location = {path} {{')
                 end = config.find('\nlocation = ', start + 1)
                 block = config[start:] if end < 0 else config[start:end]
+                self.assertIn('client_max_body_size 64m;', block)
                 self.assertIn('include /etc/nginx/snippets/zhihui-gateway-admission.location.conf;', block)
                 self.assertNotIn('proxy_request_buffering off;', block)

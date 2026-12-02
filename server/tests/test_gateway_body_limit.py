@@ -15,13 +15,16 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
-from server import config  # noqa: E402
-from server.routers import gateway  # noqa: E402
+from server import config, db, security  # noqa: E402
+from server.routers import gateway, settings  # noqa: E402
 
 
 def _reset_cache() -> None:
@@ -135,6 +138,59 @@ class BodyLimitResolution(unittest.TestCase):
         self.cfg.write_text(json.dumps({'server': {'max_body_mb': 1}}), encoding='utf-8')
         with patch.object(gateway.time, 'time', return_value=gateway._body_limit_cache['at']-1):
             self.assertEqual(gateway.max_body_bytes(), 1024**2)
+
+
+class AdminBodyLimitSettings(unittest.TestCase):
+    path = '/api/settings/gateway-body-limit'
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cfg = pathlib.Path(temp.name) / 'config.json'
+        self.cfg.write_text('{}', encoding='utf-8')
+        self.saved = {}
+        for patch in (
+            mock.patch.object(config, 'UPSTREAM_CONFIG', self.cfg),
+            mock.patch.object(gateway, 'DEFAULT_MAX_BODY_MB', 64),
+            mock.patch.object(db, 'get_setting', side_effect=self.saved.get),
+            mock.patch.object(db, 'set_setting', side_effect=self.saved.__setitem__),
+            mock.patch.object(security, 'audit'),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(_reset_cache)
+        _reset_cache()
+        self.user = {'role': 'admin', 'username': 'operator'}
+        app = FastAPI()
+        app.include_router(settings.router)
+        app.dependency_overrides[security.current_user] = lambda: self.user
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+    def test_admin_selection_and_reset_apply_to_new_requests(self):
+        self.assertEqual(gateway.max_body_bytes(), 64 * 1024**2)
+        saved = self.client.put(self.path, json={'max_body_mb': 32})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json()['effective_mb'], 32)
+        self.assertEqual(self.client.get(self.path).json()['configured_mb'], 32)
+        self.assertEqual(gateway.max_body_bytes(), 32 * 1024**2)
+        self.assertEqual(gateway._BODY_LIMIT_SOURCE['value'], 'admin')
+        reset = self.client.put(self.path, json={'max_body_mb': None})
+        self.assertEqual(reset.json()['effective_mb'], 64)
+        self.assertEqual(gateway.max_body_bytes(), 64 * 1024**2)
+
+    def test_selection_cannot_exceed_deployment_or_accept_non_integers(self):
+        self.cfg.write_text('{"server":{"max_body_mb":16}}', encoding='utf-8')
+        self.assertEqual(self.client.put(self.path, json={'max_body_mb': 64}).status_code, 400)
+        for invalid in (True, '16', 1.5, 0, -5):
+            self.assertEqual(self.client.put(self.path, json={'max_body_mb': invalid}).status_code, 422)
+        self.assertEqual(self.saved, {})
+
+    def test_non_admin_and_scoped_tokens_cannot_change_the_limit(self):
+        for user in ({'role': 'viewer'}, {'role': 'admin', 'scope': 'read'}):
+            self.user = user
+            self.assertEqual(self.client.put(self.path, json={'max_body_mb': 32}).status_code, 403)
+        self.assertEqual(self.saved, {})
 
 
 class BodyLimitEnforcement(unittest.TestCase):

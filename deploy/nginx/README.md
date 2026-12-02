@@ -113,6 +113,14 @@ location ~ ^/(dashboard|accounts|tasks|keys|models|playground|stats|logs|traffic
 
 然后 `nginx -t && systemctl reload nginx`。
 
+中继片段在推理位置显式设置了 `client_max_body_size 64m;`。升级现有站点时，
+管理员可从验签通过的发布包更新这个推理片段，或者把该指令加入已定制的推理位置。
+按主机的受控发布流程加载新版中继，待它就绪后检查并重载 nginx。已运行的旧中继仍执行其原来的上限。
+
+面板「设置 → 上游配置 → API 请求体上限」允许管理员保存网关限制，留空时使用部署上限。
+部署默认值为 64 MiB，仍受宿主机配置和旧版上游的较小上限约束。管理员的选择随数据保留，
+保存后无需重启，多个实例最多 10 秒同步。公网实际大小上限还取决于 nginx、中继及上游的限制。
+
 ### 三个必须注意的点
 
 1. **`$zhihui_relay_upstream` 必须已定义**（`conf.d/zhihui-relay-upstream.conf`

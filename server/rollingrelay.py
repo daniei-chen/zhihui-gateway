@@ -43,9 +43,10 @@ INFERENCE_PATHS = frozenset({'/v1/chat/completions', '/v2/chat/completions',
 # 意味着后端完全不可达；不可达 22 秒确实该判定失败了。
 STARTUP_RETRIES = 6
 STARTUP_RETRY_DELAY = 1.5
-# 重试要求请求体可重放，所以先整块读进内存。现实里的推理请求体只有几十 KB
-# （对话 + 工具定义），这个上限是防止有人把 relay 当文件上传口。
-MAX_BUFFERED_BODY = 16 * 1024 * 1024
+# 重试需要保留原始请求体。合计预算给单进程 512 MiB 的内存上限留出
+# HTTP 连接以及一次拼接请求体时的临时空间。
+MAX_BUFFERED_BODY = 64 * 1024 * 1024
+MAX_TOTAL_BUFFERED_BODY = 128 * 1024 * 1024
 
 
 def end_to_end(headers):
@@ -144,6 +145,10 @@ class RouteError(RuntimeError):
     pass
 
 
+class BodyCapacityExceeded(RuntimeError):
+    pass
+
+
 class StreamingRelay:
     def __init__(self, backends, route_file, *, maximum=128, client=None, allowed_paths=INFERENCE_PATHS):
         if not 1 <= maximum <= 1024 or not 1 <= len(backends) <= 8:
@@ -160,6 +165,7 @@ class StreamingRelay:
         self.maximum = maximum
         self.allowed_paths = frozenset(allowed_paths)
         self.active = {name: 0 for name in self.backends}
+        self.buffered_body_bytes = 0
         self.epoch, self.target = 0, None
         self.accepted, self.transport_errors = 0, 0
         # read 原先给的是 None（永不超时）。对 SSE 来说"不设总时长"是对的 ——
@@ -203,13 +209,12 @@ class StreamingRelay:
         self.epoch, self.target = data['epoch'], data['target']
         return self.target
 
-    async def _buffer_body(self, receive):
+    async def _buffer_body(self, receive, buffer):
         """把请求体读进内存，让重试可以重放它。
 
         代价是失去流式上传能力，但 relay 只转发 JSON 推理请求，本来就没有流式
         上传的用法；换来的是部署空窗期可以安全重试。
         """
-        chunks, total = [], 0
         while True:
             event = await receive()
             if event['type'] == 'http.disconnect':
@@ -217,13 +222,15 @@ class StreamingRelay:
             if event['type'] != 'http.request':
                 continue
             chunk = event.get('body') or b''
-            total += len(chunk)
-            if total > MAX_BUFFERED_BODY:
+            if len(buffer) + len(chunk) > MAX_BUFFERED_BODY:
                 raise RouteError('relay_body_too_large')
             if chunk:
-                chunks.append(chunk)
+                if self.buffered_body_bytes + len(chunk) > MAX_TOTAL_BUFFERED_BODY:
+                    raise BodyCapacityExceeded()
+                buffer.extend(chunk)
+                self.buffered_body_bytes += len(chunk)
             if not event.get('more_body', False):
-                return b''.join(chunks)
+                return bytes(buffer)
 
     async def _send_with_startup_retry(self, build):
         """后端正在重启或排空时等它回来，而不是直接把失败甩给调用方。
@@ -336,19 +343,26 @@ class StreamingRelay:
         if len(lengths) > 1 or lengths and encodings:
             return await json_response(send, 400, 'ambiguous_request_framing')
         headers = end_to_end(incoming)
-        # HTTPX URL.copy_with preserves the declared authority even for // paths.
-        url = self.backends[target].copy_with(raw_path=scope.get('raw_path', scope['path'].encode()),
-                                              query=scope.get('query_string', b''))
+        buffer = bytearray()
+        payload = None
+        self.active[target] += 1
         try:
-            payload = await self._buffer_body(receive)
-        except RouteError as error:
-            return await json_response(send, 413, str(error))
-        body_done = asyncio.Event()
-        body_done.set()
+            try:
+                payload = await self._buffer_body(receive, buffer)
+            except RouteError as error:
+                return await json_response(send, 413, str(error))
+            except BodyCapacityExceeded:
+                return await json_response(send, 503, 'relay_capacity_exceeded')
+            buffer.clear()
+            self.accepted += 1
+            await self._forward_request(scope, receive, send, headers, payload)
+        finally:
+            self.buffered_body_bytes -= len(payload if payload is not None else buffer)
+            self.active[target] -= 1
+
+    async def _forward_request(self, scope, receive, send, headers, payload):
         disconnected = False
         response_started = False
-        self.active[target] += 1
-        self.accepted += 1
 
         async def forward():
             nonlocal response_started
@@ -359,6 +373,7 @@ class StreamingRelay:
                     # 而旧实例正处在排空期；只认第一次捕获的 url，等于对着那扇
                     # 已经关上的门重试满 6 次（约 31 秒），最后仍把 503 交给调用方。
                     target_now = self.route()
+                    # URL.copy_with preserves the loopback authority even for // paths.
                     url_now = self.backends[target_now].copy_with(
                         raw_path=scope.get('raw_path', scope['path'].encode()),
                         query=scope.get('query_string', b''))
@@ -387,7 +402,6 @@ class StreamingRelay:
         task = asyncio.create_task(forward())
         async def watch_disconnect():
             nonlocal disconnected
-            await body_done.wait()
             while True:
                 event = await receive()
                 if event['type'] == 'http.disconnect':
@@ -411,5 +425,4 @@ class StreamingRelay:
                         await joined_task(task)
                     except asyncio.CancelledError:
                         pass
-                self.active[target] -= 1
             await joined_task(asyncio.create_task(cleanup()))
