@@ -28,7 +28,8 @@ import {
 import dynamic from 'next/dynamic';
 import {usePathname} from 'next/navigation';
 import {notify} from '@/lib/toast';
-import {setExpiryDailyGroup, useExpiryDailyGroup} from '@/lib/display-prefs';
+import {setExpiryDailyGroup} from '@/lib/display-prefs';
+import {useExpiryDailyGroup} from '@/lib/use-expiry-daily-group';
 import {useI18n} from '@/lib/i18n/provider';
 import {t as tGlobal, tp as tpGlobal} from '@/lib/i18n';
 import {RichText} from '@/lib/i18n/rich-text';

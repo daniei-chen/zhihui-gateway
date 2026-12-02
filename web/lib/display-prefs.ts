@@ -7,7 +7,6 @@
  *
  * 读不到时一律返回默认值：隐私模式下 localStorage 会抛错，那不该让页面白屏。
  */
-import {useSyncExternalStore} from 'react';
 import type {CreditExpiry} from './types';
 
 /** 仪表盘「最近到期积分」是否按天归并。 */
@@ -41,7 +40,7 @@ export function setExpiryDailyGroup(on: boolean): void {
   for (const listener of expiryListeners) listener();
 }
 
-function subscribeExpiryDaily(listener: () => void) {
+export function subscribeExpiryDaily(listener: () => void) {
   const onStorage = (event: StorageEvent) => {
     if (event.key === EXPIRY_DAILY_KEY || event.key === null) listener();
   };
@@ -51,12 +50,6 @@ function subscribeExpiryDaily(listener: () => void) {
     expiryListeners.delete(listener);
     window.removeEventListener('storage', onStorage);
   };
-}
-
-const serverExpiryDaily = () => false;
-
-export function useExpiryDailyGroup(): boolean {
-  return useSyncExternalStore(subscribeExpiryDaily, getExpiryDailyGroup, serverExpiryDaily);
 }
 
 /**
