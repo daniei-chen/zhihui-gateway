@@ -427,3 +427,198 @@ html:not(.dark) #main-content [class~="bg-primary"]:hover { background-color: #1
   html:not(.dark) .user-portal [data-slot="stat-card"]::before { display: none; }
   html:not(.dark) #main-content [class~="rounded-[20px]"][class~="bg-muted"] { transition: none; }
 }
+
+/* Desktop navigation follows the selected white sidebar concept. */
+.zh-console-sidebar { display: none; }
+.zh-console-mobile-dock { display: none; }
+
+@media (min-width: 768px) {
+  .zh-console-mobile-dock { display: none !important; }
+  .zh-console-sidebar {
+    position: fixed;
+    z-index: 45;
+    inset: 1.5rem auto 1.5rem 1rem;
+    display: flex;
+    width: 15rem;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid rgba(225, 231, 239, .9);
+    border-radius: 24px;
+    background: rgba(255, 255, 255, .9);
+    box-shadow: 0 18px 56px rgba(36, 52, 79, .08), 0 2px 8px rgba(36, 52, 79, .025);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    transition: width 360ms cubic-bezier(.2, .92, .24, 1.08);
+  }
+  .dark .zh-console-sidebar {
+    border-color: rgba(255, 255, 255, .1);
+    background: rgba(20, 24, 32, .9);
+    box-shadow: 0 18px 56px rgba(0, 0, 0, .2);
+  }
+  .zh-console-sidebar-header {
+    position: relative;
+    display: flex;
+    min-height: 4.5rem;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 1rem;
+  }
+  .zh-console-sidebar .zh-console-brand { min-width: 0; gap: .55rem; }
+  .zh-console-sidebar .zh-console-brand-mark { width: 1.85rem; height: 1.85rem; }
+  .zh-console-sidebar .zh-console-brand-name { font-size: .9rem; }
+  .zh-console-sidebar .zh-console-brand-caption { font-size: .43rem; }
+  .zh-console-sidebar-toggle {
+    display: grid;
+    width: 1.75rem;
+    height: 1.75rem;
+    flex: 0 0 auto;
+    place-items: center;
+    border: 1px solid transparent;
+    border-radius: .7rem;
+    background: transparent;
+    color: var(--muted-foreground);
+    cursor: pointer;
+    transition: border-color 180ms ease, background-color 180ms ease, color 180ms ease;
+  }
+  .zh-console-sidebar-toggle:hover { border-color: var(--border); background: var(--background); color: var(--primary); }
+  .zh-console-sidebar-navigation {
+    position: relative;
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow: auto;
+    padding: .15rem .7rem .85rem;
+    scrollbar-width: thin;
+    touch-action: pan-y;
+    user-select: none;
+  }
+  .zh-console-sidebar-indicator {
+    position: absolute;
+    z-index: 0;
+    top: 0;
+    right: .7rem;
+    left: .7rem;
+    border: 1px solid rgba(202, 219, 248, .7);
+    border-radius: 14px;
+    background: rgba(233, 241, 255, .72);
+    box-shadow: 0 5px 16px rgba(60, 111, 192, .08), inset 0 1px 0 rgba(255, 255, 255, .75);
+    opacity: 0;
+    pointer-events: none;
+    transition: transform 420ms cubic-bezier(.2, .92, .24, 1.12), height 220ms ease, opacity 120ms ease;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+  .dark .zh-console-sidebar-indicator {
+    border-color: rgba(118, 153, 218, .22);
+    background: rgba(87, 121, 181, .14);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .06);
+  }
+  .zh-console-sidebar-indicator.is-ready { opacity: 1; }
+  .zh-console-sidebar-group { position: relative; z-index: 1; margin-bottom: 1.05rem; }
+  .zh-console-sidebar-group-label {
+    margin: .1rem .55rem .45rem;
+    color: var(--muted-foreground);
+    font-size: .65rem;
+    font-weight: 600;
+    letter-spacing: .06em;
+    line-height: 1.5rem;
+  }
+  .zh-console-sidebar-items { display: flex; flex-direction: column; gap: .2rem; }
+  .zh-console-sidebar-item,
+  .zh-console-sidebar-action {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    min-height: 2.5rem;
+    align-items: center;
+    gap: .75rem;
+    overflow: hidden;
+    border-radius: 13px;
+    padding: 0 .7rem;
+    color: var(--muted-foreground);
+    text-decoration: none;
+    touch-action: pan-y;
+    transition: color 180ms ease, transform 280ms cubic-bezier(.2, .92, .24, 1.08);
+  }
+  .zh-console-sidebar-item:hover,
+  .zh-console-sidebar-action:hover { color: var(--foreground); }
+  .zh-console-sidebar-item:active { transform: scale(.985); }
+  .zh-console-sidebar-item[data-selected="true"] { color: var(--primary); font-weight: 650; }
+  .zh-console-sidebar-item[data-selected="true"] .zh-console-sidebar-icon { color: var(--primary); }
+  .zh-console-sidebar-item:focus-visible,
+  .zh-console-sidebar-toggle:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  .zh-console-sidebar-icon {
+    display: grid;
+    width: 1.25rem;
+    height: 1.25rem;
+    flex: 0 0 1.25rem;
+    place-items: center;
+  }
+  .zh-console-sidebar-icon > svg,
+  .zh-console-sidebar-icon > button > svg,
+  .zh-console-sidebar-icon [role="button"] > svg { width: 1.1rem; height: 1.1rem; }
+  .zh-console-sidebar-label { overflow: hidden; font-size: .79rem; text-overflow: ellipsis; white-space: nowrap; }
+  .zh-console-sidebar-actions {
+    display: flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    gap: .25rem;
+    margin: .1rem .7rem .65rem;
+    padding-top: .65rem;
+    border-top: 1px solid var(--border);
+  }
+  .zh-console-sidebar-action { min-height: 2.65rem; cursor: pointer; }
+  .zh-console-sidebar-action .zh-console-sidebar-icon { overflow: hidden; border-radius: 50%; }
+  .zh-console-sidebar-action .zh-console-sidebar-icon > div,
+  .zh-console-sidebar-action .zh-console-sidebar-icon [data-slot="dock-profile-trigger"] { width: 100%; height: 100%; }
+  html[data-zhihui-sidebar="expanded"] #main-content {
+    width: calc(100% - 16rem);
+    max-width: 88rem;
+    margin-right: 1rem;
+    margin-left: 15rem;
+  }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar { width: 4.75rem; }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-header { justify-content: center; padding: 0 .4rem; }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar .zh-console-brand { display: none; }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-toggle { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-group-label,
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-label { display: none; }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-group { margin-bottom: .85rem; }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-items { gap: .35rem; }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-item,
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-action { justify-content: center; gap: 0; padding: 0; }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-indicator { right: .4rem; left: .4rem; border-radius: 15px; }
+  html[data-zhihui-sidebar="collapsed"] .zh-console-sidebar-actions { margin-inline: .4rem; }
+  html[data-zhihui-sidebar="collapsed"] #main-content { width: calc(100% - 7rem); margin-left: 6rem; }
+}
+
+@media (min-width: 768px) and (max-width: 1023px) {
+  .zh-console-sidebar { width: 4.75rem; }
+  .zh-console-sidebar-header { justify-content: center; padding: 0 .4rem; }
+  .zh-console-sidebar .zh-console-brand,
+  .zh-console-sidebar-group-label,
+  .zh-console-sidebar-label { display: none; }
+  .zh-console-sidebar-toggle { display: none; }
+  .zh-console-sidebar-group { margin-bottom: .85rem; }
+  .zh-console-sidebar-items { gap: .35rem; }
+  .zh-console-sidebar-item,
+  .zh-console-sidebar-action { justify-content: center; gap: 0; padding: 0; }
+  .zh-console-sidebar-indicator { right: .4rem; left: .4rem; border-radius: 15px; }
+  .zh-console-sidebar-actions { margin-inline: .4rem; }
+  html[data-zhihui-sidebar] #main-content { width: calc(100% - 7rem); margin-left: 6rem; }
+}
+
+@media (max-width: 767px) {
+  .zh-console-mobile-dock { display: block; }
+  html[data-zhihui-sidebar] #main-content { width: 100%; margin-inline: auto; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zh-console-sidebar,
+  .zh-console-sidebar-indicator,
+  .zh-console-sidebar-item,
+  .zh-console-sidebar-toggle { transition-duration: .01ms; }
+}

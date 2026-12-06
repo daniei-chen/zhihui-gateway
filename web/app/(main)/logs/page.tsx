@@ -16,6 +16,7 @@ import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
+import {usePlatform} from '@/lib/platform-context';
 import {Button} from '@/components/ui/button';
 import {CopyButton} from '@/components/ui/copy-button';
 import {useT} from '@/lib/i18n/provider';
@@ -105,6 +106,7 @@ function AccountCell({account}: {account: string | null}) {
 export default function LogsPage() {
   const t = useT();
   const {isAdmin} = useAuth();
+  const {platform} = usePlatform();
   // 日志随顶部版本切换：两个版本走不同账号池，混看会把两个池子的调用搅在一起
   const {realm} = useRealm();
   const [page, setPage] = useState(1);
@@ -116,6 +118,7 @@ export default function LogsPage() {
   /** 文本筛选的**输入值**：绑在输入框上，逐字符更新（打字本身不能卡） */
   const [model, setModel] = useState('');
   const [ip, setIp] = useState('');
+  const [account, setAccount] = useState('');
 
   /** 筛选一变就回第 1 页：停在第 5 页上看新筛选的结果，多半是一张空表 */
   const backToFirstPage = useCallback(() => setPage(1), []);
@@ -130,6 +133,7 @@ export default function LogsPage() {
    */
   const [modelQ, applyModel] = useDebounced(model, 400, backToFirstPage);
   const [ipQ, applyIp] = useDebounced(ip, 400, backToFirstPage);
+  const [accountQ, applyAccount] = useDebounced(account, 400, backToFirstPage);
 
   /**
    * 切版本时回到第 1 页。
@@ -156,18 +160,18 @@ export default function LogsPage() {
    *  · `realm` 变了 = 换了一个数据上下文 → **清空重取**。旧版本的日志留在屏幕上、
    *    而标题已经写着另一个版本，比空着更误导。切版本也必须**立即**重取，
    *    不能只等 60 秒心跳——用户点一下没反应会以为功能坏了（实测反馈）。
-   *  · 其余（页码 / 天数 / 密钥 / 状态 / 模型 / IP）= 只是换了个查询范围 → **保留现有
+   *  · 其余（页码 / 天数 / 密钥 / 状态 / 模型 / IP / 账号）= 只是换了个查询范围 → **保留现有
    *    内容静默重取**。翻页是高频操作，若也清空，每翻一页都会闪一次骨架，
    *    看起来像页面在抽搐。
    *
-   * **六个筛选项全部进 `refreshDeps`**（这是本次修掉的自相矛盾）：原先只有
-   * `page` / `days` 在依赖里，另外四个只在点「查询」时生效，于是同一排控件有两种
+   * **七个筛选项全部进 `refreshDeps`**（这是本次修掉的自相矛盾）：原先只有
+   * `page` / `days` 在依赖里，另外五个只在点「查询」时生效，于是同一排控件有两种
    * 脾气——天数改完立刻变，密钥改完要再点一下。而「在第 1 页点筛选没反应」那个
    * 更早的坑（`setPage(1)` 在页码本来就是 1 时是空操作）当时是靠显式补一次
    * `reloadLogs()` 绕过去的；现在筛选项本身就是依赖，改哪个都会重取，绕法连同
    * 那个「查询」按钮一起不需要了。
    *
-   * 文本类（模型 / IP）进依赖的是**防抖落定值**，不是输入值——见上方 `useDebounced`。
+   * 文本类（模型 / IP / 账号）进依赖的是**防抖落定值**，不是输入值——见上方 `useDebounced`。
    */
   const {
     values,
@@ -187,12 +191,13 @@ export default function LogsPage() {
           model: modelQ || undefined,
           status: status === 'all' ? undefined : status,
           ip: ipQ || undefined,
+          account: platform === 'workbuddy' ? accountQ || undefined : undefined,
           days: Number(days) || undefined,
           realm,
         }),
     },
     [realm],
-    [page, days, keyId, status, modelQ, ipQ],
+    [page, days, keyId, status, modelQ, ipQ, accountQ],
   );
 
   /**
@@ -226,7 +231,8 @@ export default function LogsPage() {
 
   /** 有没有筛选项不是默认值（决定「重置」按钮能不能点） */
   const isFiltered =
-    keyId !== 'all' || status !== 'all' || days !== DEFAULT_DAYS || model !== '' || ip !== '';
+    keyId !== 'all' || status !== 'all' || days !== DEFAULT_DAYS
+    || model !== '' || ip !== '' || (platform === 'workbuddy' && account !== '');
 
   /**
    * 一键重置全部筛选。
@@ -241,8 +247,10 @@ export default function LogsPage() {
     setDays(DEFAULT_DAYS);
     setModel('');
     setIp('');
+    setAccount('');
     applyModel('');
     applyIp('');
+    applyAccount('');
     setPage(1);
   }
 
@@ -290,7 +298,9 @@ export default function LogsPage() {
       {failedCount > 0 && <LoadError message={t('state.partialFailed')} onRetry={retry} />}
 
       <section className="rounded-[20px] bg-muted p-4">
-        <div className="grid grid-cols-2 items-end gap-3 md:grid-cols-6">
+        <div className={`grid grid-cols-2 items-end gap-3 ${
+          platform === 'workbuddy' ? 'md:grid-cols-7' : 'md:grid-cols-6'
+        }`}>
           <div className="space-y-1.5">
             <Label className="text-[11px] text-muted-foreground">{t('logs.filterRange')}</Label>
             <Select value={days} onValueChange={(v) => { setDays(v); setPage(1); }}>
@@ -335,7 +345,14 @@ export default function LogsPage() {
             <Label className="text-[11px] text-muted-foreground">{t('logs.filterIp')}</Label>
             <Input value={ip} onChange={(e) => setIp(e.target.value)} placeholder={t('common.all')} className="bg-background" />
           </div>
-          {/* 原来这里是「查询」按钮。六个筛选项现在都是改完即生效，那个按钮点了
+          {platform === 'workbuddy' && (
+            <div className="space-y-1.5">
+              <Label className="text-[11px] text-muted-foreground">{t('logs.filterAccount')}</Label>
+              <Input value={account} onChange={(e) => setAccount(e.target.value)}
+                placeholder={t('common.all')} className="bg-background" />
+            </div>
+          )}
+          {/* 原来这里是「查询」按钮。筛选项现在都是改完即生效，那个按钮点了
               只会把同一份查询再打一次，所以换成「重置」——它才是有用的那个动作。
               没有筛选时置灰而不是隐藏：隐藏会让这一格塌掉、整排控件左右跳。 */}
           <Button

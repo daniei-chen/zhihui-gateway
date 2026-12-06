@@ -77,6 +77,7 @@ import logging
 import os
 import math
 import random
+import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Any, AsyncIterator, Callable
@@ -89,6 +90,58 @@ class RetainedMemoryExceeded(OutputLimitExceeded):
 #: 预算超限的 `kind` 只在这里落日志（见 `classify_budget_exceeded`）。
 #: 命名沿用项目惯例 `workbuddy.<模块>`。
 _log = logging.getLogger('workbuddy.deadline')
+
+FIRST_BYTE_TIMEOUT_SETTING = 'gateway_first_byte_timeout_s'
+FIRST_BYTE_TIMEOUT_MIN_S = 30
+FIRST_BYTE_TIMEOUT_MAX_S = 600
+_FIRST_BYTE_SETTING_TTL_S = 1.0
+_first_byte_setting_lock = threading.Lock()
+_first_byte_setting_cache: dict[str, object] = {
+    'at': 0.0, 'loaded': False, 'value': None,
+}
+
+
+def configured_first_byte_timeout() -> int | None:
+    """Return the saved administrator override, or None to follow deployment config."""
+    now = time.monotonic()
+    with _first_byte_setting_lock:
+        if (_first_byte_setting_cache['loaded']
+                and 0 <= now - float(_first_byte_setting_cache['at']) < _FIRST_BYTE_SETTING_TTL_S):
+            value = _first_byte_setting_cache['value']
+            return value if type(value) is int else None
+
+        try:
+            from . import db
+            value = db.get_setting(FIRST_BYTE_TIMEOUT_SETTING)
+        except Exception:  # noqa: BLE001 - settings reads must not interrupt proxy requests
+            _log.warning('首字节等待设置读取失败，回退到部署配置')
+            value = None
+
+        if (type(value) is not int
+                or not FIRST_BYTE_TIMEOUT_MIN_S <= value <= FIRST_BYTE_TIMEOUT_MAX_S):
+            value = None
+        _first_byte_setting_cache.update(at=now, loaded=True, value=value)
+        return value
+
+
+def invalidate_first_byte_timeout_cache() -> None:
+    """Make a saved administrator change visible to new requests immediately."""
+    with _first_byte_setting_lock:
+        _first_byte_setting_cache.update(at=0.0, loaded=False, value=None)
+
+
+def first_byte_timeout_settings() -> dict[str, int | None]:
+    """Describe the deployment value, saved override and current effective value."""
+    configured = configured_first_byte_timeout()
+    deployment = Budgets.from_config().first_byte_s
+    effective = Budgets.from_config(first_byte_override=configured).first_byte_s
+    return {
+        'configured_seconds': configured,
+        'deployment_seconds': int(deployment),
+        'effective_seconds': int(effective),
+        'minimum_seconds': FIRST_BYTE_TIMEOUT_MIN_S,
+        'maximum_seconds': FIRST_BYTE_TIMEOUT_MAX_S,
+    }
 
 # 阶段
 PHASE_CONNECT = 'connect'
@@ -150,7 +203,8 @@ class Budgets:
                        connect_s=min(self.connect_s, total))
 
     @classmethod
-    def from_config(cls, upstream_timeout: float | None = None) -> 'Budgets':
+    def from_config(cls, upstream_timeout: float | None = None, *,
+                    first_byte_override: int | None = None) -> 'Budgets':
         """从环境变量构造（缺省值保持与现状一致）。
 
         * `WB_CONNECT_TIMEOUT_S`      默认 5（与现有 `connect=5` 一致）
@@ -197,9 +251,11 @@ class Budgets:
         # 换句话说：显式配置仍然优先，但**不能比这条请求自己的总预算还宽** ——
         # 比总预算还宽的首字节窗口没有意义，因为它允许一次请求在"总时长"之外继续挂着等。
         _first_byte_env = _num('WB_FIRST_BYTE_TIMEOUT_S', base)
+        first_byte = (first_byte_override if first_byte_override is not None
+                      else _first_byte_env)
         return cls(
             connect_s=_num('WB_CONNECT_TIMEOUT_S', 5.0),
-            first_byte_s=min(_first_byte_env, base),
+            first_byte_s=min(first_byte, base),
             stream_idle_s=_num('WB_STREAM_IDLE_TIMEOUT_S', base),
             total_s=_num('WB_TOTAL_TIMEOUT_S', base),
             client_cancel_s=_num('WB_CLIENT_CANCEL_S', 5.0),
@@ -215,7 +271,10 @@ class Budgets:
 
 def request_budgets(upstream_timeout: float | None = None) -> Budgets:
     """一次请求要用的预算对象（三条协议同一来源）。"""
-    return Budgets.from_config(upstream_timeout)
+    return Budgets.from_config(
+        upstream_timeout,
+        first_byte_override=configured_first_byte_timeout(),
+    )
 
 
 def open_request(upstream_timeout: float | None = None, *,
