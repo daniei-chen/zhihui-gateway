@@ -1,0 +1,86 @@
+name: Electron Windows desktop
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: windows/desktop/package-lock.json
+
+      - name: Verify the completed release source
+        id: source
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Release workflow did not come from a version tag.' }
+          $tagSha = git rev-parse "refs/tags/$env:RELEASE_TAG^{commit}"
+          if ($tagSha -ne $env:RELEASE_SHA) { throw 'Release tag no longer points to the completed source commit.' }
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($env:RELEASE_TAG -ne "v$version") { throw 'Release tag and VERSION do not match.' }
+          "tag=$env:RELEASE_TAG" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Build the Electron desktop installer
+        shell: pwsh
+        run: windows/desktop/build.ps1
+
+      - name: Verify Electron update metadata and installer
+        shell: pwsh
+        run: |
+          $releaseDir = 'windows/desktop/release'
+          $required = @('WorkBuddyManagerSetup.exe', 'latest.yml', 'WorkBuddyManagerSetup.exe.blockmap')
+          foreach ($name in $required) {
+            if (-not (Test-Path (Join-Path $releaseDir $name) -PathType Leaf)) { throw "Missing Electron release asset: $name" }
+          }
+          $metadata = Get-Content (Join-Path $releaseDir 'latest.yml') -Raw
+          if ($metadata -notmatch "version: $((Get-Content VERSION -Raw).Trim())") { throw 'Electron update metadata version mismatch.' }
+          $installer = Join-Path $releaseDir 'WorkBuddyManagerSetup.exe'
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  WorkBuddyManagerSetup.exe" | Set-Content -Encoding ascii (Join-Path $releaseDir 'WorkBuddyManagerSetup.exe.sha256')
+          "Installer SHA-256: $hash" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+
+      - name: Replace the legacy installer on the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          $release = gh release view $env:RELEASE_TAG --repo $env:GH_REPO --json isDraft,assets | ConvertFrom-Json
+          if (-not $release.isDraft) { throw 'Refusing to replace installer assets on a published release.' }
+          $legacyAssets = @('WorkBuddyManagerSetup.exe', 'WorkBuddyManagerSetup.exe.sha256', 'latest.yml', 'WorkBuddyManagerSetup.exe.blockmap')
+          foreach ($name in $legacyAssets) {
+            if ($release.assets.name -contains $name) {
+              gh release delete-asset $env:RELEASE_TAG $name --repo $env:GH_REPO --yes
+              if ($LASTEXITCODE -ne 0) { throw "Could not remove stale asset $name" }
+            }
+          }
+          gh release upload $env:RELEASE_TAG `
+            windows/desktop/release/WorkBuddyManagerSetup.exe `
+            windows/desktop/release/WorkBuddyManagerSetup.exe.sha256 `
+            windows/desktop/release/latest.yml `
+            windows/desktop/release/WorkBuddyManagerSetup.exe.blockmap `
+            --repo $env:GH_REPO
+          if ($LASTEXITCODE -ne 0) { throw 'Electron installer assets could not be uploaded.' }
