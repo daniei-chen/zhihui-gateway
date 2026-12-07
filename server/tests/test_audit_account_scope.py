@@ -100,7 +100,7 @@ class AccountAuthorizationScopeTest(unittest.TestCase):
     def test_group_changes_while_provider_is_pending_cannot_redirect_final_save(self):
         for mutation in ('deleted', 'directory', 'endpoint'):
             with self.subTest(mutation=mutation):
-                group = upstreamsvc.create_upstream(name=mutation, base_url='http://before.invalid',
+                group = upstreamsvc.create_upstream(name=mutation, base_url=f'http://before-{mutation}.invalid',
                     auth_dir=str(self.root / mutation))
                 state = self.bind(group['id'], 'state-' + mutation)
 

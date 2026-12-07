@@ -122,7 +122,7 @@ def _dock_entries() -> list[tuple[str, str]]:
     匹配不到 `href:\\s*'`。
     """
     return [(href, key) for key, href in
-            _DOCK_ENTRY_RE.findall(_block(_BAR, 'const dockItems = [', '\n  ];'))]
+            _DOCK_ENTRY_RE.findall(_block(_BAR, 'const dockItems', '\n  ];'))]
 
 
 def _section_entries() -> list[tuple[str, str]]:
