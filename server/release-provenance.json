@@ -1,5 +1,5 @@
 {
-  "base_commit": "2e8c0c05e0371c29e3164903ba735c239e6e7626",
+  "base_commit": "7589c18c84f47cbeac8db7bdba5ba701a773c02c",
   "base_release": "v1.6.32",
   "candidate_only": true,
   "database_rollback": false,
@@ -333,7 +333,7 @@
     "windows/desktop/after-pack.cjs": "7b46931352fc874ae6a20b05c5ee9b4b3fab815ec10740f16453910871bf962f",
     "windows/desktop/build.ps1": "8fa76b61c34ed732d07245d1f78a45ae0a9df091fd5f99c83eb92533a8caa4b6",
     "windows/desktop/check-console.cjs": "18f76726ef013f64a9d0517f60b03277a1ba9a770b772407066032a7b75fc9c3",
-    "windows/desktop/main.cjs": "f8e5fdc7dd958e515646bf2e92e52d5831331817fd474dacf1fca7d3da4f7d22",
+    "windows/desktop/main.cjs": "05ba4cb872bfb590c01331587c4bd2de7f4c669d0bd88dc0b424aeefafc75195",
     "windows/desktop/package-lock.json": "8f3c9783fa5aedc75ea38866bc793a20af03dd8a073e92e2b8f78987b44125de",
     "windows/desktop/package.json": "5b5325015d994248bd2a564067a5221acf98cff6606d810d7b9ba4d496e9d1e3",
     "windows/launcher/build.ps1": "54c277101d819fda7b854ca7b3ac9f4f1bccfde004f3e5becf0361691e1571a0"

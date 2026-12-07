@@ -473,7 +473,7 @@ function createMainWindow() {
   });
   mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.on('closed', () => { mainWindow = null; });
-  void mainWindow.loadURL(currentConsoleUrl);
+  return mainWindow.loadURL(currentConsoleUrl);
 }
 
 async function refreshSessionAndReturn() {
@@ -649,15 +649,15 @@ if (hasSingleInstance) {
       await startUpstream(payloadInfo);
       await startManager(payloadInfo);
       await createDesktopSession();
+      installApplicationMenu();
+      configureAutoUpdates();
+      await createMainWindow();
       await fsp.writeFile(path.join(dataRoot, 'desktop-runtime.json'), JSON.stringify({
         version: PRODUCT_VERSION,
         manager_url: managerUrl,
         upstream_url: `http://${LOOPBACK}:${upstreamPort}`,
         process_id: process.pid,
       }, null, 2) + '\n', 'utf8');
-      installApplicationMenu();
-      configureAutoUpdates();
-      createMainWindow();
       if (app.isPackaged) updateCheckTimer = setTimeout(() => { void checkForUpdates(false); }, 8000);
     } catch (error) {
       dialog.showErrorBox(`${APP_NAME} 启动失败`, `${error.message}\n\n本机数据保存在：${app.getPath('userData')}`);
