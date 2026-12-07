@@ -25,6 +25,14 @@ class GatewayBodyLimitIn(BaseModel):
     max_body_mb: int | None = Field(strict=True, ge=1)
 
 
+class GatewayFirstByteTimeoutIn(BaseModel):
+    seconds: int | None = Field(
+        strict=True,
+        ge=30,
+        le=600,
+    )
+
+
 @router.get('/settings/gateway-body-limit')
 def get_gateway_body_limit(user: dict = Depends(security.require_session_admin)) -> dict:
     return gateway.body_limit_settings()
@@ -42,6 +50,35 @@ def save_gateway_body_limit(body: GatewayBodyLimitIn,
     security.audit(user, 'update_gateway_body_limit', '',
                    '跟随部署上限' if selected is None else f'{selected} MiB')
     return gateway.body_limit_settings()
+
+
+@router.get('/settings/gateway-first-byte-timeout')
+def get_gateway_first_byte_timeout(
+        user: dict = Depends(security.require_session_admin)) -> dict:
+    from .. import deadline
+    return deadline.first_byte_timeout_settings()
+
+
+@router.put('/settings/gateway-first-byte-timeout')
+def save_gateway_first_byte_timeout(
+        body: GatewayFirstByteTimeoutIn,
+        user: dict = Depends(security.require_session_admin)) -> dict:
+    from .. import deadline
+    from ..services import upstreamruntime
+    try:
+        with db.transaction():
+            db.set_setting(deadline.FIRST_BYTE_TIMEOUT_SETTING, body.seconds)
+            upstreamruntime.sync()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail='无法同步上游首字节等待设置，请检查共享数据目录的配置与写入权限') from exc
+    deadline.invalidate_first_byte_timeout_cache()
+    security.audit(
+        user,
+        'update_gateway_first_byte_timeout',
+        '',
+        '跟随部署配置' if body.seconds is None else f'{body.seconds} 秒',
+    )
+    return deadline.first_byte_timeout_settings()
 
 
 def _audit_scalar_value(name: str, value: object) -> str:

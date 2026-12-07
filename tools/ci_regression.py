@@ -24,6 +24,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
+    "server.tests.test_desktop_auth_session",
+    "server.tests.test_static_mime",
+    "server.tests.test_upstream_runtime_settings",
+    "server.tests.test_workbuddy_account_diagnostics",
     "server.tests.test_v12100_trae_native",
     "server.tests.test_platform_policy",
     "server.tests.test_version_candidate_provenance",

@@ -311,6 +311,10 @@ export const accountApi = {
   list: (upstreamId?: number | null) =>
     get<AccountsResponse>('/api/accounts',
                           upstreamId == null ? undefined : {upstream_id: upstreamId}),
+  slow: (hours: number, realm: Realm, upstreamId?: number | null) =>
+    get<{available: boolean; hours: number; minimum_samples: number;
+         eligible_accounts: number; items: SlowAccountMetrics[]}>(
+      '/api/accounts/slow', {hours, realm, upstream_id: upstreamId ?? undefined}),
   exportZip: async (upstreamId?: number | null) => {
     const response = await http.get<Blob>('/api/accounts/export' + groupQs(upstreamId), {
       responseType: 'blob',
@@ -890,10 +894,32 @@ export interface GatewayBodyLimit {
   effective_mb: number;
 }
 
+export interface GatewayFirstByteTimeout {
+  configured_seconds: number | null;
+  deployment_seconds: number;
+  effective_seconds: number;
+  minimum_seconds: number;
+  maximum_seconds: number;
+}
+
+export interface SlowAccountMetrics {
+  uid8: string;
+  nickname: string;
+  samples: number;
+  p50_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  max_ms: number;
+}
+
 export const settingsApi = {
   gatewayBodyLimit: () => get<GatewayBodyLimit>('/api/settings/gateway-body-limit'),
   saveGatewayBodyLimit: (max_body_mb: number | null) =>
     put<GatewayBodyLimit>('/api/settings/gateway-body-limit', {max_body_mb}),
+  gatewayFirstByteTimeout: () =>
+    get<GatewayFirstByteTimeout>('/api/settings/gateway-first-byte-timeout'),
+  saveGatewayFirstByteTimeout: (seconds: number | null) =>
+    put<GatewayFirstByteTimeout>('/api/settings/gateway-first-byte-timeout', {seconds}),
   upstream: () => get<UpstreamConfig>('/api/settings/upstream'),
   saveUpstream: (body: Record<string, unknown>) =>
     post<UpstreamConfig>('/api/settings/upstream', body),

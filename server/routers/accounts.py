@@ -6,6 +6,7 @@ import datetime
 import io
 import json
 import logging
+import math
 import shutil
 import time
 import zipfile
@@ -607,6 +608,131 @@ async def list_accounts(upstream_id: int | None = Query(None),
         # 必须同时看这里的 freshness —— `stale` 意味着上面的 pool 相关字段来自
         # 更早的一次采样（或者根本没有），不能当成当前可用性。
         'pool_health': wb2api.pool_health(status),
+    }
+
+
+@router.get('/accounts/slow')
+def slow_accounts(
+        upstream_id: int | None = Query(None),
+        realm: str = Query('cn'),
+        hours: int = Query(24, ge=1, le=168),
+        user: dict = Depends(security.current_user)) -> dict:
+    """Recent WorkBuddy first-token latency grouped by this account directory.
+
+    Account labels in request logs may contain an old nickname, so identities are
+    matched by the stable UID suffix while the returned name comes from the current
+    account file. Requests without explicit WorkBuddy attribution are excluded.
+    """
+    if realm not in ('cn', 'global'):
+        raise HTTPException(status_code=400, detail='realm 必须是 cn 或 global')
+
+    group = _group(upstream_id)
+    auth_dir = _group_dir(group)
+    if auth_dir is None:
+        return {
+            'available': False,
+            'hours': hours,
+            'minimum_samples': 20,
+            'eligible_accounts': 0,
+            'items': [],
+        }
+
+    accounts = [
+        account for account in wb2api.list_auth_accounts(auth_dir)
+        if account.get('realm') == realm and len(str(account.get('uid') or '')) >= 8
+    ]
+    if not accounts:
+        return {
+            'available': True,
+            'hours': hours,
+            'minimum_samples': 20,
+            'eligible_accounts': 0,
+            'items': [],
+        }
+
+    identities = []
+    by_short_uid: dict[str, dict] = {}
+    by_full_uid: dict[str, str] = {}
+    for account in accounts:
+        uid = str(account['uid']).strip()
+        short_uid = uid[:8].lower()
+        if short_uid in by_short_uid:
+            continue
+        by_short_uid[short_uid] = account
+        by_full_uid[uid.lower()] = short_uid
+        identities.append((uid.lower(), short_uid))
+
+    bucket_values: dict[str, list[int]] = {short_uid: [] for short_uid in by_short_uid}
+    since = int(time.time()) - hours * 3600
+    realm_filter = '(l.realm = ? OR l.realm IS NULL)' if realm == 'cn' else 'l.realm = ?'
+
+    # Keep each statement below SQLite's conservative 999-variable limit while
+    # allowing groups with hundreds of WorkBuddy accounts.
+    for offset in range(0, len(identities), 150):
+        chunk = identities[offset:offset + 150]
+        exact_values = [value for uid, short_uid in chunk
+                        for value in (uid, short_uid, f'uid={short_uid}', f'uid={uid}')]
+        short_values = [short_uid for _, short_uid in chunk]
+        exact_marks = ','.join('?' for _ in exact_values)
+        short_marks = ','.join('?' for _ in short_values)
+        rows = db.query(
+            'SELECT l.account, l.first_token_ms FROM request_logs l '
+            'WHERE l.ts >= ? AND l.first_token_ms IS NOT NULL '
+            "AND l.actual_platform = 'workbuddy' AND " + realm_filter + ' AND '
+            f"(lower(l.account) IN ({exact_marks}) OR "
+            f"(substr(l.account, -1) = ')' AND "
+            f'lower(substr(l.account, -9, 8)) IN ({short_marks})))',
+            [since, realm, *exact_values, *short_values],
+        )
+        for row in rows:
+            label = str(row['account'] or '').strip().lower()
+            short_uid = None
+            if label in by_short_uid:
+                short_uid = label
+            elif label in by_full_uid:
+                short_uid = by_full_uid[label]
+            elif label.startswith('uid='):
+                normalized_uid = label[4:]
+                short_uid = (by_full_uid.get(normalized_uid)
+                             or (normalized_uid if normalized_uid in by_short_uid else None))
+            elif len(label) >= 9 and label.endswith(')'):
+                possible_uid = label[-9:-1]
+                if possible_uid in by_short_uid:
+                    short_uid = possible_uid
+            try:
+                value = int(row['first_token_ms'])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if short_uid in bucket_values and value >= 0:
+                bucket_values[short_uid].append(value)
+
+    items = []
+    for short_uid, values in bucket_values.items():
+        if len(values) < 20:
+            continue
+        values.sort()
+        last = len(values) - 1
+
+        def percentile(q: float) -> int:
+            return values[min(last, math.floor(len(values) * q))]
+
+        account = by_short_uid[short_uid]
+        items.append({
+            'uid8': short_uid,
+            'nickname': str(account.get('nickname') or account.get('uid') or short_uid),
+            'samples': len(values),
+            'p50_ms': percentile(0.50),
+            'p95_ms': percentile(0.95),
+            'p99_ms': percentile(0.99),
+            'max_ms': values[-1],
+        })
+    items.sort(key=lambda item: (-item['p99_ms'], item['uid8']))
+    return {
+        'available': True,
+        'hours': hours,
+        'minimum_samples': 20,
+        'eligible_accounts': len(by_short_uid),
+        'items': items[:100],
     }
 
 

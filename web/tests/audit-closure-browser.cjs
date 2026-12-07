@@ -193,6 +193,17 @@ const originReady = new Promise((resolve, reject) => {
     const cfgEntered = deferred(), cfgRelease = deferred(), cfgRequests = [], apiCalls = [];
     let gatewayLimit = null;
     const gatewayLimitWrites = [];
+    let firstByteTimeout = null;
+    const firstByteWrites = [];
+    await page.route('**/api/settings/gateway-first-byte-timeout*', async route => {
+      if (!sameOrigin(route)) return route.abort();
+      if (route.request().method() === 'PUT') {
+        firstByteTimeout = route.request().postDataJSON().seconds;
+        firstByteWrites.push(firstByteTimeout);
+      }
+      await route.fulfill({json: {configured_seconds: firstByteTimeout, deployment_seconds: 300,
+        effective_seconds: Math.min(firstByteTimeout ?? 300, 300), minimum_seconds: 30, maximum_seconds: 600}});
+    });
     await page.route('**/api/settings/gateway-body-limit*', async route => {
       if (!sameOrigin(route)) return route.abort();
       if (route.request().method() === 'PUT') {
@@ -361,6 +372,19 @@ const originReady = new Promise((resolve, reject) => {
     await limitPanel.getByText(zh.settings.gatewayBodyLimitCurrent.replace('{size}', '64'), {exact: true}).waitFor();
     assert.deepEqual(gatewayLimitWrites, [32, null]);
     result.scenarios.push('administrators can save and reset the gateway request body limit');
+    const firstBytePanel = page.getByRole('region', {name: zh.settings.gatewayFirstByteTimeout, exact: true});
+    const firstByteInput = firstBytePanel.getByRole('spinbutton', {name: zh.settings.gatewayFirstByteTimeoutInput, exact: true});
+    const saveFirstByte = firstBytePanel.getByRole('button', {name: zh.common.save, exact: true});
+    await firstByteInput.fill('120');
+    await saveFirstByte.click();
+    await firstBytePanel.getByText(zh.settings.gatewayFirstByteTimeoutCurrent.replace('{seconds}', '120'), {exact: true}).waitFor();
+    await readyResponses(page, origin, ['/api/settings/gateway-first-byte-timeout'], () => page.reload());
+    assert.equal(await firstByteInput.inputValue(), '120');
+    await firstByteInput.fill('');
+    await saveFirstByte.click();
+    await firstBytePanel.getByText(zh.settings.gatewayFirstByteTimeoutCurrent.replace('{seconds}', '300'), {exact: true}).waitFor();
+    assert.deepEqual(firstByteWrites, [120, null]);
+    result.scenarios.push('first-byte waiting settings survive refresh and clearing follows deployment');
     const checkin = page.getByRole('switch', {name: '自动签到', exact: true});
     const fingerprint = page.getByRole('switch', {name: '出站请求指纹脱敏', exact: true});
     const schedule = page.getByText('定时任务', {exact: true})

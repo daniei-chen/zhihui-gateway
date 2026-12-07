@@ -54,6 +54,7 @@ function fixture(url, request) {
   if (p === '/api/accounts/credits-cached') return {total: 2, succeeded: 2,
     credits: Object.fromEntries(accounts.map(a => [a.uid, a.credits])), meta: {}, failed: [], provider_called: false};
   if (p === '/api/accounts') return {accounts, total: accounts.length, manageable: false, pool_available: true, upstream: {id: null, name: 'Fixture', is_default: true}};
+  if (p === '/api/accounts/slow') return {available: true, hours: Number(url.searchParams.get('hours') || 24), minimum_samples: 20, eligible_accounts: 1, items: []};
   if (p === '/api/status') return {connected: true, total: 2, healthy: 2, cooling: 0, disabled: 0, in_flight_full: 0, accounts, realm_totals: {cn: {total: 1, healthy: 1, cooling: 0, disabled: 0, in_flight_full: 0}, global: {total: 1, healthy: 1, cooling: 0, disabled: 0, in_flight_full: 0}}};
   if (p === '/api/stats/summary') return {today_requests: amount, today_tokens: amount * 100, today_credit: 3.5, week_credit: 9.5, total_credit: 19.5, week_requests: amount, week_tokens: amount * 100, total_requests: amount, total_tokens: amount * 100, active_keys: 0, top_model: 'fixture-model', failures: {today_4xx: 1, today_5xx: 0, week_4xx: 1, week_5xx: 0}, usage_health: {ok: true}};
   if (p === '/api/stats/daily' && process.env.QA_HOME_PREVIEW) return [18, 24, 37, 29, 52, 46, 61, 56, 73, 63, 82, 71, 101, 85].map((requests, index) => ({
@@ -113,6 +114,7 @@ function fixture(url, request) {
   if (p === '/api/accounts/refresh-plan') return {enabled: false, interval_days: 7, hour: 0, last_run: 0, next_run: null};
   if (p === '/api/accounts/daily-plan') return Object.fromEntries(['checkin', 'compensation', 'claim', 'full'].map(k => [k, {enabled: false, hour: 0, last_run: ''}]));
   if (p === '/api/settings/upstream') return {available: false, error: 'Local fixture; no production configuration loaded'};
+  if (p === '/api/settings/gateway-first-byte-timeout') return {configured_seconds: null, deployment_seconds: 300, effective_seconds: 300, minimum_seconds: 30, maximum_seconds: 600};
   if (p === '/api/settings/model-map') return {};
   if (p === '/api/settings/pg-sync') return {config: {enabled: false, host: '', port: 5432, dbname: '', user: '', password: '', sslmode: 'prefer', interval_minutes: 0, keep_local_backup: true, last_export_at: 0, last_import_at: 0}, status: {running: false, kind: '', ok: null, step: '', percent: 0, tables_total: 0, tables_done: 0, rows: 0, logs: [], started_at: 0, finished_at: 0}};
   if (p === '/api/users') return process.env.QA_ROLES_ONLY ? [{username: 'admin', role: 'admin'}, {username: 'alice', role: 'account_admin'}] : [{username: 'reconstruction-fixture', role: 'viewer'}];

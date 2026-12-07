@@ -101,7 +101,10 @@ def _section_nav() -> dict[str, list[tuple[str, str, str, str]]]:
 def _dock_hrefs() -> list[str]:
     """`const dockItems = [ ... ]` 里出现的 `href: '...'`（动作项没有 href）。"""
     code = _code(_BAR)
-    start = code.index('const dockItems = [')
+    declaration = re.search(r'const dockItems(?:\s*:\s*FloatingDockItem\[\])?\s*=\s*\[', code)
+    if declaration is None:
+        raise AssertionError('ManagementBar must declare its navigation items')
+    start = declaration.start()
     end = code.index('\n  ];', start)
     return re.findall(r"href:\s*'([^']+)'", code[start:end])
 

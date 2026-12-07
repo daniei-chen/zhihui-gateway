@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import logging
+import ipaddress
+import secrets
+import threading
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -15,6 +18,7 @@ logger = logging.getLogger('workbuddy.auth')
 router = APIRouter(prefix='/api', tags=['auth'])
 _login_active = 0
 _LOGIN_MAX_ACTIVE = 4
+_desktop_bootstrap_lock = threading.Lock()
 
 
 @router.get('/healthz')
@@ -67,6 +71,71 @@ async def login(request: Request) -> JSONResponse:
         return await joined_thread(_complete_login, request, ip, username, password)
     finally:
         _login_active -= 1
+
+
+@router.post('/desktop/session')
+def desktop_session(request: Request) -> JSONResponse:
+    """Exchange a one-use local desktop challenge for the normal admin cookie.
+
+    The Electron main process creates the challenge file immediately before this
+    request. A browser page cannot supply the custom header, and requests carrying
+    browser origin metadata are rejected. The challenge is removed after signing.
+    """
+    peer = request.client.host if request.client else ''
+    try:
+        is_loopback = ipaddress.ip_address(peer).is_loopback
+    except ValueError:
+        is_loopback = False
+    if (not is_loopback or request.headers.get('origin') or request.headers.get('referer')
+            or any(request.headers.get(name) for name in
+                   ('sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest'))):
+        raise HTTPException(status_code=403, detail='本地桌面会话不可用')
+
+    supplied = request.headers.get('x-zhihui-desktop-bootstrap', '')
+    if len(supplied) < 32 or len(supplied) > 512:
+        raise HTTPException(status_code=403, detail='本地桌面会话不可用')
+
+    from .. import userstore
+
+    challenge_path = config.DATA_DIR / 'desktop-bootstrap.token'
+    with _desktop_bootstrap_lock:
+        try:
+            if challenge_path.is_symlink() or challenge_path.stat().st_size > 512:
+                raise OSError('unsafe challenge file')
+            expected = challenge_path.read_text(encoding='ascii').strip()
+        except (OSError, UnicodeError):
+            raise HTTPException(status_code=403, detail='本地桌面会话不可用') from None
+        if not expected or not secrets.compare_digest(supplied, expected):
+            raise HTTPException(status_code=403, detail='本地桌面会话不可用')
+
+        users = security.load_users()
+        admin = next((row for row in users.get('users', [])
+                      if row.get('username') == 'admin' and row.get('role') == 'admin'), None)
+        if not admin:
+            raise HTTPException(status_code=403, detail='本地桌面会话不可用')
+        with userstore.locked(config.USERS_FILE):
+            current = security.load_users(allow_bootstrap=False)
+            current_admin = next((row for row in current['users']
+                                  if row.get('username') == 'admin' and row.get('role') == 'admin'), None)
+            if not current_admin:
+                raise HTTPException(status_code=403, detail='本地桌面会话不可用')
+            token = security.issue_token(
+                'admin', '', expected_sv=int(current_admin.get('sv', 0)),
+            )
+            challenge_path.unlink(missing_ok=True)
+
+    resp = JSONResponse({'ok': True})
+    resp.set_cookie(
+        config.COOKIE_NAME,
+        token,
+        max_age=config.SESSION_DAYS * 86400,
+        httponly=True,
+        samesite='lax',
+        secure=False,
+        path='/',
+    )
+    logger.info('本机桌面会话已建立')
+    return resp
 
 
 def _complete_login(request: Request, ip: str, username: str, password: str) -> JSONResponse:

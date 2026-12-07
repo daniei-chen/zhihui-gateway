@@ -68,7 +68,10 @@ def _dock_items_block(code: str) -> str:
     不能直接搜全文数 `groupKey:`：那个词在注释与别处也会出现，数出来的数对不上
     条目数时，报错信息会指向一个根本不存在的问题。
     """
-    start = code.index('const dockItems = [')
+    declaration = re.search(r'const dockItems(?:\s*:\s*FloatingDockItem\[\])?\s*=\s*\[', code)
+    if declaration is None:
+        raise AssertionError('ManagementBar must declare its navigation items')
+    start = declaration.start()
     end = code.index('\n  ];', start)
     return code[start:end]
 

@@ -1,5 +1,7 @@
 import {useState, useEffect, useLayoutEffect, useRef, useCallback} from 'react';
 import {FloatingDock} from '@/components/ui/floating-dock';
+import type {FloatingDockItem} from '@/components/ui/floating-dock';
+import {ConsoleSidebar} from '@/components/common/layout/ConsoleSidebar';
 import packageJson from '../../../package.json';
 import {
   MessageCircleIcon,
@@ -92,6 +94,7 @@ export function ManagementBar() {
   const {me, isAdmin, canAddAccounts, logout} = useAuth();
   const t = useT();
   const mounted = useHydrated();
+  const isDesktopApp = mounted && typeof window !== 'undefined' && Boolean(window.zhihuiDesktop?.isDesktop);
   const [dockViewport, setDockViewport] = useState<DockViewport>('desktop');
   const [profileOpen, setProfileOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
@@ -312,7 +315,7 @@ export function ManagementBar() {
 
   // 每个浏览器会话检测一次新版本，有更新则弹出提醒（避免打扰不重复提示）
   useEffect(() => {
-    if (!mounted || typeof window === 'undefined') return;
+    if (!mounted || isDesktopApp || typeof window === 'undefined') return;
     const KEY = 'zhihui-gateway:release-notified';
     try {
       if (window.sessionStorage.getItem(KEY) === '1') return;
@@ -332,7 +335,7 @@ export function ManagementBar() {
         /* 检测失败静默：不打扰用户（如服务器访问 GitHub 受限） */
       }
     })();
-  }, [mounted, t]);
+  }, [isDesktopApp, mounted, t]);
 
   useEffect(() => {
     if (!mounted) return;
@@ -577,7 +580,7 @@ export function ManagementBar() {
    * 判据是「用户会不会在同一段时间里来回切」——会，那就不是两个一级入口。
    * 三个被吸收的页面**路径没变**，所以既有的书签与深链仍然直接可用。
    */
-  const dockItems = [
+  const dockItems: FloatingDockItem[] = [
     {
       title: t('nav.dashboard'),
       icon: <BarChart3 {...IconOptions} />,
@@ -737,7 +740,7 @@ export function ManagementBar() {
                               </div>
                             </div>
                           </div>
-                          <ConfirmDialog
+                          {!isDesktopApp && <ConfirmDialog
                             title={t('profile.logoutTitle')}
                             description={t('profile.logoutDesc')}
                             confirmText={t('profile.logout')}
@@ -753,14 +756,14 @@ export function ManagementBar() {
                                 {t('profile.logout')}
                               </Button>
                             }
-                          />
+                          />}
                         </div>
 
                         {/* 吊销全部会话：与「退出登录」的区别是它**让服务端所有已签发的
                             cookie 立即失效**，而不只是清掉本机这一个。用于怀疑会话被人
                             拿到（在别人电脑上登过、旧设备没退、备份里有 cookie）——
                             不必改密码（那会连带影响下游配置）。 */}
-                        {isAdmin && <div className="mt-2 flex justify-end">
+                        {isAdmin && !isDesktopApp && <div className="mt-2 flex justify-end">
                           <ConfirmDialog
                             title={t('profile.revokeTitle')}
                             description={t('profile.revokeDesc')}
@@ -943,12 +946,13 @@ export function ManagementBar() {
 
   return (
     <>
+      <ConsoleSidebar items={dockItems} />
       <div
         ref={dockRef}
         data-slot="dock-root"
         role="navigation"
         aria-label={t('nav.groupOverview')}
-        className="fixed z-40 select-none touch-none"
+          className="fixed z-40 select-none touch-none zh-console-mobile-dock"
         onPointerDown={handleDockPointerDown}
         onPointerUp={handleDockPointerEnd}
         onPointerCancel={handleDockPointerEnd}
@@ -1025,7 +1029,7 @@ export function ManagementBar() {
         )}
         <FloatingDock
           items={dockItems}
-          desktopClassName="bg-background/70 backdrop-blur-md border border-border/40 shadow-lg shadow-black/10 dark:shadow-white/5 h-16 pb-3 px-4 gap-2"
+          desktopClassName="!hidden"
           mobileButtonClassName="bg-background/70 backdrop-blur-md border border-border/40 shadow-lg shadow-black/10 dark:shadow-white/5 h-12 w-12"
         />
       </div>

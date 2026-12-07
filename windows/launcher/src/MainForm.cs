@@ -73,7 +73,11 @@ namespace WorkBuddyLauncher
             SetState(ProjectState.Stopped, null);
             AppendLog("[INFO] 控制窗口已就绪，安装目录：" + _root);
 
-            Shown += delegate { ProbeAsync(); };
+            Shown += delegate
+            {
+                _openBrowserOnHealthy = true;
+                ProbeAsync();
+            };
         }
 
         private Panel _content;
@@ -466,14 +470,43 @@ namespace WorkBuddyLauncher
             {
                 try
                 {
-                    Process.Start(url);
-                    AppendLogSafe("[WEB] 已打开面板：" + url);
+                    string edge = FindEdgeExecutable();
+                    if (edge == null)
+                    {
+                        Process.Start(url);
+                    }
+                    else
+                    {
+                        var start = new ProcessStartInfo();
+                        start.FileName = edge;
+                        start.Arguments = "--app=\"" + url + "\" --window-size=1440,960";
+                        start.UseShellExecute = false;
+                        Process.Start(start);
+                    }
+                    AppendLogSafe("[WEB] 已打开本地控制台：" + url);
                 }
                 catch (Exception ex)
                 {
                     AppendLogSafe("[ERROR] 打开浏览器失败：" + ex.Message);
                 }
             });
+        }
+
+        private static string FindEdgeExecutable()
+        {
+            string[] candidates = {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    "Microsoft\\Edge\\Application\\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                    "Microsoft\\Edge\\Application\\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Microsoft\\Edge\\Application\\msedge.exe")
+            };
+            foreach (string candidate in candidates)
+            {
+                if (File.Exists(candidate)) { return candidate; }
+            }
+            return null;
         }
 
         private void OnSaveClick(object sender, EventArgs e)

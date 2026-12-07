@@ -1,0 +1,78 @@
+{
+  "name": "zhihui-gateway-desktop",
+  "version": "1.6.33",
+  "private": true,
+  "description": "智汇网关 Windows 桌面应用",
+  "main": "main.cjs",
+  "scripts": {
+    "dist": "electron-builder --win nsis --x64 --publish never"
+  },
+  "build": {
+    "appId": "art.kaogong.zhihui",
+    "productName": "智汇网关",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "payload",
+        "to": "payload",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "../../web/public/favicon/favicon.ico",
+      "signAndEditExecutable": false,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "智汇网关",
+      "runAfterFinish": true,
+      "artifactName": "WorkBuddyManagerSetup.exe"
+    },
+    "afterPack": "after-pack.cjs",
+    "publish": {
+      "provider": "github",
+      "owner": "daniei-chen",
+      "repo": "zhihui-gateway",
+      "releaseType": "release"
+    }
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "rcedit": "5.0.2"
+  },
+  "allowScripts": {
+    "electron@45.6.1": true
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
+  "overrides": {
+    "@electron/asar": "4.3.4",
+    "minimatch": "11.0.10",
+    "tar": "8.0.2",
+    "glob": "15.0.2"
+  }
+}

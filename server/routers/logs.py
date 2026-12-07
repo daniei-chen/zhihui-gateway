@@ -43,6 +43,7 @@ def list_logs(
     model: str | None = None,
     status: str | None = None,
     ip: str | None = None,
+    account: str | None = None,
     days: int | None = None,
     realm: str | None = None,
     user: dict = Depends(security.current_user),
@@ -81,6 +82,11 @@ def list_logs(
     if ip:
         where.append('l.ip LIKE ?')
         args.append(f'%{ip}%')
+    if account and account.strip():
+        # instr treats %, _ and backslashes literally, so an account search is a
+        # substring filter rather than a user-controlled SQL LIKE pattern.
+        where.append("instr(lower(COALESCE(l.account, '')), lower(?)) > 0")
+        args.append(account.strip()[:128])
     if status == 'ok':
         where.append('l.status >= 200 AND l.status < 300')
     elif status == 'error':

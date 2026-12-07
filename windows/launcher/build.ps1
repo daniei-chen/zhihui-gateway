@@ -23,7 +23,9 @@ param(
     [switch]$SkipUpstream,
     [switch]$SkipRuntime,
     [switch]$RefreshRuntime,
-    [switch]$ForceWeb
+    [switch]$ForceWeb,
+    [switch]$RequireBundledRuntime,
+    [string]$PayloadOutput
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,7 +42,7 @@ $upstreamCacheMeta = Join-Path $repoRoot '.tools\cache\upstream-build.json'
 $buildScriptPath = Join-Path $scriptDir 'build.ps1'
 $WebBuildRecipeVersion = '3'
 $UpstreamBuildRecipeVersion = '2'
-$RuntimeBuildRecipeVersion = '3'
+$RuntimeBuildRecipeVersion = '4'
 
 # 上游源码的**唯一**取源：本仓的 `upstream-src` Release —— 和
 # `.github/workflows/release.yml` 取的是同一个地址。随包发布的 wb2api.exe 由这份
@@ -129,9 +131,25 @@ function Write-CacheMeta($path, $data) {
 }
 
 function Get-RequirementsHash {
-    $requirements = Join-Path $repoRoot 'server\requirements.txt'
-    if (-not (Test-Path $requirements)) { throw ('缺少依赖清单：' + $requirements) }
-    return (Get-FileHash $requirements -Algorithm SHA256).Hash.ToLowerInvariant()
+    $requirementsFiles = @(
+        'server\requirements.txt',
+        'server\requirements.lock.txt'
+    )
+    $fingerprint = foreach ($relativePath in $requirementsFiles) {
+        $path = Join-Path $repoRoot $relativePath
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw ('缺少依赖清单：' + $path)
+        }
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $relativePath.Replace('\', '/') + '=' + $hash
+    }
+    $canonical = [string]::Join("`n", $fingerprint)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString(
+            $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonical))
+        ).Replace('-', '').ToLowerInvariant()
+    } finally { $sha.Dispose() }
 }
 
 function Assert-PythonRuntimeLicense($pyDir) {
@@ -202,7 +220,8 @@ function Save-PythonRuntimeCache($pythonRoot, $requirementsHash, $sourceUrl, $re
 function Prepare-PythonRuntime($pyDir) {
     Write-Step '预装 Python 依赖（server\requirements.txt）…'
     & (Join-Path $pyDir 'python.exe') -m pip install --no-warn-script-location `
-        --disable-pip-version-check -q -r (Join-Path $repoRoot 'server\requirements.txt')
+        --disable-pip-version-check --break-system-packages -q `
+        -r (Join-Path $repoRoot 'server\requirements.txt')
     if ($LASTEXITCODE -ne 0) { throw 'Python 依赖预装失败' }
     Trim-PythonRuntime $pyDir
     Assert-PythonRuntimeLicense $pyDir
@@ -397,6 +416,12 @@ if (-not $SkipUpstream) {
         Write-Step '上游源码已存在，跳过下载'
     }
 
+    Write-Step '应用与 Linux 发行包相同的已审查上游补丁。'
+    $patchPython = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $patchPython) { throw '构建上游补丁需要 Python 3，请安装 Python 后重试。' }
+    & $patchPython.Source (Join-Path $repoRoot 'dev\apply_upstream_patches.py') $upstreamDir
+    if ($LASTEXITCODE -ne 0) { throw '上游补丁应用失败，拒绝编译安装包。' }
+
     $upstreamExe = Join-Path $upstreamDir 'wb2api.exe'
     $upstreamSourceHash = Get-TreeHash $upstreamDir $upstreamHashExcludeRegex
     if (-not $upstreamSourceHash) { throw '上游源码指纹为空，无法判断构建输入' }
@@ -516,6 +541,9 @@ if (-not $SkipRuntime) {
         Write-Warn2 'Python 运行时预置失败，安装包将改用 uv.exe 兜底（首次启动需联网准备环境）'
     }
 }
+if ($RequireBundledRuntime -and -not $runtimeOk) {
+    throw '正式 Windows 安装包必须内置已预装依赖的 Python 运行时；拒绝生成联网兜底安装包。'
+}
 if (-not $runtimeOk) {
     # 3c. uv.exe 兜底：本机已装的优先，网络下载次之
     $uvSource = Find-LocalUv
@@ -601,9 +629,19 @@ foreach ($name in @('.env.example', 'README.md', 'README.en.md', 'CHANGELOG.md',
 }
 
 # 版本标记（面板与更新脚本读取）
-$version = (& git describe --tags --always 2>$null)
+$versionFile = Join-Path $repoRoot 'VERSION'
+$version = if (Test-Path -LiteralPath $versionFile) {
+    (Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8).Trim()
+} else {
+    (& git describe --tags --always 2>$null)
+}
 if (-not $version) { $version = 'dev' }
 [System.IO.File]::WriteAllText((Join-Path $stageDir '.version'), $version, (New-Object System.Text.UTF8Encoding($false)))
+
+$provenancePython = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $provenancePython) { throw '写入安装包源码身份需要 Python 3。' }
+& $provenancePython.Source (Join-Path $repoRoot 'tools\windows_provenance.py') --root $repoRoot --stage $stageDir
+if ($LASTEXITCODE -ne 0) { throw 'Windows 安装包源码身份核验失败。' }
 
 # 将 git 版本转换为 Windows 可接受的四段数字版本：
 # v1.0.85-3-gabcdef → 1.0.85.3；无可解析版本时使用 0.0.0.0。
@@ -625,6 +663,24 @@ if ($runtimeOk) {
     $uvDir = Join-Path $stageDir '.tools\uv'
     New-Item -ItemType Directory $uvDir -Force | Out-Null
     Copy-Item $uvExeStaged (Join-Path $uvDir 'uv.exe') -Force
+}
+
+if ($PayloadOutput) {
+    $payloadTarget = [System.IO.Path]::GetFullPath($PayloadOutput).TrimEnd([char[]]@('\', '/'))
+    $expectedPayloadTarget = [System.IO.Path]::GetFullPath(
+        (Join-Path $repoRoot 'windows\desktop\payload')
+    ).TrimEnd([char[]]@('\', '/'))
+    if (-not [string]::Equals($payloadTarget, $expectedPayloadTarget,
+            [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ('Electron payload 只能写入受控构建目录：' + $expectedPayloadTarget)
+    }
+    if (Test-Path -LiteralPath $payloadTarget) {
+        Remove-Item -LiteralPath $payloadTarget -Recurse -Force
+    }
+    Copy-Tree $stageDir $payloadTarget
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Step ('Electron 运行时 payload 已生成：' + $payloadTarget)
+    return
 }
 
 # ── 5. 压缩 payload ─────────────────────────────────────────

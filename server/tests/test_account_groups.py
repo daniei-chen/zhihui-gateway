@@ -447,6 +447,38 @@ class UpstreamGroupFieldsTest(unittest.TestCase):
         cleared = upstreamsvc.update_upstream(up['id'], {'auth_dir': ''})
         self.assertEqual(cleared['auth_dir'], '')
 
+    def test_shared_engine_cannot_claim_a_different_account_directory(self) -> None:
+        first_dir = str(Path(self._tmp.name) / 'first')
+        second_dir = str(Path(self._tmp.name) / 'second')
+        first = upstreamsvc.create_upstream('first', 'http://same.example', auth_dir=first_dir)
+        with self.assertRaises(ValueError):
+            upstreamsvc.create_upstream('conflict', 'http://same.example/', auth_dir=second_dir)
+        second = upstreamsvc.create_upstream('second', 'http://other.example', auth_dir=second_dir)
+        with self.assertRaises(ValueError):
+            upstreamsvc.update_upstream(second['id'], {'base_url': 'http://same.example'})
+        self.assertEqual(upstreamsvc.get_upstream(second['id'])['base_url'], 'http://other.example')
+        from unittest import mock
+        with mock.patch.object(upstreamsvc, 'list_upstreams', side_effect=AssertionError('scan on inference')):
+            self.assertEqual(upstreamsvc.resolve_for_key({'upstream_id': first['id']})['id'], first['id'])
+
+    def test_conflicting_concurrent_creates_are_serialized(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        barrier = threading.Barrier(2)
+
+        def create(index):
+            barrier.wait(timeout=5)
+            try:
+                upstreamsvc.create_upstream(str(index), 'http://concurrent.example',
+                    auth_dir=str(Path(self._tmp.name) / str(index)))
+                return 'created'
+            except ValueError:
+                return 'rejected'
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(create, [1, 2]))
+        self.assertCountEqual(results, ['created', 'rejected'])
+
 
 if __name__ == '__main__':
     unittest.main()

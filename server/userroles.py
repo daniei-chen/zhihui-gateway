@@ -28,7 +28,7 @@ ACCOUNT_ROUTES = frozenset({
 # Page visibility is independent of write authority. Keep new/credential-export
 # endpoints closed until their response and side effects have been reviewed.
 PANEL_READ_ROUTES = frozenset({
-    '/api/accounts', '/api/status', '/api/models', '/api/model-catalog',
+    '/api/accounts', '/api/accounts/slow', '/api/status', '/api/models', '/api/model-catalog',
     '/api/accounts/credits-snapshot', '/api/accounts/credits-cached', '/api/accounts/refresh-plan',
     '/api/accounts/daily-plan', '/api/task-run', '/api/task-claim-schedule',
     '/api/checkin-logs', '/api/task-logs', '/api/logs', '/api/logs/outcomes',

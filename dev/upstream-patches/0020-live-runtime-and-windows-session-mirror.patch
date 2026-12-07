@@ -1,0 +1,1211 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -29,7 +29,7 @@
+ 	// 面板会给账号绑一条线路（auths/*.json 顶层 `proxy` 写的是**线路名**），这个名字
+ 	// 在这里解析成地址；线路名查不到时上游**明确报错、不静默直连**（静默直连等于
+ 	// 「以为隔离了其实没隔离」，见 upstream.TransportFor）。
+-	Proxies map[string]string `json:"proxies"`
++	Proxies map[string]ProxyRouteConfig `json:"proxies"`
+ 
+ 	// ReasoningAsContent 思考通道兜底（issue #135）：国际版 deepseek 思考模式下
+ 	// 答案只出现在 reasoning_content、content 恒空，只看 content 的客户端会看到
+@@ -153,18 +153,18 @@
+ 		// 连败降权（issue #114「累计错误率高/连续失败 N 次的账号移出候选池一段时间」）：
+ 		// ErrClient/传输层这类「不罚号」失败连续计数，达阈临时出池。与冷却/熔断
+ 		// 并存取更长者不叠加。默认 5 次 / 10m。
+-		DegradeThreshold   int     `json:"degrade_threshold"`    // 连败次数触发降权，默认 5
+-		DegradeCooldown    string  `json:"degrade_cooldown"`     // 降权时长（固定，非指数退避），默认 "10m"
+-		DegradeCooldownMax string  `json:"degrade_cooldown_max"` // 降权时长的上限钳制，默认 "2h"（仅当 cooldown 超该值才钳制）
++		DegradeThreshold   int    `json:"degrade_threshold"`    // 连败次数触发降权，默认 5
++		DegradeCooldown    string `json:"degrade_cooldown"`     // 降权时长（固定，非指数退避），默认 "10m"
++		DegradeCooldownMax string `json:"degrade_cooldown_max"` // 降权时长的上限钳制，默认 "2h"（仅当 cooldown 超该值才钳制）
+ 		// 慢速降权（本地定制，机制见 pool/slowdegrade.go）：流式成功请求的 TTFB
+ 		// 连续越「绝对下限 + 3× 池内中位数」双门槛的账号临时出池——治理「慢而 200」
+ 		// 的上游排队慢号（连败/熔断都只数失败，永远惩罚不到它们）。默认开启。
+-		SlowDegrade        *bool   `json:"slow_degrade"`         // 显式 false 关停；缺省 true
+-		SlowTTFB           string  `json:"slow_ttfb"`            // 绝对下限（相对门槛固定 3×中位数），默认 "45s"
+-		SlowStreak         int     `json:"slow_streak"`          // 连续慢样本触发阈值，默认 3
+-		SlowCooldown       string  `json:"slow_cooldown"`        // 降权时长（固定），默认 "30m"
+-		IdleWeightPerHour  float64 `json:"idle_weight_per_hour"` // 闲置补偿：每小时未用 +0.5 权重
+-		IdleWeightMax      float64 `json:"idle_weight_max"`      // 闲置补偿封顶，默认 5.0
++		SlowDegrade       *bool   `json:"slow_degrade"`         // 显式 false 关停；缺省 true
++		SlowTTFB          string  `json:"slow_ttfb"`            // 绝对下限（相对门槛固定 3×中位数），默认 "45s"
++		SlowStreak        int     `json:"slow_streak"`          // 连续慢样本触发阈值，默认 3
++		SlowCooldown      string  `json:"slow_cooldown"`        // 降权时长（固定），默认 "30m"
++		IdleWeightPerHour float64 `json:"idle_weight_per_hour"` // 闲置补偿：每小时未用 +0.5 权重
++		IdleWeightMax     float64 `json:"idle_weight_max"`      // 闲置补偿封顶，默认 5.0
+ 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到查余额时，到期时间在此窗口内
+ 		// 的积分被标记为"快过期"，选号优先消耗（issue:积分过期）。空/0 = 禁用分桶。
+ 		ExpiringSoon string `json:"expiring_soon"`
+@@ -206,6 +206,46 @@
+ 	CostExploreIntervalDur time.Duration `json:"-"`
+ 	// SkipExhaustedOn 解析后的"额度耗尽跳过"开关（normalize 落值；本地定制）。
+ 	SkipExhaustedOn bool `json:"-"`
++}
++
++// ProxyRouteConfig accepts the legacy string form and the weighted object form
++// written by the Manager. Weight is used by Manager-side account assignment.
++type ProxyRouteConfig struct {
++	URL     string `json:"url"`
++	Weight  int    `json:"weight,omitempty"`
++	Enabled bool   `json:"enabled"`
++}
++
++func (p *ProxyRouteConfig) UnmarshalJSON(data []byte) error {
++	var legacy string
++	if len(data) > 0 && data[0] == '"' {
++		if err := json.Unmarshal(data, &legacy); err != nil {
++			return err
++		}
++		p.URL = legacy
++		p.Weight = 100
++		p.Enabled = true
++		return nil
++	}
++
++	var object struct {
++		URL     string `json:"url"`
++		Weight  *int   `json:"weight"`
++		Enabled *bool  `json:"enabled"`
++	}
++	if err := json.Unmarshal(data, &object); err != nil {
++		return err
++	}
++	if object.URL == "" {
++		return fmt.Errorf("proxy object requires a non-empty url")
++	}
++	p.URL = object.URL
++	p.Weight = 100
++	if object.Weight != nil {
++		p.Weight = *object.Weight
++	}
++	p.Enabled = object.Enabled == nil || *object.Enabled
++	return nil
+ }
+ 
+ // Default 默认配置。
+@@ -313,7 +353,7 @@
+ 		c.ReasoningAsContent = &on
+ 	}
+ 	if v := strings.TrimSpace(os.Getenv("WB2A_PROXIES")); v != "" {
+-		var table map[string]string
++		var table map[string]ProxyRouteConfig
+ 		if err := json.Unmarshal([]byte(v), &table); err == nil {
+ 			c.Proxies = table
+ 		}
+@@ -408,10 +448,10 @@
+ 		c.ReasoningAsContent = &on
+ 	}
+ 	if len(c.Proxies) > 0 {
+-		clean := make(map[string]string, len(c.Proxies))
+-		for name, addr := range c.Proxies {
++		clean := make(map[string]ProxyRouteConfig, len(c.Proxies))
++		for name, route := range c.Proxies {
+ 			n := strings.TrimSpace(name)
+-			v := strings.TrimSpace(addr)
++			v := strings.TrimSpace(route.URL)
+ 			if n == "" || v == "" {
+ 				continue
+ 			}
+@@ -427,7 +467,11 @@
+ 			if u.Host == "" {
+ 				return fmt.Errorf("proxies[%s]: 地址缺少主机名（%q）", n, v)
+ 			}
+-			clean[n] = v
++			if route.Weight < 1 || route.Weight > 1000 {
++				return fmt.Errorf("proxies[%s].weight 必须在 1~1000 之间", n)
++			}
++			route.URL = v
++			clean[n] = route
+ 		}
+ 		c.Proxies = clean
+ 	}
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -32,6 +32,7 @@
+ 	return filepath.Join(filepath.Dir(stateFile), "model.json")
+ }
+ 
++
+ func main() {
+ 	cfgPath := flag.String("config", "config.json", "path to config json")
+ 	flag.Parse()
+@@ -47,6 +48,13 @@
+ 			log.Fatalf("load config: %v", err)
+ 		}
+ 	}
++	overridePath := runtimeOverridePath(cfg.StateFile)
++	if seconds, configured, overrideErr := loadRuntimeFirstByteOverride(overridePath); overrideErr != nil {
++		log.Printf("WARN: runtime first-byte override ignored: %v", overrideErr)
++	} else if configured {
++		cfg.Upstream.HeaderTimeoutSeconds = seconds
++		cfg.Upstream.AttemptTimeoutSeconds = seconds + 60
++	}
+ 
+ 	auths, err := auth.LoadDir(cfg.AuthDir)
+ 	if err != nil {
+@@ -92,7 +100,7 @@
+ 	p.SetMaxInFlightGlobal(cfg.Pool.MaxInFlightGlobal) // global 域在途分档（WAF 403 修复 P1-1，默认 2）
+ 	p.SetSoftRateMax(cfg.SoftRateMaxDur)               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+ 	// 账号级出口线路（issue #210）：面板绑在线路名上，这里把名字解析成地址。
+-	upstream.ConfigureProxies(cfg.Proxies)
++	upstream.ConfigureProxyRoutes(configureProxyRoutes(cfg.Proxies))
+ 	// 思考通道兜底（issue #135）：默认开启；显式关掉时打一行日志，免得"为什么
+ 	// 只看 content 的客户端又空了"变成悬案。
+ 	upstream.ConfigureReasoningFallback(cfg.ReasoningAsContent == nil || *cfg.ReasoningAsContent)
+@@ -148,15 +156,13 @@
+ 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
+ 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
+ 	// 聊天 SSE 首字节前（响应头）上限：cfg 已 normalize（缺省回落 timeout_seconds）。
+-	up.HeaderTimeout = time.Duration(cfg.Upstream.HeaderTimeoutSeconds) * time.Second
+-	if tr, ok := up.ChatHTTP.Transport.(*http.Transport); ok {
+-		tr.ResponseHeaderTimeout = up.HeaderTimeout
+-	}
++	up.SetTimeouts(time.Duration(cfg.Upstream.HeaderTimeoutSeconds)*time.Second,
++		time.Duration(cfg.Upstream.AttemptTimeoutSeconds)*time.Second)
+ 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
+ 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
+ 	// 聊天单次尝试看门狗（attempt_timeout_seconds，默认 60，本地定制）：上游
+ 	// 「收下连接不读不回」时在预算内切断尝试走轮换，不再吃满外层网关总预算。
+-	up.AttemptTimeout = time.Duration(cfg.Upstream.AttemptTimeoutSeconds) * time.Second
++
+ 	up.SanitizeFingerprints = cfg.Features.SanitizeBlacklistFingerprints
+ 	// 出站 UA（A 段）：非空才做显式覆盖，空 = 默认 WorkBuddy 三段式
+ 	// `WorkBuddy/<client_version> WorkBuddy/<client_version> CLI/<cli_version>`。
+@@ -256,6 +262,7 @@
+ 
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ 	defer stop()
++	watchRuntimeConfig(ctx, *cfgPath, cfg, up)
+ 	go sch.Run(ctx)
+ 
+ 	srv := &http.Server{
+diff --git a/cmd/server/runtime.go b/cmd/server/runtime.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/server/runtime.go
+@@ -0,0 +1,148 @@
++// runtime.go reloads the mutable route table and Manager waiting budget.
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"log"
++	"os"
++	"path/filepath"
++	"time"
++
++	"workbuddy2api/internal/upstream"
++)
++
++type managerRuntimeOverrides struct {
++	FirstByteTimeoutSeconds *int `json:"first_byte_timeout_seconds"`
++}
++
++type configFileMarker struct {
++	exists bool
++	size   int64
++	mtime  int64
++}
++
++func markerFor(path string) configFileMarker {
++	info, err := os.Stat(path)
++	if err != nil {
++		return configFileMarker{}
++	}
++	return configFileMarker{exists: true, size: info.Size(), mtime: info.ModTime().UnixNano()}
++}
++
++func runtimeOverridePath(stateFile string) string {
++	if stateFile == "" {
++		return ""
++	}
++	// Relative state paths, like Pool's state file, are relative to the engine's
++	// working directory. The config file may live in a separate directory.
++	return filepath.Join(filepath.Dir(stateFile), "zhihui-runtime.json")
++}
++
++func loadRuntimeFirstByteOverride(path string) (int, bool, error) {
++	if path == "" {
++		return 0, false, nil
++	}
++	raw, err := os.ReadFile(path)
++	if os.IsNotExist(err) {
++		return 0, false, nil
++	}
++	if err != nil {
++		return 0, false, err
++	}
++	var override managerRuntimeOverrides
++	if err := json.Unmarshal(raw, &override); err != nil {
++		return 0, false, err
++	}
++	if override.FirstByteTimeoutSeconds == nil {
++		return 0, false, nil
++	}
++	seconds := *override.FirstByteTimeoutSeconds
++	if seconds < 30 || seconds > 600 {
++		return 0, false, fmt.Errorf("first-byte timeout must be 30..600 seconds")
++	}
++	return seconds, true, nil
++}
++
++func configureProxyRoutes(entries map[string]ProxyRouteConfig) map[string]upstream.ProxyRoute {
++	routes := make(map[string]upstream.ProxyRoute, len(entries))
++	for name, entry := range entries {
++		routes[name] = upstream.ProxyRoute{URL: entry.URL, Enabled: entry.Enabled}
++	}
++	return routes
++}
++
++func applyRuntimeSettings(cfg *Config, overridePath string, client *upstream.Client) error {
++	seconds, configured, err := loadRuntimeFirstByteOverride(overridePath)
++	if err != nil {
++		return err
++	}
++	if configured {
++		cfg.Upstream.HeaderTimeoutSeconds = seconds
++		// The attempt watchdog includes connection and request-body upload time.
++		// Leave a bounded upload allowance while the response-header timeout
++		// remains the precise first-byte limit.
++		cfg.Upstream.AttemptTimeoutSeconds = seconds + 60
++	}
++	upstream.ConfigureProxyRoutes(configureProxyRoutes(cfg.Proxies))
++	client.SetTimeouts(time.Duration(cfg.Upstream.HeaderTimeoutSeconds)*time.Second,
++		time.Duration(cfg.Upstream.AttemptTimeoutSeconds)*time.Second)
++	return nil
++}
++
++func watchRuntimeConfig(ctx context.Context, configPath string, initial *Config, client *upstream.Client) <-chan struct{} {
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		ticker := time.NewTicker(500 * time.Millisecond)
++		defer ticker.Stop()
++		overridePath := runtimeOverridePath(initial.StateFile)
++		configRequired := markerFor(configPath).exists
++		// Always recheck after startup. A setting may have changed between the
++		// initial load and the launch of this watcher.
++		lastConfig := configFileMarker{}
++		lastOverride := configFileMarker{}
++		initialized := false
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case <-ticker.C:
++			}
++			configMarker := markerFor(configPath)
++			overrideMarker := markerFor(overridePath)
++			if initialized && configMarker == lastConfig && overrideMarker == lastOverride {
++				continue
++			}
++			lastConfig, lastOverride, initialized = configMarker, overrideMarker, true
++			if configRequired && !configMarker.exists {
++				log.Printf("WARN: live config is missing; keeping previous settings")
++				continue
++			}
++			loadPath := configPath
++			if !configMarker.exists {
++				loadPath = ""
++			}
++			next, err := Load(loadPath)
++			if err != nil {
++				log.Printf("WARN: live config reload rejected; keeping previous settings")
++				continue
++			}
++			nextOverridePath := runtimeOverridePath(next.StateFile)
++			// Watch the new sidecar even when it currently contains invalid data.
++			// Repairing that file must be enough to retry the pending configuration.
++			overridePath = nextOverridePath
++			lastOverride = markerFor(overridePath)
++			if err := applyRuntimeSettings(next, nextOverridePath, client); err != nil {
++				log.Printf("WARN: live runtime settings reload rejected; keeping previous settings")
++				continue
++			}
++			configRequired = configRequired || configMarker.exists
++			lastOverride = markerFor(overridePath)
++			log.Printf("live runtime settings applied: %d proxy route(s), header_timeout=%ds, attempt_timeout=%ds",
++				len(next.Proxies), next.Upstream.HeaderTimeoutSeconds, next.Upstream.AttemptTimeoutSeconds)
++		}
++	}()
++	return done
++}
+diff --git a/cmd/server/runtime_test.go b/cmd/server/runtime_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/server/runtime_test.go
+@@ -0,0 +1,151 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/upstream"
++)
++
++func writeRuntimeFixture(t *testing.T, path string, value any) {
++	t.Helper()
++	raw, err := json.Marshal(value)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func waitRuntimeFixture(t *testing.T, condition func() bool) {
++	t.Helper()
++	deadline := time.Now().Add(4 * time.Second)
++	for time.Now().Before(deadline) {
++		if condition() {
++			return
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	t.Fatal("runtime change did not become effective")
++}
++
++func TestProxyConfigAcceptsBothManagerAndLegacyFormats(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "config.json")
++	writeRuntimeFixture(t, path, map[string]any{"proxies": map[string]any{
++		"legacy":    "http://127.0.0.1:8888",
++		"weighted":  map[string]any{"url": "socks5://127.0.0.1:9999", "weight": 12, "enabled": false},
++		"defaulted": map[string]any{"url": "https://127.0.0.1:7777"},
++	}})
++	cfg, err := Load(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !cfg.Proxies["legacy"].Enabled || cfg.Proxies["legacy"].Weight != 100 ||
++		cfg.Proxies["weighted"].Enabled || cfg.Proxies["weighted"].Weight != 12 ||
++		!cfg.Proxies["defaulted"].Enabled {
++		t.Fatal("proxy format compatibility or defaults changed")
++	}
++	t.Setenv("WB2A_PROXIES", `{"environment":{"url":"http://localhost:8899","enabled":false}}`)
++	cfg, err = Load(path)
++	if err != nil || cfg.Proxies["environment"].Enabled {
++		t.Fatalf("environment object config not accepted: %v", err)
++	}
++}
++
++func TestRuntimeOverridesValidateAndClearToDeploymentBudget(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "zhihui-runtime.json")
++	client := upstream.New()
++	t.Cleanup(func() { client.SetTimeouts(60*time.Second, 60*time.Second) })
++	for _, raw := range []string{`{"first_byte_timeout_seconds":29}`,
++		`{"first_byte_timeout_seconds":601}`, `{"first_byte_timeout_seconds":true}`, `invalid`} {
++		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if err := applyRuntimeSettings(Default(), path, client); err == nil {
++			t.Fatalf("invalid override accepted: %s", raw)
++		}
++	}
++	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		time.Sleep(1200 * time.Millisecond)
++		w.WriteHeader(200)
++	}))
++	defer provider.Close()
++	for _, seconds := range []any{30, nil} {
++		writeRuntimeFixture(t, path, map[string]any{"first_byte_timeout_seconds": seconds})
++		cfg := Default()
++		cfg.Upstream.HeaderTimeoutSeconds = 1
++		cfg.Upstream.AttemptTimeoutSeconds = 1
++		if err := applyRuntimeSettings(cfg, path, client); err != nil {
++			t.Fatal(err)
++		}
++		response, err := client.ChatHTTP.Get(provider.URL)
++		if response != nil {
++			response.Body.Close()
++		}
++		if seconds == nil && err == nil {
++			t.Fatal("clearing the override failed to restore deployment enforcement")
++		}
++		if seconds != nil && err != nil {
++			t.Fatalf("saved waiting budget did not reach the actual transport: %v", err)
++		}
++	}
++}
++
++func TestRuntimeWatcherReloadsRoutesAndRecoversChangedSidecar(t *testing.T) {
++	root := t.TempDir()
++	configPath := filepath.Join(root, "config.json")
++	statePath := filepath.Join(root, "state.json")
++	writeRuntimeFixture(t, configPath, map[string]any{"state_file": statePath})
++	cfg, err := Load(configPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := upstream.New()
++	ctx, cancel := context.WithCancel(context.Background())
++	done := watchRuntimeConfig(ctx, configPath, cfg, client)
++	defer func() {
++		cancel()
++		<-done
++		upstream.ConfigureProxies(nil)
++		client.SetTimeouts(60*time.Second, 60*time.Second)
++	}()
++	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		io.WriteString(w, "updated proxy")
++	}))
++	defer proxy.Close()
++	nextRoot := filepath.Join(root, "next")
++	if err := os.Mkdir(nextRoot, 0700); err != nil {
++		t.Fatal(err)
++	}
++	sidecar := filepath.Join(nextRoot, "zhihui-runtime.json")
++	writeRuntimeFixture(t, sidecar, map[string]any{"first_byte_timeout_seconds": 1})
++	configuration := map[string]any{"state_file": filepath.Join(nextRoot, "state.json"),
++		"proxies": map[string]any{"changed": map[string]any{"url": proxy.URL, "enabled": true}}}
++	writeRuntimeFixture(t, configPath, configuration)
++	// Allow the watcher to reject the new state path once, then repair only its
++	// sidecar. No second config write should be necessary.
++	time.Sleep(700 * time.Millisecond)
++	writeRuntimeFixture(t, sidecar, map[string]any{"first_byte_timeout_seconds": 90})
++	waitRuntimeFixture(t, func() bool { _, err := upstream.TransportFor("changed"); return err == nil })
++	transport, _ := upstream.TransportFor("changed")
++	response, err := (&http.Client{Transport: transport, Timeout: time.Second}).Get("http://provider.invalid")
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw, _ := io.ReadAll(response.Body)
++	response.Body.Close()
++	if string(raw) != "updated proxy" {
++		t.Fatal("new requests did not reach the changed proxy")
++	}
++	configuration["proxies"] = map[string]any{"changed": map[string]any{"url": proxy.URL, "enabled": false}}
++	writeRuntimeFixture(t, configPath, configuration)
++	waitRuntimeFixture(t, func() bool { _, err := upstream.TransportFor("changed"); return err != nil })
++}
+diff --git a/internal/redisstore/closure_load_test.go b/internal/redisstore/closure_load_test.go
+--- a/internal/redisstore/closure_load_test.go
++++ b/internal/redisstore/closure_load_test.go
+@@ -1,5 +1,5 @@
+ package redisstore
+-import("fmt";"path/filepath";"testing";"time";"os")
++import("fmt";"path/filepath";"testing";"time";"os";"runtime")
+ func TestFileBindsMaximumMirrorLoad(t *testing.T) {
+  path:=filepath.Join(t.TempDir(),"binds.json")
+  f,e:=NewFileBinds(path,nil);if e!=nil{t.Fatal(e)}
+@@ -11,7 +11,7 @@
+  if len(f.LoadBinds())!=20000{t.Fatal("mirror lost entries")}
+  restored,e:=NewFileBinds(path,nil);if e!=nil{t.Fatal(e)}
+  if len(restored.LoadExpiringBinds())!=20000{t.Fatal("maximum mirror failed recovery")}
+- info,e:=os.Stat(path);if e!=nil || info.Size()>16*1024*1024 || info.Mode().Perm()!=0600 {t.Fatal("unsafe or oversized mirror",e)}
++ info,e:=os.Stat(path);if e!=nil || info.Size()>16*1024*1024 || (runtime.GOOS!="windows" && info.Mode().Perm()!=0600) {t.Fatal("unsafe or oversized mirror",e)}
+  t.Logf("maximum mirror: 20k entries, 100 atomic fsync writes: %s, average=%s, bytes=%d",duration,duration/100,info.Size())
+  // A very broad tripwire avoids environment-specific latency claims. The exact
+  // measured latency is retained as evidence and must be judged against a workload.
+diff --git a/internal/redisstore/filebinds.go b/internal/redisstore/filebinds.go
+--- a/internal/redisstore/filebinds.go
++++ b/internal/redisstore/filebinds.go
+@@ -49,9 +49,7 @@
+  if err=tmp.Chmod(0600);err==nil{_,err=tmp.Write(raw)}
+  if err==nil{err=tmp.Sync()}
+  closeErr:=tmp.Close();if err==nil{err=closeErr};if err!=nil{return err}
+- if err=os.Rename(name,f.path);err!=nil{return err}
+- dir,err:=os.Open(filepath.Dir(f.path));if err==nil{err=dir.Sync();dir.Close()}
+- return err
++ return commitMirror(name,f.path)
+ }
+ func (f *FileBinds) SetBind(key,uid string,ttl time.Duration){
+  f.mu.Lock()
+diff --git a/internal/redisstore/filebinds_test.go b/internal/redisstore/filebinds_test.go
+--- a/internal/redisstore/filebinds_test.go
++++ b/internal/redisstore/filebinds_test.go
+@@ -1,5 +1,5 @@
+ package redisstore
+-import("os";"path/filepath";"testing";"time")
++import("os";"path/filepath";"runtime";"testing";"time")
+ func TestFileBindsRestartAndTTL(t *testing.T){
+  path:=filepath.Join(t.TempDir(),"binds.json")
+  f,e:=NewFileBinds(path,nil);if e!=nil{t.Fatal(e)}
+@@ -7,7 +7,8 @@
+  f.SetBind("expired","a2",-time.Second)
+  restored,e:=NewFileBinds(path,nil);if e!=nil{t.Fatal(e)}
+  binds:=restored.LoadBinds();if binds["ns2:fixture"]!="a1"||binds["expired"]!=""{t.Fatal(binds)}
+- info,e:=os.Stat(path);if e!=nil||info.Mode().Perm()!=0600{t.Fatal(info,e)}
++ // Windows uses inherited directory ACLs rather than Unix permission bits.
++ info,e:=os.Stat(path);if e!=nil||(runtime.GOOS!="windows" && info.Mode().Perm()!=0600){t.Fatal(info,e)}
+  restored.DelBind("ns2:fixture")
+  last,e:=NewFileBinds(path,nil);if e!=nil||len(last.LoadBinds())!=0{t.Fatal(e)}
+ }
+diff --git a/internal/redisstore/mirror_unix.go b/internal/redisstore/mirror_unix.go
+new file mode 100644
+--- /dev/null
++++ b/internal/redisstore/mirror_unix.go
+@@ -0,0 +1,20 @@
++//go:build !windows
++
++package redisstore
++
++import (
++	"os"
++	"path/filepath"
++)
++
++func commitMirror(source, target string) error {
++	if err := os.Rename(source, target); err != nil {
++		return err
++	}
++	directory, err := os.Open(filepath.Dir(target))
++	if err != nil {
++		return err
++	}
++	defer directory.Close()
++	return directory.Sync()
++}
+diff --git a/internal/redisstore/mirror_windows.go b/internal/redisstore/mirror_windows.go
+new file mode 100644
+--- /dev/null
++++ b/internal/redisstore/mirror_windows.go
+@@ -0,0 +1,30 @@
++package redisstore
++
++import (
++	"os"
++	"syscall"
++	"unsafe"
++)
++
++var moveFileEx = syscall.NewLazyDLL("kernel32.dll").NewProc("MoveFileExW")
++
++func commitMirror(source, target string) error {
++	from, err := syscall.UTF16PtrFromString(source)
++	if err != nil {
++		return err
++	}
++	to, err := syscall.UTF16PtrFromString(target)
++	if err != nil {
++		return err
++	}
++	// The temporary file has already been flushed. Windows cannot fsync a
++	// directory through os.File, so commit the replacement with WRITE_THROUGH.
++	const replaceExisting = 0x1
++	const writeThrough = 0x8
++	ok, _, callErr := moveFileEx.Call(uintptr(unsafe.Pointer(from)),
++		uintptr(unsafe.Pointer(to)), replaceExisting|writeThrough)
++	if ok == 0 {
++		return &os.LinkError{Op: "MoveFileExW", Old: source, New: target, Err: callErr}
++	}
++	return nil
++}
+diff --git a/internal/upstream/attempt_timeout_test.go b/internal/upstream/attempt_timeout_test.go
+--- a/internal/upstream/attempt_timeout_test.go
++++ b/internal/upstream/attempt_timeout_test.go
+@@ -28,7 +28,7 @@
+ 
+ 	c := New()
+ 	c.ChatBaseCN = srv.URL
+-	c.AttemptTimeout = 150 * time.Millisecond
++	c.SetAttemptTimeout(150 * time.Millisecond)
+ 
+ 	start := time.Now()
+ 	_, _, _, err := c.ChatStream(&auth.Auth{AccessToken: "at", UID: "u1"}, []byte(`{}`), "", ChatMeta{})
+@@ -59,7 +59,7 @@
+ 
+ 	c := New()
+ 	c.ChatBaseCN = srv.URL
+-	c.AttemptTimeout = 80 * time.Millisecond
++	c.SetAttemptTimeout(80 * time.Millisecond)
+ 	c.IdleTimeout = 5 * time.Second
+ 
+ 	rc, status, _, err := c.ChatStream(&auth.Auth{AccessToken: "at", UID: "u1"}, []byte(`{}`), "", ChatMeta{})
+@@ -97,7 +97,7 @@
+ 
+ 	c := New()
+ 	c.ChatBaseCN = srv.URL
+-	c.AttemptTimeout = 30 * time.Second // 看门狗远未到点
++	c.SetAttemptTimeout(30 * time.Second) // 看门狗远未到点
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	go func() {
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -14,6 +14,7 @@
+ 	"regexp"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"workbuddy2api/internal/auth"
+@@ -774,11 +775,10 @@
+ 
+ 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
+ 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
+-	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
++	// 与 HTTP 共用稳定的动态传输包装器，底层连接池可安全换代。
+ 	ChatHTTP *http.Client
+ 
+-	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
+-	HeaderTimeout time.Duration
++	sharedTransport *managedTransport
+ 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
+ 	IdleTimeout time.Duration
+ 	// AttemptTimeout 单次上游尝试的看门狗上限（connect+TLS+写请求+等响应头）。
+@@ -789,8 +789,8 @@
+ 	// Stop 解除，流式阶段零影响（仍由 IdleTimeout/外层 ctx 管）；到点未到头 →
+ 	// cancel 本次尝试，handler 走传输层错误轮转换号。默认 60s（与 responseHeader
+ 	// Timeout 安全网同值；48h 实测成功请求 TTFB>60s 仅 2.1%，且被切的尝试是轮换
+-	// 重试而非直接失败）。<=0 = 禁用。main 从 config upstream.attempt_timeout_seconds 注入。
+-	AttemptTimeout time.Duration
++	// 重试而非直接失败）。原子存储让配置文件热更新不与在途请求发生数据竞争。
++	attemptTimeoutNanos atomic.Int64
+ 
+ 	// effortsMu/efforts 缓存各模型 supportedEfforts（FetchModels 刷新），供请求体 effort 降级。
+ 	// 键按 realm 分层（map[realm]map[model][]efforts）：CN 探测结果不得被 global 同模型名
+@@ -867,15 +867,40 @@
+ // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：禁 h2 /
+ // TLS 握手超时 / 短 keepalive 探测，参数见 transport.go）。
+ func New() *Client {
+-	tr := newTransport()
+-	return &Client{
+-		HTTP:                 &http.Client{Timeout: 120 * time.Second, Transport: tr},
+-		ChatHTTP:             &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+-		AttemptTimeout:       60 * time.Second,                        // 尝试看门狗默认 60s（main 按 config 覆盖）
++	transport, err := newManagedTransport("", responseHeaderTimeout)
++	if err != nil {
++		panic(err)
++	}
++	c := &Client{
++		HTTP:                 &http.Client{Timeout: 120 * time.Second, Transport: transport},
++		ChatHTTP:             &http.Client{Timeout: 0, Transport: transport}, // SSE 无总时长
++		sharedTransport:      transport,
+ 		SanitizeFingerprints: true,
+ 		ChatBaseCN:           "https://copilot.tencent.com",
+ 		BillingBaseCN:        "https://www.codebuddy.cn",
+ 	}
++	c.SetAttemptTimeout(60 * time.Second)
++	return c
++}
++
++// SetTimeouts updates first-byte enforcement for new requests. Existing streams
++// retain their current transport and deadline until they finish.
++func (c *Client) SetTimeouts(header, attempt time.Duration) {
++	if header > 0 && c.sharedTransport != nil {
++		c.sharedTransport.setHeaderTimeout(header)
++	}
++	if header > 0 {
++		SetProxyHeaderTimeout(header)
++	}
++	c.SetAttemptTimeout(attempt)
++}
++
++func (c *Client) SetAttemptTimeout(timeout time.Duration) {
++	c.attemptTimeoutNanos.Store(int64(timeout))
++}
++
++func (c *Client) attemptTimeout() time.Duration {
++	return time.Duration(c.attemptTimeoutNanos.Load())
+ }
+ 
+ // chatHTTP 返回聊天专用 client；未设置（如测试只注入 HTTP）时回落 HTTP。
+@@ -1302,9 +1327,10 @@
+ 		// 切掉，让 MaxRotate 真正轮换得动（此前写请求阶段无任何超时，单次尝试
+ 		// 可挂满外层 120s，轮换名存实亡）。timer 与 Do 同生命周期：成功分支
+ 		// Stop() 解除（流式阶段零影响，仍由 IdleTimeout/外层 ctx 管）。
++		attemptTimeout := c.attemptTimeout()
+ 		var watchdog *time.Timer
+-		if c.AttemptTimeout > 0 {
+-			watchdog = time.AfterFunc(c.AttemptTimeout, cancel)
++		if attemptTimeout > 0 {
++			watchdog = time.AfterFunc(attemptTimeout, cancel)
+ 		}
+ 		req = req.WithContext(reqCtx)
+ 		resp, err := chatClient.Do(req)
+@@ -1315,7 +1341,7 @@
+ 			// 单独记 WARN 供运维区分「上游晾着不回」与「外层先撤」。
+ 			if fired && ctx.Err() == nil {
+ 				log.Printf("WARN: [upstream] chat_stream acct=%s: attempt timeout after %s (no response headers, rotating)",
+-					logfmt.Label(a.UID, a.Nickname), c.AttemptTimeout)
++					logfmt.Label(a.UID, a.Nickname), attemptTimeout)
+ 			} else {
+ 				log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
+ 			}
+@@ -1331,8 +1357,8 @@
+ 			resp.Body.Close()
+ 			cancel()
+ 			log.Printf("WARN: [upstream] chat_stream acct=%s: attempt watchdog raced headers after %s (rotating)",
+-				logfmt.Label(a.UID, a.Nickname), c.AttemptTimeout)
+-			return nil, 0, nil, fmt.Errorf("attempt timeout after %s (watchdog raced response headers)", c.AttemptTimeout)
++				logfmt.Label(a.UID, a.Nickname), attemptTimeout)
++			return nil, 0, nil, fmt.Errorf("attempt timeout after %s (watchdog raced response headers)", attemptTimeout)
+ 		}
+ 		if resp.StatusCode >= 400 {
+ 			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
+--- a/internal/upstream/client_test.go
++++ b/internal/upstream/client_test.go
+@@ -804,12 +804,13 @@
+ 	if c.ChatHTTP.Transport != c.HTTP.Transport {
+ 		t.Errorf("ChatHTTP and HTTP must share the same *http.Transport")
+ 	}
+-	htr, ok := c.ChatHTTP.Transport.(*http.Transport)
++	managed, ok := c.ChatHTTP.Transport.(*managedTransport)
+ 	if !ok {
+ 		t.Fatalf("Transport type=%T", c.ChatHTTP.Transport)
+ 	}
+ 	// 连接层加固后 New() 的缺省 ResponseHeaderTimeout=60s（详断言见
+ 	// TestNewTransportHardening；SSE 长流不受影响——该超时只计首包前）。
++	htr := managed.transport
+ 	if htr.ResponseHeaderTimeout != 60*time.Second {
+ 		t.Errorf("ResponseHeaderTimeout=%v want 60s", htr.ResponseHeaderTimeout)
+ 	}
+@@ -820,10 +821,11 @@
+ // 挂在 New() 的成品 Transport 上（而非 newTransport() 裸返回）——同一对象同时被
+ // HTTP 与 ChatHTTP 持有，任何字段断言都直接对应生产出站行为。
+ func TestNewTransportHardening(t *testing.T) {
+-	tr, ok := New().ChatHTTP.Transport.(*http.Transport)
++	managed, ok := New().ChatHTTP.Transport.(*managedTransport)
+ 	if !ok {
+ 		t.Fatalf("Transport type=%T", New().ChatHTTP.Transport)
+ 	}
++	tr := managed.transport
+ 	// 1. 真正禁 h2：TLSNextProto 必须是「非 nil 且不含 h2」的空映射。
+ 	//    nil = 标准库注入默认 h2 映射（ForceAttemptHTTP2 陷阱，见 transport.go）。
+ 	if tr.TLSNextProto == nil {
+diff --git a/internal/upstream/direct_route_test.go b/internal/upstream/direct_route_test.go
+--- a/internal/upstream/direct_route_test.go
++++ b/internal/upstream/direct_route_test.go
+@@ -1,7 +1,6 @@
+ package upstream
+ 
+ import (
+-	"net/http"
+ 	"testing"
+ 
+ 	"workbuddy2api/internal/auth"
+@@ -20,7 +19,7 @@
+ 	if err != nil {
+ 		t.Fatalf("直连线路不应报错：%v", err)
+ 	}
+-	if tr.Proxy != nil {
++	if tr.transport.Proxy != nil {
+ 		t.Fatal("直连 Transport 的 Proxy 必须为 nil，否则会继续走环境代理")
+ 	}
+ 	again, _ := TransportFor(DirectRouteName)
+@@ -37,8 +36,8 @@
+ 	if err != nil {
+ 		t.Fatalf("clientFor 直连失败：%v", err)
+ 	}
+-	got, ok := client.Transport.(*http.Transport)
+-	if !ok || got.Proxy != nil {
++	got, ok := client.Transport.(*managedTransport)
++	if !ok || got.transport.Proxy != nil {
+ 		t.Fatalf("账号直连没有落到无代理 Transport：%#v", client.Transport)
+ 	}
+ }
+diff --git a/internal/upstream/live_transport_test.go b/internal/upstream/live_transport_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/upstream/live_transport_test.go
+@@ -0,0 +1,64 @@
++package upstream
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++	"time"
++)
++
++func TestProxyReloadAndTimeoutChangesPreserveActiveStream(t *testing.T) {
++	release := make(chan struct{})
++	var once sync.Once
++	unblock := func() { once.Do(func() { close(release) }) }
++	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		io.WriteString(w, "first\n")
++		w.(http.Flusher).Flush()
++		<-release
++		io.WriteString(w, "last\n")
++	}))
++	defer old.Close()
++	defer unblock()
++	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		io.WriteString(w, "new route")
++	}))
++	defer next.Close()
++	ConfigureProxies(map[string]string{"live": old.URL})
++	defer ConfigureProxies(nil)
++	defer SetProxyHeaderTimeout(responseHeaderTimeout)
++	transport, err := TransportFor("live")
++	if err != nil {
++		t.Fatal(err)
++	}
++	response, err := (&http.Client{Transport: transport}).Get("http://provider.invalid")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer response.Body.Close()
++	SetProxyHeaderTimeout(50 * time.Millisecond)
++	ConfigureProxies(map[string]string{"live": next.URL})
++	newTransport, err := TransportFor("live")
++	if err != nil {
++		t.Fatal(err)
++	}
++	updated, err := (&http.Client{Transport: newTransport, Timeout: time.Second}).Get("http://provider.invalid")
++	if err != nil {
++		t.Fatal(err)
++	}
++	body, _ := io.ReadAll(updated.Body)
++	updated.Body.Close()
++	if string(body) != "new route" {
++		t.Fatalf("route was not reloaded: %s", body)
++	}
++	ConfigureProxyRoutes(map[string]ProxyRoute{"live": {URL: next.URL, Enabled: false}})
++	if _, err := TransportFor("live"); err == nil {
++		t.Fatal("a paused route still accepted new requests")
++	}
++	unblock()
++	body, err = io.ReadAll(response.Body)
++	if err != nil || string(body) != "first\nlast\n" {
++		t.Fatalf("configuration change interrupted the existing stream: %q %v", body, err)
++	}
++}
+diff --git a/internal/upstream/proxy_route_test.go b/internal/upstream/proxy_route_test.go
+--- a/internal/upstream/proxy_route_test.go
++++ b/internal/upstream/proxy_route_test.go
+@@ -31,7 +31,7 @@
+ 	if err != nil {
+ 		t.Fatalf("route-a: %v", err)
+ 	}
+-	u, perr := a.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "api.example"}})
++	u, perr := a.transport.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "api.example"}})
+ 	if perr != nil || u == nil {
+ 		t.Fatalf("route-a 没配置代理：%v", perr)
+ 	}
+@@ -51,7 +51,7 @@
+ 	if b == a {
+ 		t.Error("不同线路拿到了同一个 Transport —— 连接池共用会让 A 的空闲连接给 B 用，出口串")
+ 	}
+-	if u2, _ := b.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "x"}}); u2 == nil || u2.Host != "b.example:8080" {
++	if u2, _ := b.transport.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "x"}}); u2 == nil || u2.Host != "b.example:8080" {
+ 		t.Errorf("route-b 的代理不对：%v", u2)
+ 	}
+ }
+@@ -104,11 +104,11 @@
+ 	if err != nil {
+ 		t.Fatalf("绑线路取 client 失败：%v", err)
+ 	}
+-	tr, ok := bound.Transport.(*http.Transport)
++	tr, ok := bound.Transport.(*managedTransport)
+ 	if !ok {
+ 		t.Fatalf("Transport 类型不对：%T", bound.Transport)
+ 	}
+-	u, _ := tr.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "api"}})
++	u, _ := tr.transport.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "api"}})
+ 	if u == nil || u.Host != "a.example:8080" {
+ 		t.Errorf("绑定的线路没生效：%v", u)
+ 	}
+diff --git a/internal/upstream/transport.go b/internal/upstream/transport.go
+--- a/internal/upstream/transport.go
++++ b/internal/upstream/transport.go
+@@ -103,52 +103,174 @@
+ //
+ // 账号文件里的 proxy 为空表示「默认出口」= 可能走进程级环境代理；要表达
+ // 「这个号绝不走代理」，需要显式写入 __direct__。保留名不能同时在 config.json
+-// 的 proxies 里使用（ConfigureProxies 会忽略它），避免语义歧义。
++// 的 proxies 里使用（ConfigureProxyRoutes 会忽略它），避免语义歧义。
+ const DirectRouteName = "__direct__"
+ 
+-var directTransport = sync.OnceValue(func() *http.Transport {
+-	tr := newTransport()
+-	// newTransport 默认跟随 HTTP(S)_PROXY；直连必须显式清空。空闲连接池与
+-	// 其它线路分开（每个 Transport 自带池），不会把代理连接复用给直连。
+-	tr.Proxy = nil
+-	return tr
++// ProxyRoute is the runtime subset of a Manager proxy entry. Weight stays in
++// the config parser because assignment is performed by the Manager.
++type ProxyRoute struct {
++	URL     string
++	Enabled bool
++}
++
++// managedTransport keeps the RoundTripper identity stable while allowing the
++// response-header timeout and proxy address to change for future requests.
++// Swapping transports only closes idle connections. Requests already using the
++// previous transport continue to completion.
++type managedTransport struct {
++	mu            sync.RWMutex
++	transport     *http.Transport
++	proxyURL      string
++	headerTimeout time.Duration
++}
++
++func newManagedTransport(proxyURL string, headerTimeout time.Duration) (*managedTransport, error) {
++	transport, err := buildTransport(proxyURL, headerTimeout)
++	if err != nil {
++		return nil, err
++	}
++	return &managedTransport{transport: transport, proxyURL: proxyURL,
++		headerTimeout: headerTimeout}, nil
++}
++
++func buildTransport(proxyURL string, headerTimeout time.Duration) (*http.Transport, error) {
++	transport := newTransport()
++	transport.ResponseHeaderTimeout = headerTimeout
++	if proxyURL == DirectRouteName {
++		transport.Proxy = nil
++		return transport, nil
++	}
++	if proxyURL != "" {
++		proxy, err := normalizeProxyURL(proxyURL)
++		if err != nil {
++			return nil, err
++		}
++		transport.Proxy = http.ProxyURL(proxy)
++	}
++	return transport, nil
++}
++
++func (t *managedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
++	t.mu.RLock()
++	transport := t.transport
++	t.mu.RUnlock()
++	return transport.RoundTrip(request)
++}
++
++func (t *managedTransport) setHeaderTimeout(timeout time.Duration) {
++	t.mu.Lock()
++	if t.headerTimeout == timeout {
++		t.mu.Unlock()
++		return
++	}
++	next, err := buildTransport(t.proxyURL, timeout)
++	if err != nil {
++		t.mu.Unlock()
++		return
++	}
++	previous := t.transport
++	t.transport = next
++	t.headerTimeout = timeout
++	t.mu.Unlock()
++	previous.CloseIdleConnections()
++}
++
++func (t *managedTransport) CloseIdleConnections() {
++	t.mu.RLock()
++	transport := t.transport
++	t.mu.RUnlock()
++	transport.CloseIdleConnections()
++}
++
++var directTransport = sync.OnceValue(func() *managedTransport {
++	transport, err := newManagedTransport(DirectRouteName, responseHeaderTimeout)
++	if err != nil {
++		panic(err)
++	}
++	return transport
++})
++
++var defaultTransport = sync.OnceValue(func() *managedTransport {
++	transport, err := newManagedTransport("", responseHeaderTimeout)
++	if err != nil {
++		panic(err)
++	}
++	return transport
+ })
+ 
+ // ── 账号级出口线路（issue #210）──────────────────────────────────────────
+ //
+-// 面板早就能给账号绑一条命名线路（`auths/*.json` 顶层的 `proxy` 字段），但上游
+-// 此前**完全不读**它：出站只有 `ProxyFromEnvironment`（进程级），于是所有账号共用
+-// 宿主出口 IP —— 界面上看起来已经隔离，实际没有。多号同 IP 正是平台最容易关联的
+-// 特征，所以这里按线路名构造并**分开缓存** Transport（连接池必须分开：共用一份会把
+-// A 线路的空闲连接复用给 B 线路，出口照样会串）。
+-//
+-// 线路表来自 `config.json` 的 `proxies` 段（线路名 → 代理地址）。线路名查不到时
+-// **明确报错、不静默直连** —— 静默直连会给出「以为隔离了其实没隔离」这个最坏结果。
++// 每条命名线路都有独立连接池，避免不同代理出口复用彼此的空闲连接。
+ var routes = struct {
+-	mu    sync.RWMutex
+-	table map[string]string
+-	cache map[string]*http.Transport
+-}{table: map[string]string{}, cache: map[string]*http.Transport{}}
+-
+-// ConfigureProxies 注入「线路名 → 代理地址」表（main 启动时调用一次；传 nil 清空）。
++	mu            sync.RWMutex
++	table         map[string]ProxyRoute
++	cache         map[string]*managedTransport
++	headerTimeout time.Duration
++}{table: map[string]ProxyRoute{}, cache: map[string]*managedTransport{},
++	headerTimeout: responseHeaderTimeout}
++
++// ConfigureProxies keeps the legacy public helper used by tests and older callers.
+ func ConfigureProxies(table map[string]string) {
++	entries := make(map[string]ProxyRoute, len(table))
++	for name, address := range table {
++		entries[name] = ProxyRoute{URL: address, Enabled: true}
++	}
++	ConfigureProxyRoutes(entries)
++}
++
++// ConfigureProxyRoutes replaces the active route table. Unchanged lines keep
++// their pools. Changed or removed lines stop reusing idle connections while
++// active streams on their old transport finish normally.
++func ConfigureProxyRoutes(table map[string]ProxyRoute) {
++	clean := make(map[string]ProxyRoute, len(table))
++	for name, route := range table {
++		name = strings.TrimSpace(name)
++		route.URL = strings.TrimSpace(route.URL)
++		if name != "" && name != DirectRouteName && route.URL != "" {
++			clean[name] = route
++		}
++	}
++
+ 	routes.mu.Lock()
+-	defer routes.mu.Unlock()
+-	routes.table = map[string]string{}
+-	// 清缓存：地址改了必须重建连接池，否则旧代理连接会继续用
+-	routes.cache = map[string]*http.Transport{}
+-	for name, addr := range table {
+-		n := strings.TrimSpace(name)
+-		v := strings.TrimSpace(addr)
+-		// 保留名由 TransportFor 直接处理，不能出现在线路表里（否则一个名为
+-		// __direct__ 的代理线路会被静默忽略，排障时找不到原因）。
+-		if n != "" && n != DirectRouteName && v != "" {
+-			routes.table[n] = v
+-		}
+-	}
+-}
+-
+-// RouteNames 已配置的线路名（升序；供启动日志与排障）。
++	previousCache := routes.cache
++	nextCache := make(map[string]*managedTransport, len(clean))
++	var stale []*managedTransport
++	for name, transport := range previousCache {
++		oldRoute, oldExists := routes.table[name]
++		newRoute, newExists := clean[name]
++		if oldExists && newExists && oldRoute.URL == newRoute.URL {
++			nextCache[name] = transport
++			continue
++		}
++		stale = append(stale, transport)
++	}
++	routes.table = clean
++	routes.cache = nextCache
++	routes.mu.Unlock()
++
++	for _, transport := range stale {
++		transport.CloseIdleConnections()
++	}
++}
++
++// SetProxyHeaderTimeout applies the shared header budget to cached route pools.
++func SetProxyHeaderTimeout(timeout time.Duration) {
++	routes.mu.Lock()
++	routes.headerTimeout = timeout
++	transports := make([]*managedTransport, 0, len(routes.cache))
++	for _, transport := range routes.cache {
++		transports = append(transports, transport)
++	}
++	routes.mu.Unlock()
++
++	directTransport().setHeaderTimeout(timeout)
++	defaultTransport().setHeaderTimeout(timeout)
++	for _, transport := range transports {
++		transport.setHeaderTimeout(timeout)
++	}
++}
++
++// RouteNames returns configured names in stable order, including paused routes.
+ func RouteNames() []string {
+ 	routes.mu.RLock()
+ 	defer routes.mu.RUnlock()
+@@ -184,47 +306,58 @@
+ 	return u, nil
+ }
+ 
+-// TransportFor 返回线路名对应的出站 Transport：
+-//   - 空名 → 默认（进程级环境代理，见 newTransport）
+-//   - 已配置 → 该线路专属 Transport（按名缓存，连接池与默认分开）
+-//   - 未配置 → error（不静默直连；错误里带线路名，便于对照 config.json）
+-func TransportFor(name string) (*http.Transport, error) {
++// TransportFor returns the route-specific managed transport.
++func TransportFor(name string) (*managedTransport, error) {
+ 	name = strings.TrimSpace(name)
+ 	if name == DirectRouteName {
+-		// 强制直连：Proxy=nil，连接池独立缓存（sync.OnceValue）。
+ 		return directTransport(), nil
+ 	}
+ 	if name == "" {
+-		return newTransport(), nil
+-	}
++		return defaultTransport(), nil
++	}
++
+ 	routes.mu.RLock()
+-	addr, ok := routes.table[name]
++	route, ok := routes.table[name]
+ 	cached := routes.cache[name]
+ 	known := len(routes.table)
++	headerTimeout := routes.headerTimeout
+ 	routes.mu.RUnlock()
+ 	if !ok {
+ 		if known == 0 {
+-			return nil, fmt.Errorf("账号绑定了出口线路 %q，但上游没有配置任何线路"+
+-				"（config.json 的 proxies 段）", name)
++			return nil, fmt.Errorf("账号绑定了出口线路 %q，但上游没有配置任何线路（config.json 的 proxies 段）", name)
+ 		}
+ 		return nil, fmt.Errorf("未知的出口线路 %q（config.json 的 proxies 里没有它）", name)
++	}
++	if !route.Enabled {
++		return nil, fmt.Errorf("出口线路 %q 已停用", name)
+ 	}
+ 	if cached != nil {
+ 		return cached, nil
+ 	}
+-	u, err := normalizeProxyURL(addr)
+-	if err != nil {
++	if _, err := normalizeProxyURL(route.URL); err != nil {
+ 		return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
+ 	}
+-	tr := newTransport()
+-	tr.Proxy = http.ProxyURL(u)
++	transport, err := newManagedTransport(route.URL, headerTimeout)
++	if err != nil {
++		return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
++	}
++
+ 	routes.mu.Lock()
+-	if routes.cache == nil {
+-		routes.cache = map[string]*http.Transport{}
+-	}
+-	routes.cache[name] = tr
++	current, stillConfigured := routes.table[name]
++	if stillConfigured && current == route {
++		if existing := routes.cache[name]; existing != nil {
++			routes.mu.Unlock()
++			transport.CloseIdleConnections()
++			return existing, nil
++		}
++		transport.setHeaderTimeout(routes.headerTimeout)
++		routes.cache[name] = transport
++		routes.mu.Unlock()
++		return transport, nil
++	}
+ 	routes.mu.Unlock()
+-	return tr, nil
++	transport.CloseIdleConnections()
++	return TransportFor(name)
+ }
+ 
+ // closeIdler 实现该接口的 RoundTripper 支持清空空闲连接池（*http.Transport、

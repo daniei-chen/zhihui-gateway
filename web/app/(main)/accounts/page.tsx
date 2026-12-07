@@ -69,6 +69,7 @@ import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsB
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
+import {SlowAccountsPanel} from '@/components/common/accounts/SlowAccountsPanel';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
 import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
 import {AccountCoolingDialog} from '@/components/common/accounts/AccountCoolingDialog';
@@ -1388,6 +1389,10 @@ function FullAccountsPage() {
         <p className="px-1 text-[11px] leading-4 text-muted-foreground">
           {t('accounts.groupNoDir', {name: groupInfo.name})}
         </p>
+      )}
+
+      {platform === 'workbuddy' && groupInfo?.manageable && (
+        <SlowAccountsPanel upstreamId={groupId} realm={realm} />
       )}
 
       {/* 分组和默认分组共用一套上游实例 → 这一组的账号不会被加载。不解释的话，

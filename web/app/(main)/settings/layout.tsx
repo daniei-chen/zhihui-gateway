@@ -60,6 +60,7 @@ import {UpdatePanel} from '@/components/common/settings/UpdatePanel';
 import {PgSyncPanel} from '@/components/common/settings/PgSyncPanel';
 import {ProxyPanel} from '@/components/common/settings/ProxyPanel';
 import {GatewayBodyLimitPanel} from '@/components/common/settings/GatewayBodyLimitPanel';
+import {GatewayFirstByteTimeoutPanel} from '@/components/common/settings/GatewayFirstByteTimeoutPanel';
 import {TokensPanel} from '@/components/common/settings/TokensPanel';
 import {ChangelogPanel} from '@/components/common/settings/ChangelogPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
@@ -1513,6 +1514,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
         {/* ═══ 上游配置 ═══ */}
         <TabsContent value="upstream" className="mt-3 space-y-3">
           {isAdmin && <GatewayBodyLimitPanel key={JSON.stringify(writeScope)} />}
+          {isAdmin && <GatewayFirstByteTimeoutPanel key={JSON.stringify(writeScope)} />}
           {/* 多上游（账号池分组）：密钥绑定上游 = 请求只走那个池，见 server/upstreamsvc.py。
               放在 config.json 字段之前：它是「本端接了几个上游」的清单，
               而下面那批字段描述的是**默认上游自身**的配置。 */}

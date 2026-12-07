@@ -87,7 +87,7 @@ class CandidateProvenanceTests(unittest.TestCase):
             self.assertIsNone(value['source_commit'])
             self.assertEqual(value['source_kind'], 'source-candidate')
             self.assertEqual(value['reviewed_patch_files']['source.py'],
-                             hashlib.sha256(source.read_bytes()).hexdigest())
+                             bump_version.normalized_hash(source))
 
     def test_unavailable_git_cannot_leave_mismatched_version_metadata(self):
         for failure in (subprocess.CalledProcessError(128, ['git', 'rev-parse', 'HEAD']),
