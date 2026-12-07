@@ -416,6 +416,12 @@ if (-not $SkipUpstream) {
         Write-Step '上游源码已存在，跳过下载'
     }
 
+    Write-Step '应用与 Linux 发行包相同的已审查上游补丁。'
+    $patchPython = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $patchPython) { throw '构建上游补丁需要 Python 3，请安装 Python 后重试。' }
+    & $patchPython.Source (Join-Path $repoRoot 'dev\apply_upstream_patches.py') $upstreamDir
+    if ($LASTEXITCODE -ne 0) { throw '上游补丁应用失败，拒绝编译安装包。' }
+
     $upstreamExe = Join-Path $upstreamDir 'wb2api.exe'
     $upstreamSourceHash = Get-TreeHash $upstreamDir $upstreamHashExcludeRegex
     if (-not $upstreamSourceHash) { throw '上游源码指纹为空，无法判断构建输入' }

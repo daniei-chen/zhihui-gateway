@@ -192,6 +192,17 @@ class WindowsUpdaterIntegrityTest(unittest.TestCase):
                 self.assertNotIn('git pull', src.lower())
 
 
+class WindowsUpstreamPatchTest(unittest.TestCase):
+    def test_reviewed_patches_are_applied_before_build_cache_and_compilation(self):
+        source = (_ROOT / 'windows/launcher/build.ps1').read_text(encoding='utf-8-sig')
+        patch = source.index("dev\\apply_upstream_patches.py")
+        fingerprint = source.index('$upstreamSourceHash = Get-TreeHash')
+        compilation = source.index('& $goExe build')
+        self.assertLess(patch, fingerprint)
+        self.assertLess(fingerprint, compilation)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { throw '上游补丁应用失败", source[patch:fingerprint])
+
+
 class WindowsScriptLayoutTest(unittest.TestCase):
     """脚本住在 `windows/`：项目根 = 脚本目录的**上一级**。
 

@@ -159,16 +159,19 @@ def create_upstream(name: object, base_url: object, api_key: object = '',
     if not nm:
         raise ValueError('上游名称不能为空')
     url = normalize_base_url(base_url)
+    directory = normalize_auth_dir(auth_dir)
     now = int(time.time())
-    uid = db.execute(
-        'INSERT INTO upstreams(name, base_url, api_key, note, enabled, auth_dir, container, '
-        'created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        (nm, url, _clean(api_key, MAX_URL), _clean(note, MAX_NOTE),
-         1 if enabled else 0, normalize_auth_dir(auth_dir), normalize_container(container),
-         now, now),
-    )
-    row = db.query_one('SELECT * FROM upstreams WHERE id = ?', (uid,))
-    return _row_to_dict(row)
+    with db.transaction():
+        _validate_pool_directory(url, directory)
+        uid = db.execute(
+            'INSERT INTO upstreams(name, base_url, api_key, note, enabled, auth_dir, container, '
+            'created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (nm, url, _clean(api_key, MAX_URL), _clean(note, MAX_NOTE),
+             1 if enabled else 0, directory, normalize_container(container),
+             now, now),
+        )
+        row = db.query_one('SELECT * FROM upstreams WHERE id = ?', (uid,))
+        return _row_to_dict(row)
 
 
 def update_upstream(upstream_id: object, patch: dict) -> dict | None:
@@ -198,12 +201,22 @@ def update_upstream(upstream_id: object, patch: dict) -> dict | None:
         fields['auth_dir'] = normalize_auth_dir(patch['auth_dir'])
     if 'container' in patch:
         fields['container'] = normalize_container(patch['container'])
-    if fields:
-        fields['updated_at'] = int(time.time())
-        assignments = ', '.join(f'{k} = ?' for k in fields)
-        db.execute(f'UPDATE upstreams SET {assignments} WHERE id = ?',
-                   (*fields.values(), current['id']))
-    return get_upstream(current['id'])
+    with db.transaction():
+        current = get_upstream(current['id'])
+        if current is None:
+            return None
+        if 'base_url' in fields or 'auth_dir' in fields:
+            _validate_pool_directory(
+                str(fields.get('base_url', current['base_url'])),
+                str(fields.get('auth_dir', current['auth_dir'])),
+                exclude_id=current['id'],
+            )
+        if fields:
+            fields['updated_at'] = int(time.time())
+            assignments = ', '.join(f'{k} = ?' for k in fields)
+            db.execute(f'UPDATE upstreams SET {assignments} WHERE id = ?',
+                       (*fields.values(), current['id']))
+        return get_upstream(current['id'])
 
 
 def bound_key_count(upstream_id: object) -> int:
@@ -285,6 +298,23 @@ def resolve_for_key(key: dict | None) -> dict:
 def _same_base(a: object, b: object) -> bool:
     """两个 Base URL 是否指同一套实例（去首尾空白与末尾斜杠后逐字比较）。"""
     return str(a or '').strip().rstrip('/') == str(b or '').strip().rstrip('/')
+
+
+def _validate_pool_directory(base_url: str, auth_dir: str, *, exclude_id: int | None = None) -> None:
+    """One forwarding engine cannot select accounts from two local directories."""
+    if not auth_dir:
+        return
+    directory = Path(auth_dir).resolve()
+    for other in list_upstreams():
+        if (other['id'] == exclude_id and not other.get('is_default')):
+            continue
+        other_dir = str(other.get('auth_dir') or '')
+        if (_same_base(base_url, other['base_url']) and other_dir
+                and directory != Path(other_dir).resolve()):
+            raise ValueError(
+                f'分组与「{other["name"]}」共用上游地址，但账号目录不同。'
+                '独立账号池需要独立的上游实例与端口，请修改地址或使用同一账号目录。'
+            )
 
 
 def forward_api_key(upstream: dict | None) -> str:

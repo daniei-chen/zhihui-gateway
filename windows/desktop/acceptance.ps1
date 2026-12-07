@@ -45,7 +45,7 @@ function Get-IsolatedApp {
 
 function Start-IsolatedApp {
     if (-not (Get-IsolatedApp)) {
-        Start-Process -FilePath (Join-Path $installRoot $appName) -WindowStyle Normal | Out-Null
+        Start-Process -FilePath (Join-Path $installRoot $appName) -WindowStyle Hidden | Out-Null
     }
 }
 

@@ -64,7 +64,13 @@ def save_gateway_first_byte_timeout(
         body: GatewayFirstByteTimeoutIn,
         user: dict = Depends(security.require_session_admin)) -> dict:
     from .. import deadline
-    db.set_setting(deadline.FIRST_BYTE_TIMEOUT_SETTING, body.seconds)
+    from ..services import upstreamruntime
+    try:
+        with db.transaction():
+            db.set_setting(deadline.FIRST_BYTE_TIMEOUT_SETTING, body.seconds)
+            upstreamruntime.sync()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail='无法同步上游首字节等待设置，请检查共享数据目录的配置与写入权限') from exc
     deadline.invalidate_first_byte_timeout_cache()
     security.audit(
         user,

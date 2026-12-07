@@ -16,7 +16,7 @@ import asyncio
 import threading
 import time
 
-from . import archiveworker, config, db, drain, redpacket, security, traffic
+from . import archiveworker, config, db, drain, redpacket, security, staticmime, traffic
 from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
@@ -36,6 +36,7 @@ from .routers import portal
 # 一旦出现 emoji（账号昵称就可能带）就会抛 UnicodeEncodeError —— 与「成长任务」
 # 那次崩溃同源（issue #147），只是触发条件更少。
 force_utf8_stdio()
+staticmime.install()
 
 def _configure_app_logging() -> None:
     """给应用 logger 装 handler（2026-10-27 审计：此前一个都没有）。
@@ -144,6 +145,7 @@ async def lifespan(app: FastAPI):
     # made the startup contract timing-dependent: /readyz could briefly report
     # 503 even though initialization had completed successfully.
     monitor_task = None
+    runtime_settings_task = None
     # Portal accounts use a separate store; the persisted opt-in is off by default.
     from . import portalservice
     portal_checkins = None
@@ -155,6 +157,8 @@ async def lifespan(app: FastAPI):
     weak_admin_check = WeakAdminCheck()
     _warn_if_exposed()
     if config.BACKGROUND_JOBS:
+        from .services import upstreamruntime
+        runtime_settings_task = asyncio.create_task(upstreamruntime.reconcile())
         # 后台作业只在「主实例」（systemd 管理的那个）运行。零停机发布的过渡
         # 实例以 WB_BACKGROUND_JOBS=0 启动：只服务请求，不跑调度器/采集器，
         # 避免过渡窗口内双实例重复签到、重复回填、重复对账（预算心跳除外——
@@ -331,6 +335,12 @@ async def lifespan(app: FastAPI):
             credit_watch_task.cancel()
             try:
                 await credit_watch_task
+            except asyncio.CancelledError:
+                pass
+        if runtime_settings_task is not None:
+            runtime_settings_task.cancel()
+            try:
+                await runtime_settings_task
             except asyncio.CancelledError:
                 pass
         if getattr(app.state, 'steward', None) is not None:
