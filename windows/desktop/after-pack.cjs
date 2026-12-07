@@ -12,9 +12,9 @@ module.exports = async function afterPack(context) {
   const resourceEditorSource = path.join(
     __dirname,
     'node_modules',
-    'electron-winstaller',
-    'vendor',
-    'rcedit.exe',
+    'rcedit',
+    'bin',
+    'rcedit-x64.exe',
   );
   const version = context.packager.appInfo.version;
   if (!/^\d+\.\d+\.\d+$/.test(version)) {

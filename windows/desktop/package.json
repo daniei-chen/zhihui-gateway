@@ -59,14 +59,20 @@
     }
   },
   "devDependencies": {
-    "electron": "39.2.7",
-    "electron-builder": "26.7.0",
-    "electron-winstaller": "5.4.0"
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "rcedit": "5.0.2"
   },
   "allowScripts": {
-    "electron@39.2.7": true
+    "electron@45.6.1": true
   },
   "dependencies": {
-    "electron-updater": "6.6.2"
+    "electron-updater": "6.8.11"
+  },
+  "overrides": {
+    "@electron/asar": "4.3.4",
+    "minimatch": "11.0.10",
+    "tar": "8.0.2",
+    "glob": "15.0.2"
   }
 }
