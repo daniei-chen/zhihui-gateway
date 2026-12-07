@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 import ipaddress
 import logging
 import os
+import sys
 import asyncio
 import threading
 import time
@@ -201,7 +202,8 @@ async def lifespan(app: FastAPI):
     # failures here only affect the qoder/trae branches.
     _qtg_rt = None
     try:
-        if not (config.SHARED_ADMISSION and not config.BACKGROUND_JOBS):
+        if (sys.platform != 'win32' and
+                not (config.SHARED_ADMISSION and not config.BACKGROUND_JOBS)):
             from .qtgcore.config import load_settings as _qtg_load_settings
             from .qtgcore.runtime import Runtime as _QtgRuntime
             _qtg_rt = _QtgRuntime(_qtg_load_settings())

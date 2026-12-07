@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import io
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -69,6 +70,15 @@ class DesktopSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(identity.status_code, 200)
         self.assertEqual(identity.json(), {'username': 'admin', 'role': 'admin'})
 
+        # Capability discovery must not require retired Linux control-plane
+        # paths or advertise platforms disabled by the server policy.
+        with patch.object(app.state, 'rt', None, create=True):
+            platforms = await self.client.get('/api/platforms')
+        self.assertEqual(platforms.status_code, 200, platforms.text)
+        self.assertEqual(platforms.json()['total'], 1)
+        self.assertEqual(platforms.json()['platforms'][0]['id'], 'workbuddy')
+        self.assertTrue(platforms.json()['platforms'][0]['enabled'])
+
         repeated = await self.client.post(
             '/api/desktop/session',
             headers={'X-Zhihui-Desktop-Bootstrap': challenge},
@@ -91,6 +101,17 @@ class DesktopSessionTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 403)
         self.assertTrue(self.challenge_file.exists())
+
+
+class DesktopParentShutdownTest(unittest.TestCase):
+    def test_shutdown_request_and_parent_pipe_close_request_uvicorn_drain(self):
+        from types import SimpleNamespace
+        from server.desktop import shutdown_on_parent_exit
+        for content in ('shutdown\n', '', 'ignored\nshutdown\n'):
+            with self.subTest(content=content):
+                server = SimpleNamespace(should_exit=False)
+                shutdown_on_parent_exit(server, io.StringIO(content))
+                self.assertTrue(server.should_exit)
 
 
 if __name__ == '__main__':

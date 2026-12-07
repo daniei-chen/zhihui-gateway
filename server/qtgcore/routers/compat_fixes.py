@@ -434,19 +434,23 @@ _NAME = {"trae": "Trae", "workbuddy": "WorkBuddy",
 @router.get("/platforms")
 async def platform_capabilities(request: Request) -> Dict[str, Any]:
     """平台能力矩阵（前端与外部面板据此决定按钮可用性）。"""
-    rt = _rt(request)
+    from ... import platformpolicy
     items = []
-    for pid in PLATFORMS:
+    for pid in platformpolicy.PLATFORMS:
         cap = dict(_CAP_MATRIX.get(pid) or {})
         readonly = bool(cap.pop("readonly", False))
         note = str(cap.pop("note", ""))
         # `enabled` 是给机器读的布尔值：`note` 是中文句子，让前端去解析
         # 「未启用」三个字既脆弱又不可翻译。外部面板也应该只看这个字段。
         enabled = True
-        if pid == "workbuddy" and getattr(rt, "wb", None) is None:
-            note = "workbuddy \u5e73\u53f0\u5f53\u524d\u672a\u542f\u7528\uff08QTG_WB_ENGINE=off\uff09"
-            enabled = False
-        if pid == "doubaowork" and getattr(rt, "dbw", None) is None:
+        if pid == 'workbuddy':
+            # Manager owns this platform directly, including on Windows where
+            # the retired Linux-only control-plane adapters are unavailable.
+            readonly = False
+            cap.update(refresh_account=True, set_account=True, add_account=True,
+                       delete_account=True, save_keys=True)
+            note = ''
+        if pid == "doubaowork" and getattr(_rt(request), "dbw", None) is None:
             # 默认 doubaowork_engine=off。外部面板看到这句就知道「不是没有账号，
             # 是引擎没挂」，而不是把空池当成 0 个账号。
             note = "doubaowork \u5e73\u53f0\u5f53\u524d\u672a\u542f\u7528\uff08QTG_DOUBAOWORK_ENGINE=off\uff09"

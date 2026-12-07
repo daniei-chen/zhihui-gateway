@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -37,19 +38,10 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 
 def _batch_files() -> list[Path]:
-    """仓库里所有面向用户的批处理脚本（跳过 node_modules 与 .git）。"""
-    found: list[Path] = []
-    for p in _ROOT.rglob('*.cmd'):
-        parts = set(p.parts)
-        if 'node_modules' in parts or '.git' in parts:
-            continue
-        found.append(p)
-    for p in _ROOT.rglob('*.bat'):
-        parts = set(p.parts)
-        if 'node_modules' in parts or '.git' in parts:
-            continue
-        found.append(p)
-    return sorted(found)
+    """Check tracked delivery scripts, excluding local builds and audit copies."""
+    result = subprocess.run(['git', 'ls-files', '-z', '--', '*.cmd', '*.bat'],
+                            cwd=_ROOT, capture_output=True, check=True)
+    return sorted(_ROOT / name.decode('utf-8') for name in result.stdout.split(b'\0') if name)
 
 
 class BatchScriptEncodingTest(unittest.TestCase):
@@ -161,7 +153,7 @@ class GitAttributesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
             (directory / '.gitattributes').write_bytes((_ROOT / '.gitattributes').read_bytes())
-            subprocess.run(['git', 'init', '-q', name], check=True, capture_output=True, timeout=60)
+            subprocess.run(['git', 'init', '-q'], cwd=name, check=True, capture_output=True, timeout=60)
             r = subprocess.run(
                 ['git', 'check-attr', 'eol', '--', 'deploy/windows-native/start-workbuddy2api.cmd'],
                 cwd=name, capture_output=True, text=True, timeout=60, check=True)

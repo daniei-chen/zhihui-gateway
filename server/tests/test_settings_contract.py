@@ -163,6 +163,8 @@ MATRIX = (
     ('POST', '/api/settings/upstream', 'session_admin', 'skip', None),
     ('GET', '/api/settings/gateway-body-limit', 'session_admin', 'ok', None),
     ('PUT', '/api/settings/gateway-body-limit', 'session_admin', 'ok', {'max_body_mb': None}),
+    ('GET', '/api/settings/gateway-first-byte-timeout', 'session_admin', 'ok', None),
+    ('PUT', '/api/settings/gateway-first-byte-timeout', 'session_admin', 'skip', {'seconds': None}),
     ('GET', '/api/upstream/reload-state', 'current_user', 'ok', None),
     ('POST', '/api/settings/upstash/test', 'session_admin', 'ok', {'url': ''}),
     ('POST', '/api/settings/upstash/reload', 'session_admin', 'skip', None),

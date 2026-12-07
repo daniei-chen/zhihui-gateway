@@ -1,4 +1,4 @@
-param()
+﻿param()
 
 $ErrorActionPreference = 'Stop'
 $desktopRoot = Split-Path -Parent $MyInvocation.MyCommand.Path

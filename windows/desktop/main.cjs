@@ -32,6 +32,8 @@ let quitAfterShutdown = false;
 let updatePromptOpen = false;
 let updateDownloadStarted = false;
 let manualUpdateCheck = false;
+let updateCheckTimer;
+let shutdownPromise;
 
 if (process.env.ZH_DESKTOP_TEST_PORT) {
   app.commandLine.appendSwitch('remote-debugging-port', process.env.ZH_DESKTOP_TEST_PORT);
@@ -320,17 +322,18 @@ async function startManager(payloadInfo) {
   const stderr = fs.createWriteStream(path.join(logs, 'manager.err.log'), {flags: 'a'});
   const {environment} = await createServerEnvironment({...payloadInfo});
   managerProcess = spawn(pythonExe, [
-    '-m', 'uvicorn', 'server.main:app',
-    '--host', LOOPBACK,
-    '--port', String(managerPort),
+    '-m', 'server.desktop',
   ], {
     cwd: payloadInfo.payloadRoot,
     env: environment,
     windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
   managerProcess.stdout.pipe(stdout);
   managerProcess.stderr.pipe(stderr);
+  managerProcess.stdin.on('error', (error) => {
+    if (error.code !== 'EPIPE') console.error('本机服务控制管道失败', error);
+  });
   managerProcess.once('error', (error) => console.error('Manager 启动失败', error));
   await waitForHealth(`${managerUrl}/api/healthz`, managerProcess, '智汇网关');
 }
@@ -559,10 +562,10 @@ function configureAutoUpdates() {
   autoUpdater.on('update-downloaded', () => {
     setUpdateMenuLabel('正在安装更新…');
     shutdownStarted = true;
-    void shutdownServices().finally(() => {
+    void shutdownServices().then(() => {
       quitAfterShutdown = true;
       autoUpdater.quitAndInstall(true, true);
-    });
+    }).catch(reportShutdownFailure);
   });
   autoUpdater.on('error', (error) => {
     setUpdateMenuLabel('检查更新…');
@@ -571,39 +574,52 @@ function configureAutoUpdates() {
   });
 }
 
-async function shutdownServices() {
-  if (managerProcess && managerProcess.exitCode === null) {
-    managerProcess.kill();
-    await new Promise((resolve) => {
-      const timeout = setTimeout(resolve, 5000);
-      managerProcess.once('exit', () => { clearTimeout(timeout); resolve(); });
-    });
-  }
-  if (upstreamDataRoot && fs.existsSync(path.join(upstreamDataRoot, 'stop-workbuddy2api.cmd'))) {
-    try {
-      await runCommand('cmd.exe', ['/d', '/c', path.join(upstreamDataRoot, 'stop-workbuddy2api.cmd')], upstreamDataRoot);
-    } catch (error) {
-      console.error('停止 WorkBuddy 上游失败', error);
+function shutdownServices() {
+  if (shutdownPromise) return shutdownPromise;
+  clearTimeout(updateCheckTimer);
+  shutdownPromise = (async () => {
+    if (managerProcess && managerProcess.exitCode === null && managerProcess.signalCode === null) {
+      await new Promise((resolve, reject) => {
+        const child = managerProcess;
+        const timeout = setTimeout(() => {
+          child.removeListener('exit', exited);
+          reject(new Error('本机网关仍在结束请求，请稍后重试退出。'));
+        }, 35000);
+        function exited(code) {
+          clearTimeout(timeout);
+          if (code === 0) resolve();
+          else reject(new Error(`本机网关退出异常，退出码 ${code}`));
+        }
+        child.once('exit', exited);
+        child.stdin.end('shutdown\n');
+      });
     }
-  }
+    if (upstreamDataRoot && fs.existsSync(path.join(upstreamDataRoot, 'stop-workbuddy2api.cmd'))) {
+      await runCommand('cmd.exe', ['/d', '/c', path.join(upstreamDataRoot, 'stop-workbuddy2api.cmd')], upstreamDataRoot);
+    }
+  })();
+  return shutdownPromise;
+}
+
+function reportShutdownFailure(error) {
+  shutdownStarted = false;
+  shutdownPromise = undefined;
+  console.error('本机服务退出失败', error);
+  dialog.showErrorBox('本机服务尚未退出', error.message);
 }
 
 ipcMain.handle('desktop:version', () => PRODUCT_VERSION);
 ipcMain.handle('desktop:check-updates', () => checkForUpdates(true));
 
 app.on('before-quit', (event) => {
-  if (shutdownStarted || (!managerProcess && !upstreamDataRoot)) return;
+  if (quitAfterShutdown || (!managerProcess && !upstreamDataRoot)) return;
   event.preventDefault();
+  if (shutdownStarted) return;
   shutdownStarted = true;
-  void shutdownServices().finally(() => {
+  void shutdownServices().then(() => {
     quitAfterShutdown = true;
     app.quit();
-  });
-});
-
-app.on('before-quit', (event) => {
-  if (quitAfterShutdown) return;
-  if (shutdownStarted) event.preventDefault();
+  }).catch(reportShutdownFailure);
 });
 
 if (hasSingleInstance) {
@@ -622,7 +638,7 @@ if (hasSingleInstance) {
       installApplicationMenu();
       configureAutoUpdates();
       createMainWindow();
-      if (app.isPackaged) setTimeout(() => { void checkForUpdates(false); }, 8000);
+      if (app.isPackaged) updateCheckTimer = setTimeout(() => { void checkForUpdates(false); }, 8000);
     } catch (error) {
       dialog.showErrorBox(`${APP_NAME} 启动失败`, `${error.message}\n\n本机数据保存在：${app.getPath('userData')}`);
       app.quit();

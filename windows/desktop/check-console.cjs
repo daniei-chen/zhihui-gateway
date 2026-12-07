@@ -47,6 +47,8 @@ async function main() {
           .find(item => normalizedPath(new URL(item.href).pathname) === path);
         const response = await fetch('/api/me');
         const identity = response.ok ? await response.json() : null;
+        const platformResponse = await fetch('/api/platforms');
+        const platforms = platformResponse.ok ? await platformResponse.json() : null;
         const sidebarReady = await waitFor(() =>
           ['collapsed', 'expanded'].includes(document.documentElement.dataset.zhihuiSidebar));
         const collapsedNav = document.documentElement.dataset.zhihuiSidebar === 'collapsed';
@@ -73,6 +75,7 @@ async function main() {
           title: document.title,
           url: location.href,
           identity,
+          platforms,
           sidebarReady,
           sidebar: Boolean(document.querySelector('.zh-console-sidebar')),
           selectedPill: Boolean(document.querySelector('.zh-console-sidebar-indicator.is-ready')),
@@ -96,6 +99,11 @@ async function main() {
     const state = JSON.parse(value);
     if (!state.identity || state.identity.role !== 'admin') {
       throw new Error(`Electron 窗口未获得本机管理员会话：${JSON.stringify(state)}`);
+    }
+    if (!state.platforms || state.platforms.total !== 1 ||
+        state.platforms.platforms[0]?.id !== 'workbuddy' ||
+        !state.platforms.platforms[0]?.enabled) {
+      throw new Error(`Electron 平台接口未通过验收：${JSON.stringify(state.platforms)}`);
     }
     if (!state.sidebarReady || !state.sidebar || !state.selectedPill || state.loginForm ||
         !state.collapsedWorks || !state.routeChanged) {
