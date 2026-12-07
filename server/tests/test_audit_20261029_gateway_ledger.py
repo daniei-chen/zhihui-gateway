@@ -307,17 +307,34 @@ class ErrorLifetimeTest(_Fixture):
     def test_slow_error_bodies_share_total_deadline_and_close(self):
         for protocol in PROTOCOLS:
             clients, streams = [], []
+            clock = [0.0]
+            deadline_type = deadline.Deadline
+
+            class SlowErrorStream(_Stream):
+                async def __aiter__(self):
+                    for chunk in self.chunks:
+                        clock[0] += 1.0
+                        await asyncio.sleep(0)
+                        yield chunk
+
             def respond(request):
-                stream = _Stream([b'x'] * 100, delay=0.01)
+                stream = SlowErrorStream([b'x'] * 100)
                 streams.append(stream)
                 return httpx.Response(503, stream=stream)
-            with self.mock_transport(respond, clients), mock.patch.dict(os.environ, {'WB_TOTAL_TIMEOUT_S': '0.06'}):
-                started = time.monotonic()
+
+            # Advance the request clock only when body chunks arrive. A 60 ms
+            # wall-clock budget could expire during CI scheduling before the
+            # synthetic 503 headers arrived, exercising a different failure.
+            with self.mock_transport(respond, clients), \
+                    mock.patch.dict(os.environ, {'WB_TOTAL_TIMEOUT_S': '3'}), \
+                    mock.patch.object(deadline, 'Deadline', side_effect=lambda budgets:
+                                      deadline_type(budgets, clock=lambda: clock[0])):
                 result = self.post(protocol, stream=True)
             self.assertEqual(result.status_code, 503, result.text)
             self.assertEqual(result.json()['error']['code'], 'upstream_error_body_timeout')
             self.assertEqual(len(streams), 1, 'a rejected upstream request must not be replayed')
-            self.assertLess(time.monotonic() - started, 1)
+            self.assertGreaterEqual(clock[0], 3)
+            self.assertLess(clock[0], 100, 'the shared deadline must stop the error body')
             self.assertTrue(all(c.is_closed for c in clients))
             self.assertTrue(all(s.closed for s in streams))
             row = db.query_one('SELECT terminal_state FROM request_logs ORDER BY id DESC LIMIT 1')
