@@ -127,11 +127,11 @@ async function migrateLegacyData() {
   });
 }
 
-async function getFreePort() {
+async function getFreePort(preferredPort = 0) {
   return new Promise((resolve, reject) => {
     const listener = net.createServer();
     listener.once('error', reject);
-    listener.listen(0, LOOPBACK, () => {
+    listener.listen(preferredPort, LOOPBACK, () => {
       const address = listener.address();
       listener.close((error) => error ? reject(error) : resolve(address.port));
     });
@@ -311,7 +311,27 @@ async function startUpstream(payloadInfo) {
 }
 
 async function startManager(payloadInfo) {
-  managerPort = await getFreePort();
+  const envContents = await fsp.readFile(payloadInfo.envFile, 'utf8');
+  const configuredPort = parseDotEnv(envContents).WB_MANAGER_PORT;
+  if (configuredPort) {
+    const port = Number(configuredPort);
+    if (!/^\d+$/.test(configuredPort) || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('本机设置中的 WB_MANAGER_PORT 必须是 1 到 65535 的整数。');
+    }
+    try {
+      managerPort = await getFreePort(port);
+    } catch (error) {
+      throw new Error(`本机 API 端口 ${port} 无法使用（${error.code || error.message}）。请关闭占用程序，或在本机 .env 中调整 WB_MANAGER_PORT。`);
+    }
+  } else {
+    try {
+      managerPort = await getFreePort(7864);
+    } catch (error) {
+      if (error.code !== 'EADDRINUSE' && error.code !== 'EACCES') throw error;
+      managerPort = await getFreePort();
+    }
+    await fsp.appendFile(payloadInfo.envFile, `\nWB_MANAGER_PORT=${managerPort}\n`, 'utf8');
+  }
   managerUrl = `http://${LOOPBACK}:${managerPort}`;
   currentConsoleUrl = `${managerUrl}/dashboard`;
   const pythonExe = path.join(payloadInfo.payloadRoot, '.runtime', 'python', 'python.exe');

@@ -158,6 +158,7 @@ try {
     $usersHashAfter = (Get-FileHash -LiteralPath (Join-Path $profileRoot 'data\users.json') -Algorithm SHA256).Hash
     if ($usersHashAfter -ne $usersHash) { throw '覆盖升级改动了本机账号存储。' }
     if ($upgradeRuntime.version -ne '1.6.33') { throw '覆盖升级运行版本不是 1.6.33。' }
+    if ($upgradeRuntime.manager_url -ne $firstRuntime.manager_url) { throw '覆盖升级改变了本机 API 地址。' }
 
     Stop-IsolatedApp
     Write-Host '[ACCEPT] 覆盖升级实例正常退出，无残留网关或上游进程。'
@@ -175,6 +176,7 @@ try {
         env_preserved = $true
         data_preserved = $true
         users_store_sha256_preserved = $true
+        api_endpoint_preserved = $true
         graceful_shutdown = $true
     } | ConvertTo-Json -Depth 4
 } finally {
