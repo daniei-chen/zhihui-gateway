@@ -638,6 +638,11 @@ $version = if (Test-Path -LiteralPath $versionFile) {
 if (-not $version) { $version = 'dev' }
 [System.IO.File]::WriteAllText((Join-Path $stageDir '.version'), $version, (New-Object System.Text.UTF8Encoding($false)))
 
+$provenancePython = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $provenancePython) { throw '写入安装包源码身份需要 Python 3。' }
+& $provenancePython.Source (Join-Path $repoRoot 'tools\windows_provenance.py') --root $repoRoot --stage $stageDir
+if ($LASTEXITCODE -ne 0) { throw 'Windows 安装包源码身份核验失败。' }
+
 # 将 git 版本转换为 Windows 可接受的四段数字版本：
 # v1.0.85-3-gabcdef → 1.0.85.3；无可解析版本时使用 0.0.0.0。
 function ConvertTo-AssemblyVersion($gitVersion) {

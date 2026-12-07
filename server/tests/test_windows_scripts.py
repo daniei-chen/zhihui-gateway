@@ -27,10 +27,13 @@
 from __future__ import annotations
 
 import re
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -193,6 +196,59 @@ class WindowsUpstreamPatchTest(unittest.TestCase):
         self.assertLess(patch, fingerprint)
         self.assertLess(fingerprint, compilation)
         self.assertIn("if ($LASTEXITCODE -ne 0) { throw '上游补丁应用失败", source[patch:fingerprint])
+
+
+class WindowsProvenanceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / 'VERSION').write_text('1.6.33', encoding='utf-8')
+        self.stage = self.root / 'stage'
+        (self.stage / 'server').mkdir(parents=True)
+        (self.stage / 'server/release-provenance.json').write_text(
+            json.dumps({'version': '1.6.33', 'source_commit': None}), encoding='utf-8')
+
+    def stamp(self, environment, dirty=''):
+        from tools import windows_provenance
+        with mock.patch.object(windows_provenance.subprocess, 'check_output',
+                               side_effect=['a' * 40, dirty]):
+            return windows_provenance.stamp(self.root, self.stage, environment)
+
+    def test_local_build_records_source_without_claiming_release_quality(self):
+        result = self.stamp({})
+        self.assertEqual(result['source_commit'], 'a' * 40)
+        self.assertTrue(result['candidate_only'])
+        self.assertFalse(result['signed'])
+        self.assertNotIn('quality_run_id', result)
+
+    def test_desktop_build_binds_both_its_own_and_parent_release_runs(self):
+        event = self.root / 'event.json'
+        event.write_text(json.dumps({'workflow_run': {
+            'id': 88, 'run_attempt': 2, 'name': 'Release', 'conclusion': 'success',
+            'head_sha': 'a' * 40, 'head_branch': 'v1.6.33'}}), encoding='utf-8')
+        result = self.stamp({'GITHUB_ACTIONS': 'true', 'GITHUB_EVENT_NAME': 'workflow_run',
+                             'GITHUB_EVENT_PATH': str(event), 'GITHUB_RUN_ID': '99',
+                             'GITHUB_RUN_ATTEMPT': '1'})
+        self.assertEqual(result['quality_source_commit'], 'a' * 40)
+        self.assertEqual(result['quality_run_id'], 88)
+        self.assertEqual(result['build_run_id'], 99)
+        self.assertFalse(result['candidate_only'])
+
+    def test_ci_rejects_dirty_source_or_mismatched_parent(self):
+        with self.assertRaisesRegex(ValueError, 'clean source'):
+            self.stamp({'GITHUB_ACTIONS': 'true'}, dirty=' M server/main.py')
+        event = self.root / 'event.json'
+        event.write_text(json.dumps({'workflow_run': {'name': 'Release',
+            'conclusion': 'success', 'head_sha': 'b' * 40, 'head_branch': 'v1.6.33'}}), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'completed Release source'):
+            self.stamp({'GITHUB_ACTIONS': 'true', 'GITHUB_EVENT_NAME': 'workflow_run',
+                        'GITHUB_EVENT_PATH': str(event)})
+
+    def test_stamping_runs_before_the_payload_is_finalized(self):
+        source = (_ROOT / 'windows/launcher/build.ps1').read_text(encoding='utf-8-sig')
+        self.assertLess(source.index('tools\\windows_provenance.py'),
+                        source.index('if ($PayloadOutput)'))
 
 
 class WindowsScriptLayoutTest(unittest.TestCase):

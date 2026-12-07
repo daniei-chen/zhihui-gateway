@@ -244,7 +244,7 @@
     "server/tests/test_v133_release_hardening.py": "eef1b05dc0a1b8cbce0cf98541b29c0ab134c5811772551a4694ff46f05549b9",
     "server/tests/test_v1622_gate_manifest_coverage.py": "e2b832201cb7fca7a2f2825fe103d8f120add4cca792330ccad4d563ec3595de",
     "server/tests/test_version_candidate_provenance.py": "54cdff0713276a819992b4c721c85685e75e0c62e17e0af98d6ac2ec9a74c0d0",
-    "server/tests/test_windows_scripts.py": "9c2864231dde26aa6671c021cdc2be364df9dced3ca1c352ee9ab34f00c8cb0c",
+    "server/tests/test_windows_scripts.py": "92a4dc74be058a51fe986f560df33ca4dcd3eab4f68dad9153a42a10cbe9648b",
     "server/tests/test_workbuddy_account_diagnostics.py": "49db2c95d41b270ea4a5200aa4ccb1ead4e955d8319cff1db5e0ecf61f6a8d12",
     "server/tests/test_writer_guard_contract.py": "623e056abd0789b1ebec30f2dc5fc5598f25c53f8f3c6e84a9bbe2159bb137f5",
     "server/traffic.py": "feef21d8a2a608a1882970c533fef9179c99d4ae9e22c694fe2cf7807b20bd93",
@@ -256,6 +256,7 @@
     "tools/promote_images.py": "549907e811f45b6dde3dc168777cc44bb612f14fe7e5f38050ddb444dbbf4442",
     "tools/release_policy.py": "45dc7003328744a3d1e24ab4e10c83ffd5be96a34d1228d4783b99b31f5c7ca9",
     "tools/requirements-ci.txt": "1223c02de70f5b3461879223b78c17f5138025bfcdf6c40dbb45d584791ec5cd",
+    "tools/windows_provenance.py": "2bf359054ba07f24b0ab4b602e9b20126f2cfe863ab745fa2aefd41093947b0e",
     "web/app/(auth)/login/page.tsx": "1dbd19c20fb5fda3f3b78546c19d7ad5833ebc03b43ebeafb76bf10450c27d20",
     "web/app/(main)/accounts/page.tsx": "cef493fc1ff896fa090001890d997df0111e6d5cbbde6dcd3ca9392370f80d7f",
     "web/app/(main)/dashboard/page.tsx": "0bdbff2704c85ed238e056fd51f787416379a4bf3dd5a57087caac89b402ae9c",
@@ -335,7 +336,7 @@
     "windows/desktop/main.cjs": "55d42a6516b5080f778c2ad26c8ec61cc855750e628cb223d5476f08d25723b6",
     "windows/desktop/package-lock.json": "8f3c9783fa5aedc75ea38866bc793a20af03dd8a073e92e2b8f78987b44125de",
     "windows/desktop/package.json": "5b5325015d994248bd2a564067a5221acf98cff6606d810d7b9ba4d496e9d1e3",
-    "windows/launcher/build.ps1": "ef27a46d62c3dc4d21e1c9331c023f3af7edf3e19ede58652de819e34a17d90a"
+    "windows/launcher/build.ps1": "54c277101d819fda7b854ca7b3ac9f4f1bccfde004f3e5becf0361691e1571a0"
   },
   "schema": 1,
   "signed": false,
