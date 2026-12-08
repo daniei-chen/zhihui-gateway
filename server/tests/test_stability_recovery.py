@@ -71,6 +71,8 @@ class OnlineSnapshotTest(unittest.TestCase):
 class ApplicationBackupTest(unittest.TestCase):
     def test_normal_entry_restores_engine_wal_and_does_not_archive_sidecars(self):
         from server import backup_application as backup
+        previous_umask = os.umask(0o077)
+        self.addCleanup(os.umask, previous_umask)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manager, gateway, output = root / 'manager', root / 'gateway', root / 'backups'

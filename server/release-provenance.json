@@ -230,7 +230,7 @@
     "server/tests/test_sk_key_format.py": "7fa1cac33d1f9b802d0b5a91012a22a8047d691f61691384cdb52b1e38936b2d",
     "server/tests/test_speed_boundaries.py": "33fc3d6d5c00b61a6bd14b4c919af938035c448f26e463f03c33224379bb6f80",
     "server/tests/test_stability_handoff.py": "df807b21ce87b3ec1d071a7b5641f0bb2148ab73cb93586f851903056b4309e7",
-    "server/tests/test_stability_recovery.py": "a929a9a32c7bc6607759919855a9c1ecd82f53a851fcf8a94e4ae12ff9476a27",
+    "server/tests/test_stability_recovery.py": "ff4555b64ba1fa36734bac5b99a6dfed2b3d82b07fc2f7c8dbc667092a8414ab",
     "server/tests/test_static_mime.py": "d632cfe368aa6b9a32e09dfbf9c6e0783b00d987db0c0b44e094439c1310559d",
     "server/tests/test_steward.py": "86a6cd31664d376176881605935ab5d3d547b85b0683f9488a30c3ad3b74ae68",
     "server/tests/test_trae_route.py": "1e3e633fe997b97b706f49ffd6f9a98410a8625f01396d6a2bfb0b70203f5875",
