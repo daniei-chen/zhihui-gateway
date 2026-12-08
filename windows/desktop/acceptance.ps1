@@ -1,9 +1,14 @@
-﻿param([string]$InstallerPath)
+﻿param(
+    [string]$InstallerPath,
+    [string]$PreviousInstallerPath,
+    [string]$ReportPath
+)
 
 $ErrorActionPreference = 'Stop'
 
 $desktopRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent (Split-Path -Parent $desktopRoot)
+$expectedVersion = (Get-Content -LiteralPath (Join-Path $repoRoot 'VERSION') -Raw).Trim()
 if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
     $installer = Join-Path $desktopRoot 'release\WorkBuddyManagerSetup.exe'
 } else {
@@ -25,14 +30,24 @@ Set-Content -LiteralPath (Join-Path $profileRoot '.env') -Value 'DESKTOP_UPGRADE
 Set-Content -LiteralPath (Join-Path $profileRoot 'data\upgrade-sentinel.txt') -Value $runId -Encoding UTF8
 
 $installerVersion = (Get-Item -LiteralPath $installer).VersionInfo.ProductVersion
-if ($installerVersion -and $installerVersion -notmatch '^1\.6\.33(?:\.|$)') {
-    throw ('安装器文件属性版本不是 1.6.33：' + $installerVersion)
+if ($installerVersion -notmatch ('^' + [regex]::Escape($expectedVersion) + '(?:\.|$)')) {
+    throw ('安装器文件属性版本与 VERSION 不一致：' + $installerVersion)
 }
 $installerHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+$firstInstaller = $installer
+$firstVersion = $expectedVersion
+if (-not [string]::IsNullOrWhiteSpace($PreviousInstallerPath)) {
+    $firstInstaller = (Resolve-Path -LiteralPath $PreviousInstallerPath).Path
+    $previousVersion = (Get-Item -LiteralPath $firstInstaller).VersionInfo.ProductVersion
+    if ($previousVersion -notmatch '^(\d+\.\d+\.\d+)(?:\.|$)') { throw '旧安装器没有有效产品版本。' }
+    $firstVersion = $Matches[1]
+    if ([version]$firstVersion -ge [version]$expectedVersion) { throw '覆盖升级的来源版本必须低于新版本。' }
+}
 
 function Install-IsolatedPackage {
+    param([string]$PackagePath = $installer)
     New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
-    $process = Start-Process -FilePath $installer -ArgumentList @('/S', ('/D=' + $installRoot)) -Wait -PassThru -WindowStyle Hidden
+    $process = Start-Process -FilePath $PackagePath -ArgumentList @('/S', ('/D=' + $installRoot)) -Wait -PassThru -WindowStyle Hidden
     if ($process.ExitCode -ne 0) {
         throw ('隔离安装器退出码：' + $process.ExitCode)
     }
@@ -124,9 +139,10 @@ try {
     $env:ZH_DESKTOP_TEST_PORT = [string]$testPort
 
     Write-Host '[ACCEPT] 首次隔离安装。'
-    Install-IsolatedPackage
+    Install-IsolatedPackage $firstInstaller
     Start-IsolatedApp
     $firstRuntime = Wait-ForRuntime
+    if ($firstRuntime.version -ne $firstVersion) { throw '首次隔离安装的实际运行版本与安装器不一致。' }
     $firstUi = Assert-Console $firstRuntime
     Write-Host '[ACCEPT] 首次启动、免登录会话和侧栏导航通过。'
 
@@ -157,16 +173,18 @@ try {
     }
     $usersHashAfter = (Get-FileHash -LiteralPath (Join-Path $profileRoot 'data\users.json') -Algorithm SHA256).Hash
     if ($usersHashAfter -ne $usersHash) { throw '覆盖升级改动了本机账号存储。' }
-    if ($upgradeRuntime.version -ne '1.6.33') { throw '覆盖升级运行版本不是 1.6.33。' }
+    if ($upgradeRuntime.version -ne $expectedVersion) { throw '覆盖升级运行版本与 VERSION 不一致。' }
     if ($upgradeRuntime.manager_url -ne $firstRuntime.manager_url) { throw '覆盖升级改变了本机 API 地址。' }
 
     Stop-IsolatedApp
     Write-Host '[ACCEPT] 覆盖升级实例正常退出，无残留网关或上游进程。'
 
-    [pscustomobject]@{
+    $report = [pscustomobject]@{
         installer = $installer
         sha256 = $installerHash
         product_version = $installerVersion
+        first_install_version = $firstRuntime.version
+        upgrade_version = $upgradeRuntime.version
         first_install_manager = $firstRuntime.manager_url
         first_install_upstream = $firstRuntime.upstream_url
         first_install_role = $firstUi.identity.role
@@ -179,6 +197,10 @@ try {
         api_endpoint_preserved = $true
         graceful_shutdown = $true
     } | ConvertTo-Json -Depth 4
+    if (-not [string]::IsNullOrWhiteSpace($ReportPath)) {
+        Set-Content -LiteralPath $ReportPath -Value $report -Encoding UTF8
+    }
+    $report
 } finally {
     try { Stop-IsolatedApp } finally {
         if ($null -eq $oldUserData) { Remove-Item Env:\ZH_DESKTOP_TEST_USER_DATA -ErrorAction SilentlyContinue }

@@ -1,8 +1,10 @@
 """Contract tests for the production staged-release signing entrypoint."""
 
 from pathlib import Path
+import importlib.util
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -40,6 +42,29 @@ class ManagedStageHelperTest(unittest.TestCase):
         self.assertIn("key_mode=$(stat -c '%a'", self.text)
         self.assertNotIn("BEGIN PRIVATE KEY", self.text)
         self.assertNotIn("systemctl", self.text)
+
+
+class StaticBuildLayoutTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        spec = importlib.util.spec_from_file_location('static_signer', ROOT / 'deploy/create-web-manifest.py')
+        self.signer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.signer)
+        (self.root / '_next/static/build123456').mkdir(parents=True)
+        (self.root / '_next/static/build123456/manifest.js').write_text('synthetic')
+
+    def test_current_export_prepares_an_idempotent_publisher_identity_directory(self):
+        self.assertEqual(self.signer.prepare_build_directory(self.root), 'build123456')
+        self.assertTrue((self.root / '_next/build123456').is_dir())
+        self.assertEqual(list((self.root / '_next/build123456').iterdir()), [])
+        self.assertEqual(self.signer.prepare_build_directory(self.root), 'build123456')
+
+    def test_two_builds_are_rejected_before_signing(self):
+        (self.root / '_next/other123456').mkdir()
+        with self.assertRaisesRegex(ValueError, 'one immutable'):
+            self.signer.prepare_build_directory(self.root)
 
 
 if __name__ == "__main__":

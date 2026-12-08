@@ -46,7 +46,8 @@ MARKER = b'# zh-container-maintenance-v1'
 # an already healthy helper generation available.  Keep platform/control
 # paths fenced; the relay locations are deliberately outside this expression.
 PUBLIC_RULE = b'if ($uri ~ ^/(api|qoder|trae|wb|workbuddy|zpush)(/|$)) { return 503; }'
-LOCAL_RULE = b'if ($uri !~ ^/(healthz|readyz|api/healthz|api/readyz)/?$) { return 503; }'
+LOCAL_RULE = b'if ($uri !~ ^/((healthz|readyz|api/healthz|api/readyz)/?|v1/(chat/completions|responses|messages(/count_tokens)?|models)|v2/chat/completions|responses)$) { return 503; }'
+PROC = Path('/proc')
 
 
 class Failure(RuntimeError):
@@ -250,6 +251,44 @@ class Host:
             raise Failure('nginx_workers_absent')
         return master, output
 
+    def unrelated_retired_worker(self, row):
+        """Prove an already retiring worker owns only one unrelated DSH stream.
+
+        Gateway sockets, listeners and unknown socket types remain part of the
+        admission barrier. Existing unrelated WebSockets may finish normally.
+        """
+        proc = PROC / str(row['pid'])
+        expected = {'pid': row['pid'], 'starttime': row['starttime']}
+        if self.identity(row['pid']) != expected:
+            return False
+        try:
+            command = (proc / 'cmdline').read_bytes()
+            if not command.startswith(b'nginx: worker process is shutting down'):
+                return False
+            inodes = set()
+            for descriptor in (proc / 'fd').iterdir():
+                target = os.readlink(descriptor)
+                if target.startswith('socket:['):
+                    inodes.add(target[8:-1])
+            unix = {line.split()[6] for line in (PROC / 'net/unix').read_text().splitlines()[1:]}
+            tcp = {}
+            for table in ('tcp', 'tcp6'):
+                for line in (PROC / 'net' / table).read_text().splitlines()[1:]:
+                    fields = line.split()
+                    if fields[9] in inodes:
+                        tcp[fields[9]] = fields
+            if inodes - unix - tcp.keys() or len(tcp) != 2:
+                return False
+            rows = list(tcp.values())
+            if any(fields[3] != '01' for fields in rows):
+                return False
+            upstream = [fields for fields in rows if fields[2] == '0100007F:1F91']
+            clients = [fields for fields in rows if int(fields[1].split(':')[1], 16) == 443]
+            return (len(upstream) == len(clients) == 1 and upstream[0] is not clients[0]
+                    and self.identity(row['pid']) == expected)
+        except (OSError, ValueError, IndexError):
+            return False
+
     def barrier(self, journal, timeout=120):
         deadline = time.monotonic() + timeout
         while True:
@@ -257,8 +296,11 @@ class Host:
             if master != journal['nginx_master']:
                 raise Failure('nginx_master_identity_changed')
             old_alive = any(self.identity(row['pid']) == {'pid': row['pid'], 'starttime': row['starttime']}
+                            and not self.unrelated_retired_worker(row)
                             for row in journal['old_workers'])
-            if not old_alive and not any(row['shutting_down'] for row in workers):
+            retiring = any(row['shutting_down'] and not self.unrelated_retired_worker(row)
+                           for row in workers)
+            if not old_alive and not retiring:
                 return
             if time.monotonic() >= deadline:
                 raise Failure('old_nginx_workers_alive_no_force_kill')

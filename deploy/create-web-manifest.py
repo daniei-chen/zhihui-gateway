@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,20 +19,52 @@ def digest(path: Path) -> str:
     return value.hexdigest()
 
 
+def prepare_build_directory(root: Path) -> str:
+    """Retain the immutable publisher's build directory for current Next exports.
+
+    The publisher checks both _next/<build> and _next/static/<build>. Next's
+    static export supplies the latter, so prepare the empty identity directory
+    before signing. Conflicting builds and linked directories are refused.
+    """
+    next_dir = root / '_next'
+    static = next_dir / 'static'
+    if any(path.is_symlink() or not path.is_dir() for path in (next_dir, static)):
+        raise ValueError('static build directories are missing or unsafe')
+    candidates = set()
+    for parent in (next_dir, static):
+        for path in parent.iterdir():
+            if path.name in {'static', 'chunks', 'css', 'media'}:
+                continue
+            if path.is_symlink():
+                raise ValueError('linked static build directory')
+            if path.is_dir() and re.fullmatch(r'[A-Za-z0-9_-]{8,64}', path.name):
+                candidates.add(path.name)
+    if len(candidates) != 1:
+        raise ValueError('one immutable static build identity required')
+    build = candidates.pop()
+    if not (static / build).is_dir():
+        raise ValueError('static build payload directory missing')
+    (next_dir / build).mkdir(mode=0o755, exist_ok=True)
+    return build
+
+
 def main(argv: list[str]) -> int:
     if len(argv) not in (1, 2):
         raise SystemExit("usage: create-web-manifest.py WEB_OUT [SIGNING_KEY]")
-    root = Path(argv[0]).resolve(strict=True)
+    root = Path(argv[0]).absolute()
     key = Path(argv[1]) if len(argv) == 2 else Path("/opt/zhihui-release/keys/release-priv.pem")
     if not root.is_dir() or root.is_symlink() or not key.is_file():
         raise ValueError("web output and signing key are required")
+    prepare_build_directory(root)
     assets = []
     for path in sorted(root.rglob("*")):
         if path.name in {"manifest.sha256", "manifest.sig"}:
             continue
+        if path.is_symlink():
+            raise ValueError("unsafe web output entry: " + str(path))
         if path.is_dir():
             continue
-        if path.is_symlink() or not path.is_file():
+        if not path.is_file():
             raise ValueError("unsafe web output entry: " + str(path))
         assets.append(path)
     names = [path.relative_to(root).as_posix() for path in assets]

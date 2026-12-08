@@ -16,6 +16,7 @@ import stat
 import httpx
 
 from .services.asyncwork import joined_task
+from .requestbody import BodyReadTimeout, BodyReadWindow
 
 HOP = {b'connection', b'proxy-connection', b'keep-alive', b'transfer-encoding',
        b'te', b'trailer', b'upgrade', b'proxy-authenticate', b'proxy-authorization'}
@@ -70,13 +71,14 @@ async def json_response(send, status, code):
 DRAIN_ERROR_CODE = 'gateway_draining'
 # 判据只读 503 的 JSON body：几百字节。超过这个长度就不是一个错误信封，不认。
 MAX_ERROR_BODY = 4096
+ERROR_INSPECTION_TIMEOUT_S = 5.0
 
 
 class _Replay(httpx.AsyncByteStream):
     """把 `error_code()` 预读的字节接回原流：透传时前缀在前、其余照常。"""
 
-    def __init__(self, prefix, rest):
-        self.prefix, self.rest = prefix, rest
+    def __init__(self, prefix, rest, source):
+        self.prefix, self.rest, self.source = prefix, rest, source
 
     async def __aiter__(self):
         for chunk in self.prefix:
@@ -85,7 +87,12 @@ class _Replay(httpx.AsyncByteStream):
             yield chunk
 
     async def aclose(self):
-        await self.rest.aclose()
+        try:
+            close = getattr(self.rest, 'aclose', None)
+            if close is not None:
+                await close()
+        finally:
+            await self.source.aclose()
 
 
 async def error_code(response) -> str | None:
@@ -106,14 +113,17 @@ async def error_code(response) -> str | None:
         return None
     stream, chunks, total = response.stream, [], 0
     iterator = stream.__aiter__()
-    while total <= MAX_ERROR_BODY:
-        try:
-            chunk = await anext(iterator)
-        except StopAsyncIteration:
-            break
-        chunks.append(chunk)
-        total += len(chunk)
-    response.stream = _Replay(chunks, iterator)
+    # A trickle of bytes must not renew the backend read timeout indefinitely
+    # while every relay slot waits to classify a maintenance response.
+    async with asyncio.timeout(ERROR_INSPECTION_TIMEOUT_S):
+        while total <= MAX_ERROR_BODY:
+            try:
+                chunk = await anext(iterator)
+            except StopAsyncIteration:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    response.stream = _Replay(chunks, iterator, stream)
     if total > MAX_ERROR_BODY:
         return None
     try:
@@ -220,8 +230,9 @@ class StreamingRelay:
         上传的用法；换来的是部署空窗期可以安全重试。
         """
         limit = self.max_body_bytes or MAX_BUFFERED_BODY
+        window = BodyReadWindow()
         while True:
-            event = await receive()
+            event = await window.read(receive)
             if event['type'] == 'http.disconnect':
                 raise asyncio.CancelledError()
             if event['type'] != 'http.request':
@@ -358,14 +369,24 @@ class StreamingRelay:
                 return await json_response(send, 413, str(error))
             except BodyCapacityExceeded:
                 return await json_response(send, 503, 'relay_capacity_exceeded')
+            except BodyReadTimeout as error:
+                return await json_response(send, 408, str(error))
             buffer.clear()
             self.accepted += 1
-            await self._forward_request(scope, receive, send, headers, payload)
+            def select_target():
+                nonlocal target
+                selected = self.route()
+                if selected != target:
+                    self.active[target] -= 1
+                    self.active[selected] += 1
+                    target = selected
+                return selected
+            await self._forward_request(scope, receive, send, headers, payload, select_target)
         finally:
             self.buffered_body_bytes -= len(payload if payload is not None else buffer)
             self.active[target] -= 1
 
-    async def _forward_request(self, scope, receive, send, headers, payload):
+    async def _forward_request(self, scope, receive, send, headers, payload, select_target):
         disconnected = False
         response_started = False
 
@@ -377,7 +398,7 @@ class StreamingRelay:
                     # 每轮重试都重新解析路由。发版时路由会从旧实例切到新实例，
                     # 而旧实例正处在排空期；只认第一次捕获的 url，等于对着那扇
                     # 已经关上的门重试满 6 次（约 31 秒），最后仍把 503 交给调用方。
-                    target_now = self.route()
+                    target_now = select_target()
                     # URL.copy_with preserves the loopback authority even for // paths.
                     url_now = self.backends[target_now].copy_with(
                         raw_path=scope.get('raw_path', scope['path'].encode()),

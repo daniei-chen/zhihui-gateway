@@ -376,19 +376,21 @@ class RelayRestartDoesNotDropTrafficTests(unittest.TestCase):
     """
 
     def test_entry_moves_to_direct_before_the_restart(self):
-        switch = SOURCE.index('    switch_inference direct')
-        restart = SOURCE.index('    systemctl restart "$RELAY"')
-        self.assertLess(switch, restart, '必须先把入口切走，再停中继')
+        body = (SCRIPT.parent / 'relay-restart-safe.sh').read_text(encoding='utf-8')
+        self.assertLess(body.index('switch_to "$DIRECT"'), body.index('if ! workers drain;'))
+        self.assertLess(body.index('if ! workers drain;'), body.index('systemctl restart'))
+        self.assertIn('bash "$maintenance" || die', SOURCE)
 
     def test_entry_comes_back_after_the_relay_is_ready(self):
-        ready = SOURCE.index('    printf \'   中继已就绪（pid %s）\\n\' "$pid"')
-        back = SOURCE.rindex('    switch_inference relay')
+        body = (SCRIPT.parent / 'relay-restart-safe.sh').read_text(encoding='utf-8')
+        ready = body.index('if ! ready;')
+        back = body.rindex('switch_to "$RELAY"')
         self.assertLess(ready, back)
 
     def test_a_dead_relay_keeps_the_entry_on_direct(self):
         # 中继起不来时把入口切回去 = 把流量指向一个死端口。留在直连，服务照常。
-        self.assertIn('推理入口保持在直连', SOURCE)
-        self.assertIn('推理入口停在直连', SOURCE)
+        body = (SCRIPT.parent / 'relay-restart-safe.sh').read_text(encoding='utf-8')
+        self.assertIn('入站仍直连主服务', body)
 
     def test_the_switch_is_guarded_by_nginx_t(self):
         body = SOURCE[SOURCE.index('switch_inference() {'):SOURCE.index('restart_relay() {')]

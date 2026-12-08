@@ -131,13 +131,12 @@ class StateRootInvariantTest(unittest.TestCase):
             archive.addfile(member, io.BytesIO(payload))
             self.assertEqual(recoverystate.empty_archive_directories(archive), [])
 
-    def test_uncovered_roots_are_declared_until_they_are_archived(self):
-        """qtg 引擎根在 PR2 之前必须自报未覆盖；它落地后这条会红，提醒删掉声明。"""
-        uncovered = recoverystate.uncovered_roots()
-        self.assertTrue(uncovered, '未覆盖的根必须显式声明，不能默默漏掉')
-        for item in uncovered:
-            self.assertTrue(item['root'])
-            self.assertGreaterEqual(len(item['reason']), 8)
+    def test_engine_state_root_is_really_inventoried(self):
+        _write(self.manager / 'engine/var/state.json', '{"engine":true}')
+        entries, _excluded, unexpected = self.collect()
+        self.assertEqual(unexpected, [])
+        self.assertIn('manager/engine/var/state.json', {name for name, _ in entries})
+        self.assertEqual(recoverystate.uncovered_roots(), [])
 
 
 class CoverageStatusTest(unittest.TestCase):
@@ -155,7 +154,8 @@ class CoverageStatusTest(unittest.TestCase):
                 'state_coverage_complete': complete,
                 'state_coverage': {'roots': {'manager/data': 3},
                                    'excluded': [], 'complete': complete,
-                                   'uncovered': [] if complete else recoverystate.uncovered_roots()}}
+                                   'uncovered': [] if complete else [{'root': 'qtg-engine-var',
+                                       'reason': 'historical report without engine coverage'}]}}
 
     def test_incomplete_coverage_is_published_as_degraded(self):
         public = backupstatus.publish_verified_status(self.result(False), self.status_path)

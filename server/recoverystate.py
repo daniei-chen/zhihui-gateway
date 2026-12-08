@@ -15,14 +15,18 @@
 from __future__ import annotations
 
 import fnmatch
+from contextlib import closing
 import os
 from pathlib import Path
 import stat
+import sqlite3
 import tarfile
+import time
 
 #: 数据根：`家族` + 相对该家族的目录。家族只有两个 —— 恢复包里的
 #: `manager/…` 与 `gateway/…` 前缀就是这么来的。
-STATE_ROOTS = (('manager', 'data'), ('gateway', 'data'), ('gateway', 'auths'))
+STATE_ROOTS = (('manager', 'data'), ('gateway', 'data'), ('gateway', 'auths'),
+               ('manager', 'engine/var'))
 
 #: 显式排除：`家族` + 根内相对路径 glob + **理由**。
 #: 没有理由的排除等于没排除（测试会断言理由非空）。
@@ -46,12 +50,47 @@ PAIRED_STATE = (
     ('manager', 'ledger-spool/**', 'paired snapshot 里的一致性副本'),
 )
 
-#: 还没纳入恢复包的数据根。只要它还在，备份状态就必须自报「覆盖不完整」：
-#: 一个只覆盖两处的备份看起来像覆盖了全部，比没有断言更危险。
-#: PR2（qtg 引擎目录）落地后清空。
-UNCOVERED_STATE_ROOTS = (
-    ('qtg-engine-var', 'qtgcore 引擎数据根（qtg.db / state.json / audit.jsonl / 兼容态 json）'),
-)
+#: Known gaps remain explicit. engine/var now follows the same inventory and
+#: SQLite snapshot checks as the other application state roots.
+UNCOVERED_STATE_ROOTS = ()
+
+
+def sqlite_state(path):
+    """Recognize SQLite state without following links or blocking on a FIFO."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                         | getattr(os, 'O_NONBLOCK', 0))
+    with os.fdopen(descriptor, 'rb') as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise RuntimeError('database source is not a regular file')
+        header = source.read(16)
+    return (header == b'SQLite format 3\0'
+            or path.suffix in ('.db', '.sqlite', '.sqlite3'))
+
+
+def snapshot_database(source, destination, *, maximum_bytes, timeout=900):
+    """Take a pinned, bounded SQLite read snapshot while WAL writers continue.
+
+    A paged backup without an explicit read transaction restarts on every
+    concurrent commit. Pin the read view before copying so busy ledgers make
+    finite progress. The transaction ends before archive compression starts.
+    """
+    started = time.monotonic()
+    destination = Path(destination)
+    source = Path(source).absolute()
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=1)) as reader:
+        reader.execute('PRAGMA query_only=ON')
+        reader.execute('BEGIN')
+        reader.execute('SELECT rootpage FROM sqlite_master LIMIT 1').fetchall()
+        page_size = reader.execute('PRAGMA page_size').fetchone()[0]
+        def progress(status, remaining, total):
+            if (total * page_size > maximum_bytes
+                    or time.monotonic() - started >= timeout):
+                raise RuntimeError('database snapshot exceeds size or time budget')
+        with closing(sqlite3.connect(destination)) as writer:
+            reader.backup(writer, pages=256, progress=progress, sleep=0.01)
+            if writer.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                raise RuntimeError('database snapshot invalid')
+    destination.chmod(0o600)
 
 
 def exclusion_reason(relative, family, patterns):
@@ -131,7 +170,7 @@ def uncovered_roots():
     return [{'root': name, 'reason': reason} for name, reason in UNCOVERED_STATE_ROOTS]
 
 
-def add_state_file(archive, name, path):
+def add_state_file(archive, name, path, *, owners=None):
     """流式写一个状态文件，返回 `(uid, gid)`。
 
     不能用整份读内存的写法：`admission-cohort.db` 这类文件可以很大，
@@ -158,10 +197,10 @@ def add_state_file(archive, name, path):
     info.size = metadata.st_size
     info.mode = 0o600
     info.mtime = int(metadata.st_mtime)
-    info.uid, info.gid = metadata.st_uid, metadata.st_gid
+    info.uid, info.gid = owners or (metadata.st_uid, metadata.st_gid)
     with os.fdopen(descriptor, 'rb') as stream:
         archive.addfile(info, stream)
-    return metadata.st_uid, metadata.st_gid
+    return info.uid, info.gid
 
 
 def empty_archive_directories(archive):

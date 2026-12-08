@@ -150,44 +150,11 @@ switch_inference() {
 }
 
 restart_relay() {
-    step "重启中继（加载含空窗重试的新代码）"
-    # 中继是单进程，停它的那 1-2 秒没人接流量 —— 这是「发版不中断」最后剩下的缺口。
-    # 先把推理入口切到直连网关（reload 平滑，在途的流不受影响），这 1-2 秒里新请求
-    # 直接落到网关；中继起来后再切回来。网关此时没有在重启，所以不需要重试兜底。
-    local direct_code
-    direct_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
-        http://127.0.0.1:7866/readyz 2>/dev/null) || direct_code=000
-    [ "$direct_code" = 200 ] || die '主网关未就绪，不能把推理入口切到直连'
-    printf '   先把推理入口切到已就绪的直连网关，避开中继重启的那 1-2 秒。\n'
-    switch_inference direct
-    systemctl restart "$RELAY" || {
-        die "重启中继失败（推理入口保持在直连，不切回未就绪的中继）"
-    }
-    local pid ready=0
-    for _ in $(seq 1 20); do
-        sleep 0.5
-        pid=$(systemctl show "$RELAY" -p MainPID --value 2>/dev/null)
-        if [ -n "$pid" ] && [ "$pid" != 0 ] \
-            && curl -sf -o /dev/null --max-time 2 http://127.0.0.1:7867/v1/models 2>/dev/null; then
-            ready=1
-            break
-        fi
-        # 401 也算活着：它证明中继在转发，只是我们没带令牌
-        if curl -s -o /dev/null --max-time 2 -w '%{http_code}' \
-            http://127.0.0.1:7867/v1/models 2>/dev/null | grep -q '^401$'; then
-            ready=1
-            break
-        fi
-    done
-    if [ "$ready" != 1 ]; then
-        # 中继起不来时**不要**把入口切回去 —— 那等于把流量指向一个死的端口。
-        # 保持直连：服务照常，只是暂时没有重试保护，巡检会把它标成一条警告。
-        printf '\n   中继没起来。推理入口保持在直连，服务不受影响。\n' >&2
-        printf '   修好后重跑本脚本，它会重新尝试切回中继。\n' >&2
-        die '中继重启后 10 秒仍未就绪（推理入口停在直连）'
-    fi
-    printf '   中继已就绪（pid %s）\n' "$pid"
-    switch_inference relay
+    step '排空旧连接并平滑维护中继'
+    local maintenance
+    maintenance="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/relay-restart-safe.sh"
+    [ -f "$maintenance" ] || die '发行包缺少平滑中继维护入口'
+    bash "$maintenance" || die '中继维护未完成，请按维护入口回执检查当前切流状态'
 }
 
 verify_runtime_config() {

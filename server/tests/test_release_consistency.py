@@ -17,6 +17,13 @@ class ReleaseConsistencyTests(unittest.TestCase):
         self.assertEqual(product['version'], version)
         self.assertEqual(product['release_channel'], 'github-actions')
 
+        desktop = ROOT / 'windows/desktop'
+        package = json.loads((desktop / 'package.json').read_text(encoding='utf-8'))
+        lock = json.loads((desktop / 'package-lock.json').read_text(encoding='utf-8'))
+        self.assertEqual(package['version'], version)
+        self.assertEqual(lock['version'], version)
+        self.assertEqual(lock['packages']['']['version'], version)
+
         frontend = (ROOT / 'web/lib/product.ts').read_text(encoding='utf-8')
         self.assertRegex(
             frontend,

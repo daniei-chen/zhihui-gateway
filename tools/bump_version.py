@@ -82,6 +82,17 @@ def sync_surfaces(version: str) -> int:
         return 1
     frontend.write_text(replaced, encoding='utf-8', newline='\n')
 
+    desktop = ROOT / 'windows/desktop'
+    package = json.loads((desktop / 'package.json').read_text(encoding='utf-8'))
+    package['version'] = version
+    (desktop / 'package.json').write_text(
+        json.dumps(package, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
+    lock = json.loads((desktop / 'package-lock.json').read_text(encoding='utf-8'))
+    lock['version'] = version
+    lock['packages']['']['version'] = version
+    (desktop / 'package-lock.json').write_text(
+        json.dumps(lock, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
+
     # 两份更新日志必须逐字节相同。
     (ROOT / 'server/CHANGELOG.md').write_bytes((ROOT / 'CHANGELOG.md').read_bytes())
     print(f'  版本面已同步为 {version}')

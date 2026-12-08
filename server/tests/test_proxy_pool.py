@@ -160,6 +160,15 @@ class StrategyTest(_Base):
         second = config.resolve_account_proxy(self._auth('workbuddy-b.json'))
         self.assertNotEqual(first, second, 'least_connections 没挑空闲的那条')
 
+    def test_idle_route_can_be_selected_after_its_old_activity_expires(self):
+        from unittest import mock
+        self._pool(strategy='least_connections', interval_seconds=0)
+        config._RECENT_CALLS['px-a'] = [1.0] * 10
+        config._RECENT_CALLS['px-b'] = [100.0]
+        with mock.patch.object(config.time, 'time', return_value=110.0):
+            self.assertEqual(config.choose_pool_route(['px-a', 'px-b']), 'px-a')
+        self.assertEqual(config._RECENT_CALLS['px-a'], [])
+
     def test_interval_keeps_the_same_route(self) -> None:
         self._pool(strategy='round_robin', interval_seconds=300)
         first = config.resolve_account_proxy(self._auth('workbuddy-a.json'))

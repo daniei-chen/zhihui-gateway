@@ -34,6 +34,7 @@ let updateDownloadStarted = false;
 let manualUpdateCheck = false;
 let updateCheckTimer;
 let shutdownPromise;
+let managerShutdownTimeoutMs = 615000;
 
 if (process.env.ZH_DESKTOP_TEST_PORT) {
   app.commandLine.appendSwitch('remote-debugging-port', process.env.ZH_DESKTOP_TEST_PORT);
@@ -273,6 +274,8 @@ async function createServerEnvironment({payloadRoot, upstreamConfig, upstreamCon
   environment.WB_SECURE_COOKIE = 'false';
   environment.WB_PUBLIC_ORIGIN = '';
   environment.WB_TRUST_FORWARDED_HOST = '0';
+  environment.WB_DRAIN_TIMEOUT_SEC ||= '600';
+  managerShutdownTimeoutMs = (Number(environment.WB_DRAIN_TIMEOUT_SEC) + 15) * 1000;
   if (!environment.WB_ADMIN_PASSWORD) {
     environment.WB_ADMIN_PASSWORD = crypto.randomBytes(36).toString('base64url');
   }
@@ -604,7 +607,7 @@ function shutdownServices() {
         const timeout = setTimeout(() => {
           child.removeListener('exit', exited);
           reject(new Error('本机网关仍在结束请求，请稍后重试退出。'));
-        }, 35000);
+        }, managerShutdownTimeoutMs);
         function exited(code) {
           clearTimeout(timeout);
           if (code === 0) resolve();

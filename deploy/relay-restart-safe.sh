@@ -18,12 +18,71 @@ DIRECT=http://127.0.0.1:7866
 RELAY=http://127.0.0.1:7867
 UNIT=zhihui-rolling-relay.service
 
+[ "$(id -u)" = 0 ] || { echo '中继维护需要 root 运维入口' >&2; exit 1; }
+exec 9>/run/zh-release.lock
+flock -n 9 || { echo '发布正在执行，请等待当前事务结束' >&2; exit 1; }
+exec 8</root/backups/zhihui-v2/backup.lock
+flock -n 8 || { echo '恢复备份正在执行，请等待备份结束' >&2; exit 1; }
+work=$(mktemp -d /opt/zhihui-release/.relay-maintenance-XXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+
+# Capture generations before reload, then prove their gateway connections have
+# drained. The installed, pinned host verifier keeps unrelated DSH WebSockets
+# running and refuses any unclassified socket or live gateway connection.
+workers() {
+    /usr/bin/python3 -I -S -B - "$1" "$work/workers.json" <<'PY'
+import hashlib, json, re, runpy, sys
+from pathlib import Path
+entry = Path('/opt/zhihui-release/writer-guard/migration_entry.py')
+source = Path('/opt/zhihui-release/container-maintenance/maintenance.py')
+for leaf in (entry, source):
+    for path in (leaf, *leaf.parents):
+        info = path.lstat()
+        if path.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError('unsafe installed maintenance dependency')
+expected = re.search(r"^MAINTENANCE_SHA = '([0-9a-f]{64})'$", entry.read_text(), re.M)
+if not expected or hashlib.sha256(source.read_bytes()).hexdigest() != expected[1]:
+    raise RuntimeError('installed maintenance dependency drift')
+host = runpy.run_path(str(source))['Host']()
+journal = Path(sys.argv[2])
+if sys.argv[1] == 'capture':
+    master, rows = host.workers()
+    journal.write_text(json.dumps({'nginx_master': master, 'old_workers': rows}))
+else:
+    host.barrier(json.loads(journal.read_text()), timeout=600)
+PY
+}
+
+# Every inference listener must use the same map while the relay is removed.
+# A hard-coded loopback location would otherwise keep calling the stopped port.
+nginx -T 2>/dev/null | /usr/bin/python3 -c '
+import re, sys
+text = sys.stdin.read()
+if not text or re.search(r"proxy_pass\s+http://(?:127\.0\.0\.1|localhost|\[::1\]):7867(?:/|;|\s)", text):
+    raise SystemExit("nginx 仍有直写中继端口的 location，请先接入统一切流变量")
+'
+direct_code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$DIRECT/readyz" || true)
+[ "$direct_code" = 200 ] || { echo '主网关未就绪，中继维护未开始' >&2; exit 1; }
+
 switch_to() {
     local target="$1"
-    printf 'map $host $zhihui_relay_upstream {\n    default %s;\n}\n' "$target" > "$MAP"
-    # 配置写坏就绝不 reload：保留上一次的配置，本次调用以非零退出。
-    nginx -t >/dev/null 2>&1 || { echo "nginx -t 失败，未 reload（当前仍指向上次的目标）" >&2; return 1; }
-    nginx -s reload
+    cp -a -- "$MAP" "$work/map.before"
+    printf 'map $host $zhihui_relay_upstream {\n    default %s;\n}\n' "$target" > "$work/map.next"
+    chmod 644 "$work/map.next"
+    cp -- "$work/map.next" "$MAP.next"
+    mv -f -- "$MAP.next" "$MAP"
+    if ! nginx -t >/dev/null 2>&1; then
+        cp -a -- "$work/map.before" "$MAP.next"
+        mv -f -- "$MAP.next" "$MAP"
+        echo 'nginx -t 失败，已恢复磁盘配置，流量继续使用现有配置' >&2
+        return 1
+    fi
+    if ! nginx -s reload; then
+        cp -a -- "$work/map.before" "$MAP.next"
+        mv -f -- "$MAP.next" "$MAP"
+        nginx -t >/dev/null 2>&1 && nginx -s reload
+        return 1
+    fi
 }
 
 ready() {
@@ -34,8 +93,12 @@ ready() {
 }
 
 echo "1/4 把入站流量切到主服务（直连 $DIRECT）"
+workers capture
 switch_to "$DIRECT"
-sleep 1
+if ! workers drain; then
+    echo '旧 nginx 代仍有连接，中继继续运行，推理入口保持直连主服务' >&2
+    exit 1
+fi
 
 echo "2/4 重启 $UNIT"
 systemctl restart "$UNIT"
