@@ -1,5 +1,5 @@
 {
-  "base_commit": "875c1fc571c7d0ac22827407a9b9badabfffb021",
+  "base_commit": "b26cc90e0b7d840a1e5f92b401e93d260c0e1e36",
   "base_release": "v1.6.33",
   "candidate_only": true,
   "database_rollback": false,
@@ -11,10 +11,10 @@
   "repository": "daniei-chen/zhihui-gateway",
   "reviewed_patch_files": {
     ".env.example": "8498704291142503c0fd3af72899c6e187c28f97efe1d8c1a7fc46ce4c39d527",
-    ".github/workflows/desktop-release.yml": "b8cb7993a6c2c5546ebb5c5349ec8321d18bc0fc7cfe4aa356d5bdf6a65adaa9",
+    ".github/workflows/desktop-release.yml": "c098ae318af29d0cf99fa2d19fef58896b077e348849b3c69b9bdb1aefead74f",
     ".github/workflows/promote-images.yml": "ce1c5c05e3d1882d92a90dcb0731578ceb9f244164ee1c0c55bdd997851c37d5",
     ".github/workflows/quality.yml": "b54d163308450ff619e3692efedaa031d8401344fb34b3320b5ee2ce76a4959b",
-    ".github/workflows/release.yml": "e11db419ed75b7697a0dea75cbb64b0305f41136ed6481a78274808e4c3d081b",
+    ".github/workflows/release.yml": "b0d8e5d2bd79e36fa11e7d4405eb43f65fbae861a1609d4998bad15737a1ef34",
     ".gitignore": "bb84c6d201bda12ffddf9a322583b1a363d5584bf2f7bfe4a35a9c80366db7b9",
     ".mailmap": "45199ba03c688d7c8db197e61fedf4f0793e017dda6928bb2d62c77001c0f7ed",
     "CHANGELOG.md": "f6598431a0fec893618ec33279e56a6e9ffdf3c7e222612bc10447a56c2960d2",
