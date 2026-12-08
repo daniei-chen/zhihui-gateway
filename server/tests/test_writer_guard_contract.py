@@ -22,6 +22,13 @@ from launch_guard import writer_command, writer_environment  # noqa: E402
 
 
 class WriterGuardContractTests(unittest.TestCase):
+    def test_socket_activation_survives_the_guarded_exec_environment(self):
+        release = SimpleNamespace(root=Path('/opt/workbuddy-manager/releases/candidate'))
+        activation = {'LISTEN_FDS': '1', 'LISTEN_PID': '123', 'LISTEN_FDNAMES': 'workbuddy-web'}
+        environment = writer_environment({**activation, 'LISTEN_UNRELATED': 'discard'}, release)
+        self.assertEqual({name: environment[name] for name in activation}, activation)
+        self.assertNotIn('LISTEN_UNRELATED', environment)
+
     def test_writer_uses_managed_drain_launcher_and_shared_admission(self):
         release = SimpleNamespace(root=Path("/opt/workbuddy-manager/releases/candidate"))
         command = writer_command()

@@ -200,7 +200,11 @@ def writer_environment(source, release, *, helper=False, reconcile=False):
             raise Rejected('Python runtime override rejected')
     # Do not forward arbitrary inherited variables. Schema validation in the
     # application still rejects unknown WB_* configuration names.
-    env = {k: v for k, v in source.items() if k.startswith(('WB_', 'WB2API_'))}
+    # exec preserves the PID and the systemd listener. serve.py verifies that
+    # LISTEN_PID still belongs to this process before adopting descriptor 3.
+    env = {k: v for k, v in source.items()
+           if k.startswith(('WB_', 'WB2API_'))
+           or k in ('LISTEN_FDS', 'LISTEN_PID', 'LISTEN_FDNAMES')}
     env.update({'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C.UTF-8',
                 'LC_ALL': 'C.UTF-8', **_PYTHON_ENV,
                 'PYTHONPATH': str(release.root), 'WB_DATA_DIR': '/opt/workbuddy-manager/data',
