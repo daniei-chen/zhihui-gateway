@@ -218,9 +218,13 @@ raise SystemExit(result)
 
 @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'bash is required')
 class RollingFailureTests(unittest.TestCase):
-    def run_shell(self, source: str, *, env=None):
+    def run_shell(self, source: str, *, env=None, maintenance=None):
         with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run(['bash', '-c', source], cwd=directory,
+            script = Path(directory) / 'rollout.sh'
+            script.write_text(source)
+            if maintenance is not None:
+                (Path(directory) / 'relay-restart-safe.sh').write_text(maintenance)
+            result = subprocess.run(['bash', str(script)], cwd=directory,
                                     env={**os.environ, **(env or {})}, text=True,
                                     capture_output=True, timeout=10)
             log = Path(directory) / 'rollout.jsonl'
@@ -229,29 +233,24 @@ class RollingFailureTests(unittest.TestCase):
             routes = switches.read_text().splitlines() if switches.exists() else []
             return result, records, routes
 
-    def test_relay_restart_failure_keeps_verified_direct_target(self):
+    def test_relay_maintenance_failure_is_propagated_without_another_restart(self):
         result, _, routes = self.run_shell('''
 set -uo pipefail
 step() { :; }
 die() { printf '%s\\n' "$*" >&2; exit 1; }
-curl() { printf 200; }
-switch_inference() { printf '%s\\n' "$1" >> switches; }
-systemctl() { return 1; }
-RELAY=fake-relay
-''' + function('restart_relay') + '\nrestart_relay\n')
+systemctl() { exit 99; }
+''' + function('restart_relay') + '\nrestart_relay\n',
+            maintenance="printf 'direct\\n' >> switches\nexit 1\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(routes, ['direct'])
-        self.assertIn('保持在直连', result.stderr)
+        self.assertIn('中继维护未完成', result.stderr)
 
-    def test_unready_direct_target_does_not_move_traffic(self):
+    def test_missing_safe_maintenance_entry_does_not_move_traffic(self):
         result, _, routes = self.run_shell('''
 set -uo pipefail
 step() { :; }
 die() { exit 1; }
-curl() { printf 503; }
-switch_inference() { printf '%s\\n' "$1" >> switches; }
 systemctl() { exit 99; }
-RELAY=fake-relay
 ''' + function('restart_relay') + '\nrestart_relay\n')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(routes, [])

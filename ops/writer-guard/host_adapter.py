@@ -357,7 +357,7 @@ class Host:
         self.startup.verify(HELPER)
         marker = self.gate.marker(HELPER)
         if marker.exists() or marker.is_symlink():
-            raise Rejected('helper start gate is already blocked')
+            self.gate.release(self.permit, HELPER, self.startup)
         state = self.systemd.show(HELPER)
         if state['ActiveState'] == 'active' and state['SubState'] == 'running':
             return

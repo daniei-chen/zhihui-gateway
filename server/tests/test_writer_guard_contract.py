@@ -66,6 +66,37 @@ class WriterGuardContractTests(unittest.TestCase):
         helper_unit = (Path(__file__).parents[2] / 'deploy' /
                        'workbuddy-web-helper.service').read_text(encoding='utf-8')
         self.assertNotIn('Requires=workbuddy-web.service', helper_unit)
+        self.assertIn('ConditionPathExists=!/opt/zhihui-release/writer-state/'
+                      'workbuddy-web-helper.service.start-blocked', helper_unit)
+
+    def test_persistent_helper_gate_is_released_through_the_trusted_verifier(self):
+        host = host_adapter.Host.__new__(host_adapter.Host)
+        host._bound = mock.Mock()
+        host._load = lambda: {'mode': 'rolling'}
+        host.permit = object()
+        host.startup = mock.Mock()
+        host.gate = mock.Mock()
+        host.gate.marker.return_value.exists.return_value = True
+        host.systemd = mock.Mock()
+        host.systemd.show.return_value = {'ActiveState': 'inactive', 'SubState': 'dead'}
+        host.start_helper('record', 'candidate')
+        host.startup.verify.assert_called_once_with(systemd_adapter.HELPER)
+        host.gate.release.assert_called_once_with(host.permit, systemd_adapter.HELPER, host.startup)
+        host.systemd.command.assert_called_once_with(['start', systemd_adapter.HELPER])
+
+    def test_changed_helper_gate_never_launches_a_service(self):
+        host = host_adapter.Host.__new__(host_adapter.Host)
+        host._bound = mock.Mock()
+        host._load = lambda: {'mode': 'rolling'}
+        host.permit = object()
+        host.startup = mock.Mock()
+        host.gate = mock.Mock()
+        host.gate.marker.return_value.exists.return_value = True
+        host.gate.release.side_effect = host_adapter.Rejected('gate bytes changed')
+        host.systemd = mock.Mock()
+        with self.assertRaises(host_adapter.Rejected):
+            host.start_helper('record', 'candidate')
+        host.systemd.command.assert_not_called()
 
     def test_systemd_loads_an_inactive_helper_before_property_reads(self):
         calls = []

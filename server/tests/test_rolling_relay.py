@@ -170,6 +170,79 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'[DONE]', (await first).content)
         self.assertEqual(self.relay.snapshot()['active']['old'], 0)
 
+    async def test_retry_transfers_the_active_owner_to_the_backend_actually_serving(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                started.set()
+                await finish.wait()
+                yield b'data: [DONE]\n\n'
+        async def provider(request):
+            self.calls.append(request.url)
+            if len(self.calls) == 1:
+                atomic_json(self.path, {'epoch': 2, 'target': 'new'})
+                raise httpx.ConnectError('synthetic predecessor stopped', request=request)
+            return httpx.Response(200, stream=Body())
+        await self.client.aclose()
+        self.relay.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        with mock.patch.object(rollingrelay, 'STARTUP_RETRY_DELAY', 0):
+            operation = asyncio.create_task(self.request())
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertEqual(self.relay.snapshot()['active'], {'old': 0, 'new': 1})
+            finally:
+                finish.set()
+                result = await operation
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.relay.snapshot()['active'], {'old': 0, 'new': 0})
+
+    async def test_incomplete_upload_times_out_and_releases_admission_and_memory(self):
+        async def body():
+            yield b'partial'
+            await asyncio.Event().wait()
+        with mock.patch('server.config.GATEWAY_BODY_IDLE_TIMEOUT_S', 0.03):
+            response = await asyncio.wait_for(self.request(body=body()), 1)
+        self.assertEqual(response.status_code, 408)
+        self.assertEqual(response.json()['error']['code'], 'request_body_idle_timeout')
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+        self.assertEqual(sum(self.relay.active.values()), 0)
+        self.assertEqual(self.calls, [])
+
+    async def test_trickling_maintenance_response_has_one_deadline_and_is_closed(self):
+        closed = asyncio.Event()
+        class Trickle(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                while True:
+                    yield b' '
+                    await asyncio.sleep(0.01)
+            async def aclose(self):
+                closed.set()
+        async def provider(request):
+            self.calls.append(request.url)
+            return httpx.Response(503, headers={'retry-after': '1'}, stream=Trickle())
+        await self.client.aclose()
+        self.relay.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        with mock.patch.object(rollingrelay, 'ERROR_INSPECTION_TIMEOUT_S', 0.04):
+            result = await asyncio.wait_for(self.request(), 1)
+        self.assertEqual(result.status_code, 502)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(sum(self.relay.active.values()), 0)
+
+    async def test_inspected_response_closes_the_original_transport_stream(self):
+        closed = asyncio.Event()
+        class Refusal(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"error":{"code":"gateway_capacity_exceeded"}}'
+            async def aclose(self):
+                closed.set()
+        async def provider(request):
+            return httpx.Response(503, headers={'retry-after': '1'}, stream=Refusal())
+        await self.client.aclose()
+        self.relay.client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        self.assertEqual((await self.request()).status_code, 503)
+        self.assertTrue(closed.is_set())
+
     async def test_repeated_cancel_joins_socket_close_before_releasing_owner(self):
         began, closing, close_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
         class SlowClose(httpx.AsyncByteStream):

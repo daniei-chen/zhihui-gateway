@@ -410,6 +410,7 @@ STRATEGIES = ('priority', 'round_robin', 'random', 'least_connections')
 _RECENT_CALLS: dict[str, list[float]] = {}
 _RECENT_WINDOW = 60.0
 _ROUND_ROBIN = {'cursor': 0}
+_ROUTE_STATE_LOCK = threading.Lock()
 
 
 def _raw_routes() -> dict[str, dict]:
@@ -506,14 +507,15 @@ def note_route_use(name: str) -> None:
     if not name:
         return
     now = time.time()
-    bucket = _RECENT_CALLS.setdefault(name, [])
-    bucket.append(now)
     cutoff = now - _RECENT_WINDOW
-    while bucket and bucket[0] < cutoff:
-        bucket.pop(0)
-    if len(_RECENT_CALLS) > 500:
-        for key in [k for k, v in _RECENT_CALLS.items() if not v][:100]:
-            _RECENT_CALLS.pop(key, None)
+    with _ROUTE_STATE_LOCK:
+        _RECENT_CALLS[name] = [stamp for stamp in _RECENT_CALLS.get(name, [])
+                               if stamp >= cutoff] + [now]
+        if len(_RECENT_CALLS) > 500:
+            stale = [key for key, values in _RECENT_CALLS.items()
+                     if not values or values[-1] < cutoff]
+            for key in stale:
+                _RECENT_CALLS.pop(key, None)
 
 
 def choose_pool_route(names: list[str]) -> str:
@@ -525,10 +527,16 @@ def choose_pool_route(names: list[str]) -> str:
     if strategy == 'priority':
         return ordered[0]
     if strategy == 'round_robin':
-        cursor = _ROUND_ROBIN['cursor'] = (_ROUND_ROBIN['cursor'] + 1) % len(ordered)
+        with _ROUTE_STATE_LOCK:
+            cursor = _ROUND_ROBIN['cursor'] = (_ROUND_ROBIN['cursor'] + 1) % len(ordered)
         return ordered[cursor]
     if strategy == 'least_connections':
-        return min(ordered, key=lambda n: (len(_RECENT_CALLS.get(n, [])), ordered.index(n)))
+        cutoff = time.time() - _RECENT_WINDOW
+        with _ROUTE_STATE_LOCK:
+            for name in ordered:
+                _RECENT_CALLS[name] = [stamp for stamp in _RECENT_CALLS.get(name, [])
+                                       if stamp >= cutoff]
+            return min(ordered, key=lambda name: len(_RECENT_CALLS[name]))
     # random：按权重加权随机（权重越大越常被选中）
     total = sum(max(1, int(weights.get(n, 100))) for n in ordered)
     point = secrets.randbelow(total)

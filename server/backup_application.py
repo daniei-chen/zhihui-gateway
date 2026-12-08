@@ -20,10 +20,12 @@ if _SERVER_DIR not in sys.path:
 # 在非 POSIX 上根本加载不了，而那套判据与平台无关，得能单独验证。
 if __package__:
     from .recoverystate import (add_state_file, collect_state_entries,
-                                empty_archive_directories, uncovered_roots)
+                                empty_archive_directories, snapshot_database,
+                                sqlite_state, uncovered_roots)
 else:  # Standalone backup_application.py runs with isolated Python (-I).
     from recoverystate import (add_state_file, collect_state_entries,
-                               empty_archive_directories, uncovered_roots)
+                               empty_archive_directories, snapshot_database,
+                               sqlite_state, uncovered_roots)
 
 BASE=Path('/root/backups/workbuddy-daily')
 MANAGER=Path('/opt/workbuddy-manager')
@@ -425,31 +427,34 @@ def main():
                 users=MANAGER/'data/users.json', auths=GATEWAY/'auths', isolated=MANAGER/'data/user-portal-auths',
                 spool=MANAGER/'data/ledger-spool', destination=pair_root)
         database=Path(scratch)/'manager.db'
-        source=sqlite3.connect('file:'+str(MANAGER/'data/manager.db')+'?mode=ro',uri=True)
+        snapshot_database(MANAGER/'data/manager.db', database,
+                          maximum_bytes=MAX_DATABASE_BYTES)
         dest=sqlite3.connect(database)
-        page_size = source.execute('PRAGMA page_size').fetchone()[0]
-        deadline = time.monotonic() + 900
-        def progress(status, remaining, total):
-            if total * page_size > MAX_DATABASE_BYTES or time.monotonic() > deadline:
-                raise RuntimeError('database snapshot exceeds size or time budget')
         try:
-            source.backup(dest, pages=256, progress=progress)
-        except BaseException:
-            dest.close()
-            raise
+            count=dest.execute('SELECT count(*) FROM request_logs').fetchone()[0]
         finally:
-            source.close()
-        if dest.execute('PRAGMA quick_check').fetchone()[0]!='ok': raise RuntimeError('database snapshot invalid')
-        count=dest.execute('SELECT count(*) FROM request_logs').fetchone()[0]; dest.close()
+            dest.close()
+        entries, excluded, unexpected = collect_state_entries(MANAGER, GATEWAY, paired=pair is not None)
+        if unexpected:
+            raise RuntimeError('state root has unaccounted entries: '
+                               + json.dumps(unexpected, ensure_ascii=False)[:800])
+        databases = {}
+        for name, path in entries:
+            if not sqlite_state(path):
+                continue
+            size = path.stat().st_size
+            if (size > MAX_DATABASE_BYTES
+                    or shutil.disk_usage(scratch).free < size * 3 + MIN_FREE_BYTES):
+                raise RuntimeError('database snapshot exceeds recovery disk budget')
+            snapshot = Path(scratch) / ('state-%d.db' % len(databases))
+            snapshot_database(path, snapshot, maximum_bytes=MAX_DATABASE_BYTES)
+            databases[name] = snapshot
+        sqlite_checks = {}
         candidate = Path(scratch)/'application.tar.gz'
         with RecoveryArchive.open(candidate,'w:gz') as archive:
             if pair:
                 archive.add(pair_root, arcname='paired-ledgers')
-            entries, excluded, unexpected = collect_state_entries(MANAGER, GATEWAY, paired=pair is not None)
-            if unexpected:
-                raise RuntimeError('state root has unaccounted entries: '
-                                   + json.dumps(unexpected, ensure_ascii=False)[:800])
-            for path,name in [(GATEWAY/'auths','gateway/auths'),(GATEWAY/'data','gateway/data'),(MANAGER/'data','manager/data')]:
+            for path,name in [(GATEWAY/'auths','gateway/auths'),(GATEWAY/'data','gateway/data'),(MANAGER/'data','manager/data'),(MANAGER/'engine/var','manager/engine/var')]:
                 if path.is_dir() and not path.is_symlink() and any(item.is_file() for item in path.rglob('*')):
                     state_directories[name]=add_state_directory(archive,name,path)
             archive.add(database,arcname='manager/data/manager.db')
@@ -459,8 +464,14 @@ def main():
                 add_bytes(archive,'gateway/config.json',stable_json(gateway_config),uid=metadata.st_uid,gid=metadata.st_gid)
             covered={}
             for name,path in entries:
+                if any(name == database_name + suffix for database_name in databases
+                       for suffix in ('-wal', '-shm', '-journal')):
+                    excluded.append({'path': name, 'reason': 'SQLite 在线一致性快照已包含已提交状态'})
+                    continue
                 metadata=path.stat();state_owners[name]=(metadata.st_uid,metadata.st_gid)
-                if path.suffix=='.json':
+                if name in databases:
+                    add_state_file(archive, name, databases[name], owners=state_owners[name])
+                elif path.suffix=='.json':
                     add_bytes(archive,name,stable_json(path),uid=metadata.st_uid,gid=metadata.st_gid)
                 else:
                     add_state_file(archive,name,path)
@@ -472,6 +483,7 @@ def main():
                 for path in root.rglob('*'):
                     relative=path.relative_to(root)
                     if root==MANAGER and relative.parts[0]=='releases':continue
+                    if root==MANAGER and relative.parts[:2]==('engine','var'):continue
                     if root==MANAGER and relative.as_posix() in managed_names:continue
                     if any(part in ('.git','data','auths','venv','.local-config','backup','__pycache__','manager') or part.startswith(('preupgrade-backup','backup-')) for part in relative.parts): continue
                     if not path.is_file() or path.is_symlink() or '.bak' in path.name or '.pre-' in path.name: continue
@@ -535,13 +547,26 @@ def main():
             if con.execute('PRAGMA quick_check').fetchone()[0]!='ok': raise RuntimeError('restore check failed')
             if con.execute('SELECT count(*) FROM request_logs').fetchone()[0]!=count: raise RuntimeError('restore row mismatch')
             con.close()
+            sqlite_checks['manager/data/manager.db'] = 'ok'
+            for name in databases:
+                # Check bytes read back from the completed archive, not only
+                # the temporary snapshot that was handed to the compressor.
+                with archive.extractfile(name) as src, restored.open('wb') as dst:
+                    shutil.copyfileobj(src, dst, 1024*1024)
+                con=sqlite3.connect(restored)
+                try:
+                    if con.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                        raise RuntimeError('state database restore check failed')
+                finally:
+                    con.close()
+                sqlite_checks[name] = 'ok'
         # 同理：整包 400 MB 读进内存只为算一个哈希，也是 OOM 的一半原因。
         digest=hashlib.sha256()
         with candidate.open('rb') as handle:
             for block in iter(lambda: handle.read(1024*1024), b''):
                 digest.update(block)
         os.replace(candidate, output); output.chmod(0o600)
-        result={'path':str(output),'sha256':digest.hexdigest(),'bytes':output.stat().st_size,'verified_at':int(time.time()),'request_rows':count,'restore_check':'ok','paired_ledger_check':pair,'release_check':release_check,'state_owner_files_verified':len(state_owners),'state_owner_dirs_verified':len(state_directories),'state_coverage':coverage,'state_coverage_complete':coverage['complete'],'offsite':False,'retention':'retained pending offsite policy'}
+        result={'path':str(output),'sha256':digest.hexdigest(),'bytes':output.stat().st_size,'verified_at':int(time.time()),'request_rows':count,'restore_check':'ok','sqlite_restore_checks':sqlite_checks,'paired_ledger_check':pair,'release_check':release_check,'state_owner_files_verified':len(state_owners),'state_owner_dirs_verified':len(state_directories),'state_coverage':coverage,'state_coverage_complete':coverage['complete'],'offsite':False,'retention':'retained pending offsite policy'}
         # The local verified recovery remains available if publication fails.
         if Path('/root/backups/workbuddy-recovery/offsite.json').is_file():
             sys.path.insert(0,str(Path(__file__).resolve().parent))
