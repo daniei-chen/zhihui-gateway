@@ -190,6 +190,30 @@ const originReady = new Promise((resolve, reject) => {
       assert.deepEqual(result.httpFailures, [], 'unexpected HTTP errors or missing static/API fixtures');
       assert.deepEqual(result.blockedRequests, [], 'browser attempted a non-loopback request');
     };
+    for (const desktop of [false, true]) {
+      const consolePage = await context.newPage();
+      await consolePage.addInitScript(isDesktop => {
+        localStorage.setItem('zhihui-gateway:sidebar-collapsed', 'true');
+        if (isDesktop) window.zhihuiDesktop = {isDesktop: true};
+      }, desktop);
+      await consolePage.goto(origin + '/dashboard/');
+      const dock = consolePage.locator('[data-slot="dock-root"]');
+      await dock.locator('a[href="/accounts"]:visible').waitFor();
+      assert.equal(await consolePage.locator('.zh-console-sidebar').count(), 0);
+      const bounds = await consolePage.locator('#main-content').boundingBox();
+      assert.ok(Math.abs(bounds.x + bounds.width / 2 - 720) < 2,
+        'manager content must remain centered with an old sidebar preference');
+      await consolePage.screenshot({path: path.join(output,
+        desktop ? 'electron-manager-layout.png' : 'browser-manager-layout.png')});
+      await dock.locator('a[href="/accounts"]:visible').click();
+      await consolePage.waitForURL(/\/accounts\/?$/);
+      await consolePage.setViewportSize({width: 390, height: 844});
+      await consolePage.locator('[data-slot="dock-mobile-toggle"]').click();
+      await dock.locator('a[href="/dashboard"]:visible').waitFor();
+      await consolePage.close();
+      result.scenarios.push((desktop ? 'Electron' : 'browser')
+        + ' restores the centered manager layout and desktop/mobile dock with old sidebar preferences');
+    }
     const cfgEntered = deferred(), cfgRelease = deferred(), cfgRequests = [], apiCalls = [];
     let gatewayLimit = null;
     const gatewayLimitWrites = [];
