@@ -26,7 +26,8 @@ async function main() {
     clearTimeout(request.timeout);
     if (packet.error) request.reject(new Error(packet.error.message));
     else if (packet.result?.exceptionDetails) {
-      request.reject(new Error(packet.result.exceptionDetails.text || 'Electron 页面脚本执行失败。'));
+      const details = packet.result.exceptionDetails;
+      request.reject(new Error(details.exception?.description || details.text || 'Electron 页面脚本执行失败。'));
     } else request.resolve(packet.result);
   });
 
@@ -65,7 +66,29 @@ async function main() {
     return false;
   }
 
+  async function waitForNavigation(path, timeout = 15000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      try {
+        const ready = await evaluate(`(() => {
+          const visible = element => Boolean(element.getClientRects().length
+            && getComputedStyle(element).visibility !== 'hidden');
+          return [...document.querySelectorAll(
+            '[data-slot="dock-root"] a[href], .zh-console-sidebar-item[href]')]
+            .some(item => visible(item)
+              && new URL(item.href).pathname.replace(/\\/+$/, '') === ${JSON.stringify(path)});
+        })()`);
+        if (ready) return;
+      } catch {
+        // Wait for the new document and its client navigation to mount.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    throw new Error(`Electron 页面导航没有就绪：${path}`);
+  }
+
   try {
+    await waitForNavigation('/accounts');
     const initial = await evaluate(`(async () => {
       const visible = element => Boolean(element && element.getClientRects().length
         && getComputedStyle(element).visibility !== 'hidden');
@@ -94,7 +117,10 @@ async function main() {
         !initial.platforms.platforms[0]?.enabled) {
       throw new Error(`Electron 平台接口未通过验收：${JSON.stringify(initial?.platforms)}`);
     }
-    if (!initial.navigationReady || initial.loginForm || !initial.dockVisible) {
+    // The first install in the upgrade test intentionally runs the previous
+    // release, whose navigation can use a different layout. The upgraded
+    // release is checked separately below for the Manager dock layout.
+    if (!initial.navigationReady || initial.loginForm) {
       throw new Error(`Electron 控制台导航或免登录状态未通过验收：${JSON.stringify(initial)}`);
     }
 
@@ -111,6 +137,7 @@ async function main() {
     const accountsRouteChanged = await waitForPath('/accounts');
     if (!accountsRouteChanged) throw new Error('Electron 导航没有打开账号页面。');
 
+    await waitForNavigation('/dashboard');
     await evaluate(`(() => {
       const visible = element => Boolean(element && element.getClientRects().length
         && getComputedStyle(element).visibility !== 'hidden');
@@ -124,6 +151,7 @@ async function main() {
     const dashboardRouteChanged = await waitForPath('/dashboard');
     if (!dashboardRouteChanged) throw new Error('Electron 导航没有返回仪表盘。');
 
+    await waitForNavigation('/accounts');
     const finalState = await evaluate(`({url: location.href,
       navigationLayout: document.querySelector('.zh-console-sidebar') ? 'legacy-sidebar' : 'manager',
       dockVisible: Boolean(document.querySelector('[data-slot="dock-root"]')

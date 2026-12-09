@@ -27,6 +27,7 @@ def _open(path: Path):
     source = path.stat() if path.exists() else None
     if source is not None and not stat.S_ISREG(source.st_mode):
         raise OSError(errno.EINVAL, 'credential source must be regular')
+    owner = source or path.parent.stat()
     lock_path = path.with_name(path.name + '.refresh.lock')
     if lock_path.is_symlink():
         raise OSError(errno.EINVAL, 'credential lock must not be a symlink')
@@ -39,9 +40,9 @@ def _open(path: Path):
         if os.name != 'nt':
             if info.st_mode & 0o077:
                 raise OSError(errno.EPERM, 'unsafe credential lock permissions')
-            if source is not None and os.geteuid() == 0:
-                os.fchown(descriptor, source.st_uid, source.st_gid)
-            elif source is not None and info.st_uid != source.st_uid:
+            if os.geteuid() == 0:
+                os.fchown(descriptor, owner.st_uid, owner.st_gid)
+            elif info.st_uid != owner.st_uid:
                 raise OSError(errno.EPERM, 'credential lock ownership mismatch')
         return descriptor
     except BaseException:

@@ -2,10 +2,12 @@ import asyncio
 import copy
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from server import config, upstreamsvc
 from server.services import credentiallease, credentialrefresh, tencent, wb2api
 
 
@@ -21,6 +23,19 @@ class CredentialRefreshTest(unittest.IsolatedAsyncioTestCase):
         self.path.write_text(json.dumps(self.document), encoding='utf-8')
         self.payload = {'access_token': 'synthetic-old', 'refresh_token': 'synthetic-refresh',
                         'uid': 'synthetic-user'}
+        self._auth_dir = mock.patch.object(config, 'AUTH_DIR', self.root)
+        self._auth_dir.start()
+        self.addCleanup(self._auth_dir.stop)
+        self._upstreams = mock.patch.object(upstreamsvc, 'list_upstreams', return_value=[])
+        self._upstreams.start()
+        self.addCleanup(self._upstreams.stop)
+
+    async def test_invalid_stored_document_does_not_refresh(self):
+        self.path.write_text('[]', encoding='utf-8')
+        with mock.patch.object(tencent, 'refresh_token', new_callable=mock.AsyncMock) as upstream:
+            result = await credentialrefresh.refresh(self.path.name, self.payload, self.root)
+        self.assertFalse(result[0])
+        upstream.assert_not_awaited()
 
     async def test_success_and_failure_are_singleflight(self):
         for success in (True, False):
@@ -90,3 +105,82 @@ class CredentialRefreshTest(unittest.IsolatedAsyncioTestCase):
             result = await credentialrefresh.refresh(self.path.name, self.payload, self.root)
         self.assertTrue(result[0])
         self.assertEqual(json.loads(self.path.read_text()), changed)
+
+    async def test_transient_failure_cools_down_without_revoking_session(self):
+        upstream = mock.AsyncMock(return_value=(False, 'HTTP 401', {}))
+        with mock.patch.object(tencent, 'refresh_token', upstream):
+            first = await credentialrefresh.refresh(self.path.name, self.payload, self.root)
+            second = await credentialrefresh.refresh(self.path.name, self.payload, self.root)
+        self.assertFalse(first[0])
+        self.assertFalse(second[0])
+        self.assertEqual(upstream.await_count, 1)
+        state = credentialrefresh._status(
+            self.path, credentialrefresh.generation(self.document['auth']))
+        self.assertFalse(state['session_revoked'])
+        self.assertEqual(state['failures'], 1)
+        self.assertGreater(state['retry_at'], time.time())
+
+    async def test_revoked_generation_stops_refresh_until_new_login(self):
+        upstream = mock.AsyncMock(return_value=(False, 'revoked', {'session_revoked': True}))
+        with mock.patch.object(tencent, 'refresh_token', upstream):
+            first = await credentialrefresh.refresh(self.path.name, self.payload, self.root)
+            second = await credentialrefresh.refresh(self.path.name, self.payload, self.root)
+        self.assertTrue(first[2]['session_revoked'])
+        self.assertTrue(second[2]['session_revoked'])
+        self.assertEqual(upstream.await_count, 1)
+
+        document = copy.deepcopy(self.document)
+        document['auth'].update(accessToken='new-login-access', refreshToken='new-login-refresh')
+        self.path.write_text(json.dumps(document), encoding='utf-8')
+        payload = {**self.payload, 'access_token': 'new-login-access',
+                   'refresh_token': 'new-login-refresh'}
+        with mock.patch.object(tencent, 'refresh_token', mock.AsyncMock(return_value=(
+                True, 'ok', {'access_token': 'new-access', 'refresh_token': 'new-refresh'}))):
+            self.assertTrue((await credentialrefresh.refresh(
+                self.path.name, payload, self.root))[0])
+
+    async def test_duplicate_active_session_is_refused_in_registered_group(self):
+        other = self.root / 'another-group'
+        other.mkdir()
+        (other / self.path.name).write_text(json.dumps(self.document), encoding='utf-8')
+        with mock.patch.object(upstreamsvc, 'list_upstreams', return_value=[{'auth_dir': str(other)}]), \
+             mock.patch.object(tencent, 'refresh_token', mock.AsyncMock()) as upstream:
+            result = await credentialrefresh.refresh(self.path.name, self.payload, self.root)
+        self.assertFalse(result[0])
+        upstream.assert_not_awaited()
+
+    async def test_rotated_token_cannot_be_reused_from_restored_copy(self):
+        upstream = mock.AsyncMock(return_value=(True, 'ok', {
+            'access_token': 'rotated-access', 'refresh_token': 'rotated-refresh'}))
+        with mock.patch.object(tencent, 'refresh_token', upstream):
+            self.assertTrue((await credentialrefresh.refresh(
+                self.path.name, self.payload, self.root))[0])
+            self.path.write_text(json.dumps(self.document), encoding='utf-8')
+            self.assertFalse((await credentialrefresh.refresh(
+                self.path.name, self.payload, self.root))[0])
+        self.assertEqual(upstream.await_count, 1)
+
+    async def test_rotation_marker_survives_failed_credential_write(self):
+        upstream = mock.AsyncMock(return_value=(True, 'ok', {
+            'access_token': 'rotated-access', 'refresh_token': 'rotated-refresh'}))
+        with mock.patch.object(tencent, 'refresh_token', upstream):
+            with mock.patch.object(tencent, 'update_auth_tokens',
+                                  side_effect=OSError('synthetic disk error')):
+                self.assertFalse((await credentialrefresh.refresh(
+                    self.path.name, self.payload, self.root))[0])
+            self.assertFalse((await credentialrefresh.refresh(
+                self.path.name, self.payload, self.root))[0])
+        self.assertEqual(upstream.await_count, 1)
+
+    async def test_flat_credential_file_retains_its_format(self):
+        document = {'uid': 'synthetic-user', 'accessToken': 'synthetic-old',
+                    'refreshToken': 'synthetic-refresh', 'custom': 1}
+        self.path.write_text(json.dumps(document), encoding='utf-8')
+        with mock.patch.object(tencent, 'refresh_token', mock.AsyncMock(return_value=(
+                True, 'ok', {'access_token': 'rotated-access'}))):
+            self.assertTrue((await credentialrefresh.refresh(
+                self.path.name, self.payload, self.root))[0])
+        actual = json.loads(self.path.read_text(encoding='utf-8'))
+        self.assertNotIn('auth', actual)
+        self.assertEqual(actual['custom'], 1)
+        self.assertEqual(actual['accessToken'], 'rotated-access')

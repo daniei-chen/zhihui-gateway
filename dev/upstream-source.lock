@@ -2,5 +2,5 @@
 # Update this file only after reviewing the new snapshot and its patch set.
 release=upstream-src
 asset=workbuddy2api-src.tar.gz
-sha256=d08dde5c74a8f57046d1eb0fbe9a9daaf30e6ce079afc53733d1b7552af2e574
-bytes=7441139
+sha256=5dc368af3322bd13e9c76944841f41ebde3429e8edcfe1cdf8f1b4c0494e0725
+bytes=7447634

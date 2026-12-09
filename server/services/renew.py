@@ -52,7 +52,7 @@ import logging
 import time
 from pathlib import Path
 
-from .. import db, upstreamsvc
+from .. import config, db, upstreamsvc
 from . import tencent, wb2api
 from .errtext import err_text
 
@@ -105,12 +105,12 @@ def _iter_accounts():
     这种错误完全看不出来。
     """
     dirs: list[Path | None] = [None]
-    seen: set[str] = set()
+    seen: set[Path] = {config.AUTH_DIR.resolve()}
     for up in upstreamsvc.list_upstreams(include_default=False):
         raw = str(up.get('auth_dir') or '').strip()
-        if not raw or raw in seen:
+        if not raw or Path(raw).resolve() in seen:
             continue
-        seen.add(raw)
+        seen.add(Path(raw).resolve())
         dirs.append(Path(raw))
     for d in dirs:
         for acct in wb2api.list_auth_accounts(d):
