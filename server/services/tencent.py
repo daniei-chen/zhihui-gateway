@@ -460,7 +460,7 @@ def update_auth_tokens(filename: str, fields: dict,
         if not isinstance(raw, dict):
             raise ValueError('账号文件格式异常，已放弃写入')
 
-        auth = raw.get('auth')
+        auth = raw.get('auth', raw)
         if not isinstance(auth, dict):
             auth = {}
             raw['auth'] = auth
@@ -648,20 +648,29 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     except Exception as exc:  # noqa: BLE001
         return False, f'刷新异常: {err_text(exc)}', {}
 
-    if resp.status_code >= 400:
-        # 12153 / session dead 的典型表现：refreshToken 也失效了，只能重新登录。
-        # 说清楚「该重新扫码」比让用户反复点刷新有用。
-        return False, (f'刷新失败（HTTP {resp.status_code}）——'
-                       '若反复失败说明登录态已失效，需重新扫码或登录'), {}
-
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001
+        if resp.status_code >= 400:
+            return False, f'刷新失败（HTTP {resp.status_code}），请稍后重试', {}
         return False, '刷新响应不是 JSON', {}
 
-    # 上游可能把结果包在 data 里（与登录接口同风格），两种形态都认
     body = (data.get('data') if isinstance(data, dict)
             and isinstance(data.get('data'), dict) else data)
+    if isinstance(body, dict):
+        # A proxy's plain 401 is not evidence that the refresh family was revoked.
+        code = str(body.get('code', data.get('code', '')))
+        error = str(body.get('error', '')).lower()
+        message = str(body.get('msg') or body.get('message')
+                      or body.get('error_description') or '').lower()
+        if (code == '12153' or error == 'invalid_grant' or 'invalid_grant' in message
+                or 'refresh token revoked' in message
+                or 'offline user session not found' in message):
+            return False, '上游已撤销登录会话，需重新扫码或登录', {'session_revoked': True}
+    if resp.status_code >= 400:
+        return False, f'刷新失败（HTTP {resp.status_code}），请稍后重试', {}
+
+    # 上游可能把结果包在 data 里（与登录接口同风格），两种形态都认
     if not isinstance(body, dict):
         return False, '刷新响应格式异常', {}
     new_access = str(body.get('accessToken') or '')

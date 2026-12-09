@@ -44,25 +44,26 @@ class RefreshAllTokensOrchestrationTest(unittest.TestCase):
 
         reload_calls: list = []
 
-        async def fake_reload(upstream=None):
-            reload_calls.append(upstream)
-            return reload_result
+        def fake_reload(uid, *, upstream=None):
+            reload_calls.append(uid)
+            return reload_result[0]
 
         with mock.patch.object(accounts.wb2api, 'list_auth_accounts',
                                lambda auth_dir=None: account_list), \
              mock.patch.object(accounts, '_refresh_one_token', fake_refresh), \
-             mock.patch.object(accounts.reload, 'restart_now', fake_reload), \
-             mock.patch.object(accounts.accountguard, 'guard_account_action') as guard:
+             mock.patch.object(accounts.reload, 'request_reload_or_restart', fake_reload), \
+             mock.patch.object(accounts.reload, 'restart_now') as restart, \
+             mock.patch.object(accounts.accountguard, '_WINDOW',
+                               accounts.accountguard._SlidingWindow(60, 0)):
             request = Request({'type': 'http', 'method': 'POST',
                                'path': '/api/accounts/refresh-tokens', 'headers': []})
             out = asyncio.run(accounts.refresh_all_tokens(request, upstream_id=None,
                                                          user={'role': 'admin'}))
-            guard.assert_called_once_with(request, count=len(account_list),
-                what='一键刷新全部 Token', batch=True, enforce_batch_max=False)
+            restart.assert_not_called()
         return out, reload_calls
 
-    def test_aggregates_and_reloads_once(self) -> None:
-        """3 个号里 2 成功 1 失败：分母/成功数/失败清单正确，且只重载一次。"""
+    def test_aggregates_and_observes_successful_accounts_without_restart(self) -> None:
+        """成功账号安排热加载观察，保留在途流。"""
         accts = [_account('a'), _account('b'), _account('c')]
         results = {
             'a.json': {'ok': True, 'message': '刷新成功', 'nickname': 'a',
@@ -80,7 +81,7 @@ class RefreshAllTokensOrchestrationTest(unittest.TestCase):
         self.assertIn('c', out['failed'][0])
         self.assertIn('refreshToken', out['failed'][0])
         self.assertTrue(out['reload_triggered'])
-        self.assertEqual(len(reload_calls), 1, '批量刷新必须只重载一次上游')
+        self.assertEqual(reload_calls, ['uid-a', 'uid-b'])
 
     def test_all_failed_does_not_reload(self) -> None:
         """一个都没成功就不重载：重载治不了失效的 refreshToken。"""
@@ -104,6 +105,17 @@ class RefreshAllTokensOrchestrationTest(unittest.TestCase):
         self.assertEqual(out['succeeded'], 0)
         self.assertEqual(reload_calls, [])
 
+    def test_large_pool_serializes_and_skips_panel_disabled_accounts(self) -> None:
+        accts = [_account(str(index)) for index in range(12)]
+        accts.append({**_account('disabled'), 'disabled_by_panel': True})
+        results = {account['file']: {'ok': True, 'message': 'ok',
+                                    'nickname': account['nickname'],
+                                    'uid': account['uid']}
+                   for account in accts if not account.get('disabled_by_panel')}
+        out, calls = self._run(accts, results)
+        self.assertEqual(out['total'], 12)
+        self.assertEqual(calls, [account['uid'] for account in accts[:-1]])
+
     def test_reload_failure_is_reported(self) -> None:
         """续期成功但重载失败：照实说出来，不冒充「已生效」。"""
         accts = [_account('a')]
@@ -112,7 +124,7 @@ class RefreshAllTokensOrchestrationTest(unittest.TestCase):
         out, _ = self._run(accts, results, reload_result=(False, '容器未运行'))
         self.assertTrue(out['succeeded'])
         self.assertFalse(out['reload_triggered'])
-        self.assertIn('容器未运行', out['reload_error'])
+        self.assertTrue(out['reload_error'])
 
 
 class RefreshOneTokenTest(unittest.TestCase):

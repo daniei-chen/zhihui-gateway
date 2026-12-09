@@ -2192,14 +2192,11 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
             'uid': uid, 'expires_at': fields.get('expires_at')}
 
 
-def _refresh_reload_tail(group: dict, reloaded: bool, reload_error: str) -> str:
+def _refresh_reload_tail(reloaded: bool) -> str:
     """重载结果 → 追在成功文案后面的那句话（单账号 / 批量共用）。"""
     if reloaded:
-        return '，上游已重载生效'
-    if group['is_default'] or str(group.get('container') or '').strip():
-        return f'；上游重载失败：{reload_error}，请在宿主机重启上游容器'
-    # 分组没登记容器名：不猜也不冒报错——上游的 auths 热加载会自己收录
-    return f'；{reload_error}；新凭证将由该分组的上游热加载（约 5 秒）自动收录'
+        return '，正在等待上游热加载新凭证'
+    return '，凭证已保存，请在账号页核对上游热加载状态'
 
 
 @router.post('/accounts/{filename}/refresh')
@@ -2224,21 +2221,15 @@ async def account_refresh(filename: str, upstream_id: int | None = Query(None),
     if not result['ok']:
         return {'ok': False, 'message': result['message']}
 
-    # restart_now() 返回 (ok, message) 二元组，必须解包：直接当布尔用会因为
-    # 非空元组恒为真，从而在重载失败时仍报「已重载生效」（且 reload_triggered
-    # 会变成数组、与前端声明的 boolean 不符）。
-    reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
+    # Credential writes are observed by the engine's directory watcher.
+    # An explicit engine restart would interrupt requests already streaming.
+    reloaded = reload.request_reload_or_restart(result['uid'], upstream=_reload_target(group))
     return {
         'ok': True,
-        'message': result['message'] + _refresh_reload_tail(group, reloaded, reload_error),
+        'message': result['message'] + _refresh_reload_tail(reloaded),
         'reload_triggered': reloaded,
         'expires_at': result.get('expires_at'),
     }
-
-
-def _refresh_semaphore() -> asyncio.Semaphore:
-    """限制刷新并发数：太高容易触发腾讯风控，太低又会拖到前端超时。"""
-    return asyncio.Semaphore(config.REFRESH_CONCURRENCY)
 
 
 @router.post('/accounts/refresh-tokens')
@@ -2247,29 +2238,22 @@ async def refresh_all_tokens(request: Request,
                              user: dict = Depends(security.require_admin)) -> dict:
     """一键刷新**所有**账号的 accessToken（issue #40 的批量版）。
 
-    单个账号的「刷新 Token」已经在真续期（见 `account_refresh`），但账号一多就得
-    逐个点。这里用同一份实现并发跑一遍，最后**只重载一次上游**——若照着单账号
-    端点每个号各重载一次，14 个号会把上游重启 14 遍，既慢又会打断在途请求。
-
-    并发上限见 `WB_REFRESH_CONCURRENCY`（默认 3，与签到同口径）：刷新要过腾讯的
-    风控接口，并发太高可能被当成异常来源。返回逐条结果，好让界面说清是「全部
-    续期成功」还是「哪几个 refreshToken 已失效、需要重新扫码」。
+    按账号串行执行，出口间隔由共享刷新服务控制。凭证通过热加载生效，
+    已经开始的推理可以继续完成。
     """
     group = _group(upstream_id)
     base_dir = _require_dir(group)
     # 出口闸门（2026-11-19 批量吊销事故后新增）：一键刷新会向腾讯逐个账号
     # 换 token，属于最容易触发风控的批量动作，必须先过闸门。
+    accounts = [account for account in wb2api.list_auth_accounts(base_dir)
+                if not account.get('disabled_by_panel')]
     accountguard.guard_account_action(
-        request, count=len(wb2api.list_auth_accounts(base_dir)),
+        request, count=len(accounts),
         what='一键刷新全部 Token', batch=True, enforce_batch_max=False,
     )
-    accounts = wb2api.list_auth_accounts(base_dir)
-    sem = _refresh_semaphore()
-
     async def one(acc: dict) -> dict:
         filename = acc['file']
-        async with sem:
-            r = await _refresh_one_token(filename, base_dir)
+        r = await _refresh_one_token(filename, base_dir)
         return {
             'file': filename,
             'nickname': r['nickname'] or str(acc.get('nickname') or ''),
@@ -2278,18 +2262,25 @@ async def refresh_all_tokens(request: Request,
             'message': r['message'],
         }
 
-    results = await _gather_rows(accounts, one, lambda acc, exc: {
-        'file': acc.get('file', ''), 'nickname': str(acc.get('nickname') or ''),
-        'uid': str(acc.get('uid') or ''), 'ok': False,
-        'message': f'刷新令牌异常: {err_text(exc)}'})
+    results = []
+    for acc in accounts:
+        try:
+            results.append(await one(acc))
+        except Exception as exc:  # noqa: BLE001
+            results.append({
+                'file': acc.get('file', ''), 'nickname': str(acc.get('nickname') or ''),
+                'uid': str(acc.get('uid') or ''), 'ok': False,
+                'message': f'刷新令牌异常: {err_text(exc)}'})
     succeeded = sum(1 for r in results if r['ok'])
     failed = [f"{r['nickname'] or r['uid'][:12]}: {r['message']}"
               for r in results if not r['ok']]
 
     # 一个都没成功就不重载：重载既不续期，也治不了 refreshToken 失效。
-    reloaded, reload_error = False, ''
+    reloaded = False
     if succeeded > 0:
-        reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
+        observed = [reload.request_reload_or_restart(row['uid'], upstream=_reload_target(group))
+                    for row in results if row['ok']]
+        reloaded = all(observed)
 
     return {
         'total': len(results),
@@ -2297,7 +2288,7 @@ async def refresh_all_tokens(request: Request,
         'failed': failed,
         'results': results,
         'reload_triggered': reloaded,
-        'reload_error': '' if (not succeeded or reloaded) else reload_error,
+        'reload_error': '' if (not succeeded or reloaded) else '请在账号页核对上游热加载状态',
     }
 
 

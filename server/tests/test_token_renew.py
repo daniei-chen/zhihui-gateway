@@ -137,10 +137,20 @@ class RefreshTokenTest(unittest.TestCase):
         self.assertEqual(calls, [], '没有 refreshToken 就不该发请求')
         self.assertEqual(fields, {})
 
-    def test_http_error_mentions_relogin(self) -> None:
+    def test_plain_http_error_is_retryable(self) -> None:
         (ok, msg, _f), _ = _refresh(_Resp(401, {'error': 'x'}), self._auth())
         self.assertFalse(ok)
-        self.assertIn('重新扫码', msg, '该告诉用户刷新失败就得重新登录')
+        self.assertIn('稍后重试', msg)
+        self.assertNotIn('session_revoked', _f)
+
+    def test_explicit_revocation_requires_login(self) -> None:
+        for payload in ({'code': 12153, 'msg': 'refresh token revoked'},
+                        {'error': 'invalid_grant', 'error_description': 'revoked'},
+                        {'data': {'code': 12153, 'msg': 'Offline user session not found'}}):
+            (ok, message, fields), _ = _refresh(_Resp(401, payload), self._auth())
+            self.assertFalse(ok)
+            self.assertTrue(fields['session_revoked'])
+            self.assertIn('重新扫码', message)
 
     def test_response_without_access_token_fails(self) -> None:
         ok, msg, _ = _refresh(_Resp(200, {'refreshToken': 'rt-2'}), self._auth())[0]

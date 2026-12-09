@@ -166,6 +166,7 @@ def guard_account_action(
     count: int = 1,
     what: str = '账号操作',
     batch: bool = False,
+    enforce_batch_max: bool = True,
 ) -> None:
     """账号级动作的统一闸门。不通过就抛 429/403，绝不静默放行。
 
@@ -199,7 +200,7 @@ def guard_account_action(
             )
 
     # 2. 单次批量不得超过批大小上限。
-    if batch and count > DEFAULT_BATCH_MAX:
+    if batch and enforce_batch_max and count > DEFAULT_BATCH_MAX:
         raise HTTPException(
             status_code=400,
             detail=(f'{what}：单次最多处理 {DEFAULT_BATCH_MAX} 个账号，本次请求 {count} 个。'

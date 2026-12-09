@@ -1,0 +1,1065 @@
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index eb8bc53..ef2587c 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -21,7 +21,9 @@ import (
+ // Auth 是归一化后的账号凭证（来源可以是插件 OAuth 嵌套形或手写扁平形）。
+ type Auth struct {
+ 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
+-	mu sync.Mutex
++	mu         sync.Mutex
++	refreshMu  sync.Mutex
++	generation string
+ 
+ 	AccessToken  string
+ 	RefreshToken string
+@@ -345,6 +347,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 	if strings.TrimSpace(a.AccessToken) == "" {
+ 		return nil, fmt.Errorf("parse_error: missing accessToken")
+ 	}
++	a.generation = credentialGeneration(a.AccessToken, a.RefreshToken)
+ 	return &a, nil
+ }
+ 
+@@ -352,6 +355,18 @@ func Parse(raw []byte) (*Auth, error) {
+ // 全程持 a.mu：防止与 RefreshToken 修改 token 字段并发，杜绝写回半更新。
+ // 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件。
+ func (a *Auth) SaveAtomic() error {
++	if a.FilePath == "" {
++		return fmt.Errorf("no FilePath set")
++	}
++	release, err := acquireRefreshFile(a.FilePath)
++	if err != nil {
++		return err
++	}
++	defer release()
++	return a.saveAtomic()
++}
++
++func (a *Auth) saveAtomic() error {
+ 	a.mu.Lock()
+ 	defer a.mu.Unlock()
+ 	if strings.TrimSpace(a.AccessToken) == "" {
+@@ -360,6 +375,22 @@ func (a *Auth) SaveAtomic() error {
+ 	if a.FilePath == "" {
+ 		return fmt.Errorf("no FilePath set")
+ 	}
++	var existing map[string]any
++	if raw, err := os.ReadFile(a.FilePath); err == nil {
++		current, err := Parse(raw)
++		if err != nil {
++			return err
++		}
++		if a.UID != current.UID || a.generation != "" && a.generation != current.generation {
++			return fmt.Errorf("credential generation changed; stale save refused")
++		}
++		// Keep the Manager's current account metadata during token-only saves.
++		if err := json.Unmarshal(raw, &existing); err != nil {
++			return err
++		}
++	} else if !os.IsNotExist(err) {
++		return err
++	}
+ 	doc := map[string]any{
+ 		"auth": map[string]any{
+ 			"accessToken":  a.AccessToken,
+@@ -391,6 +422,32 @@ func (a *Auth) SaveAtomic() error {
+ 	if a.Weight != 0 {
+ 		doc["weight"] = a.Weight
+ 	}
++	if existing != nil {
++		for _, key := range []string{"device_token", "proxy", "weight"} {
++			delete(doc, key)
++			if value, ok := existing[key]; ok {
++				doc[key] = value
++			}
++		}
++		if account, ok := existing["account"].(map[string]any); ok {
++			doc["account"] = account
++		}
++	}
++	// Preserve fields written by Manager and future upstream clients.
++	for key, value := range existing {
++		if _, known := doc[key]; !known {
++			doc[key] = value
++		}
++	}
++	for _, key := range []string{"auth", "account"} {
++		previous, _ := existing[key].(map[string]any)
++		next := doc[key].(map[string]any)
++		for field, value := range previous {
++			if _, known := next[field]; !known {
++				next[field] = value
++			}
++		}
++	}
+ 	raw, err := json.MarshalIndent(doc, "", "  ")
+ 	if err != nil {
+ 		return err
+@@ -399,7 +456,22 @@ func (a *Auth) SaveAtomic() error {
+ 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+ 		return err
+ 	}
+-	return os.Rename(tmp, a.FilePath)
++	if err := os.Rename(tmp, a.FilePath); err != nil {
++		return err
++	}
++	a.generation = credentialGeneration(a.AccessToken, a.RefreshToken)
++	return nil
++}
++
++// SameCredentials compares snapshots without retaining both account locks.
++func (a *Auth) SameCredentials(other *Auth) bool {
++	a.mu.Lock()
++	left := credentialGeneration(a.AccessToken, a.RefreshToken)
++	a.mu.Unlock()
++	other.mu.Lock()
++	right := credentialGeneration(other.AccessToken, other.RefreshToken)
++	other.mu.Unlock()
++	return left == right
+ }
+ 
+ // AuthFileGlob auth 文件的统一 glob 模式（宽侧：workbuddy*.json）。
+diff --git a/internal/auth/auth_test.go b/internal/auth/auth_test.go
+index 8042eda..c2bd961 100644
+--- a/internal/auth/auth_test.go
++++ b/internal/auth/auth_test.go
+@@ -1,6 +1,7 @@
+ package auth
+ 
+ import (
++	"encoding/json"
+ 	"io"
+ 	"log"
+ 	"os"
+@@ -140,6 +141,69 @@ func TestSaveAtomicPreservesDeviceToken(t *testing.T) {
+ 	}
+ }
+ 
++func TestSaveAtomicPreservesManagerMetadata(t *testing.T) {
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "workbuddy-u1.json")
++	raw := []byte(`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":1,"domain":"","realm":"cn","manager_marker":"kept"},"account":{"uid":"u1","nickname":"Manager name","manager_id":"kept"},"device_token":"device","proxy":"route-a","weight":3,"future":{"kept":true}}`)
++	if err := os.WriteFile(fp, raw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	a, err := Parse(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a.FilePath = fp
++	a.ExpiresAt = 2
++	if err := a.SaveAtomic(); err != nil {
++		t.Fatalf("save: %v", err)
++	}
++	var got map[string]any
++	data, err := os.ReadFile(fp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := json.Unmarshal(data, &got); err != nil {
++		t.Fatal(err)
++	}
++	if got["proxy"] != "route-a" || got["weight"] != float64(3) || got["device_token"] != "device" {
++		t.Fatalf("manager settings were lost: %s", data)
++	}
++	if got["future"].(map[string]any)["kept"] != true || got["account"].(map[string]any)["manager_id"] != "kept" || got["auth"].(map[string]any)["manager_marker"] != "kept" {
++		t.Fatalf("unknown metadata was lost: %s", data)
++	}
++	if got["account"].(map[string]any)["nickname"] != "Manager name" {
++		t.Fatalf("current account metadata was lost: %s", data)
++	}
++}
++
++func TestSaveAtomicRejectsStaleCredentialGeneration(t *testing.T) {
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "workbuddy-u1.json")
++	original := []byte(`{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`)
++	if err := os.WriteFile(fp, original, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	a, err := Parse(original)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a.FilePath = fp
++	newer := []byte(`{"auth":{"accessToken":"new-at","refreshToken":"new-rt","expiresAt":2,"domain":""},"account":{"uid":"u1"}}`)
++	if err := os.WriteFile(fp, newer, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.SaveAtomic(); err == nil || !strings.Contains(err.Error(), "generation changed") {
++		t.Fatalf("stale save error=%v, want generation changed", err)
++	}
++	actual, err := os.ReadFile(fp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(actual) != string(newer) {
++		t.Fatalf("stale save changed current credentials: %s", actual)
++	}
++}
++
+ // TestLoadDirBackfillsRealm 存量迁移：LoadDir 加载目录时对空 realm 的 auth 自动
+ // backfill + SaveAtomic；已有 realm 的保持原值（不被 domain 覆盖）；文件全部带标识。
+ func TestLoadDirBackfillsRealm(t *testing.T) {
+diff --git a/internal/auth/refresh.go b/internal/auth/refresh.go
+new file mode 100644
+index 0000000..c92a20a
+--- /dev/null
++++ b/internal/auth/refresh.go
+@@ -0,0 +1,320 @@
++package auth
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math"
++	"os"
++	"path/filepath"
++	"strconv"
++	"time"
++)
++
++var ErrSessionRevoked = errors.New("upstream session revoked; log in again")
++
++func configuredRefreshInterval() (time.Duration, error) {
++	perMinute := 60
++	if raw, ok := os.LookupEnv("WB_ACCOUNT_ACTION_PER_MINUTE"); ok {
++		value, err := strconv.Atoi(raw)
++		if err != nil {
++			return 0, fmt.Errorf("invalid WB_ACCOUNT_ACTION_PER_MINUTE")
++		}
++		if value < 1 {
++			value = 1
++		}
++		perMinute = value
++	}
++
++	minInterval := 1.0
++	if raw, ok := os.LookupEnv("WB_ACCOUNT_ACTION_MIN_INTERVAL"); ok {
++		value, err := strconv.ParseFloat(raw, 64)
++		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
++			return 0, fmt.Errorf("invalid WB_ACCOUNT_ACTION_MIN_INTERVAL")
++		}
++		minInterval = math.Max(0, value)
++	}
++	maxDuration := float64(time.Duration(1<<63 - 1))
++	if minInterval > maxDuration/float64(time.Second) {
++		return 0, fmt.Errorf("WB_ACCOUNT_ACTION_MIN_INTERVAL is too large")
++	}
++
++	rateInterval := time.Minute / time.Duration(perMinute)
++	configuredInterval := time.Duration(minInterval * float64(time.Second))
++	if configuredInterval > rateInterval {
++		return configuredInterval, nil
++	}
++	return rateInterval, nil
++}
++
++type refreshState struct {
++	Generation     string  `json:"generation"`
++	SessionRevoked bool    `json:"session_revoked"`
++	Failures       int     `json:"failures"`
++	RetryAt        float64 `json:"retry_at"`
++}
++
++func credentialGeneration(access, refresh string) string {
++	raw, _ := json.Marshal([]string{access, refresh})
++	sum := sha256.Sum256(raw)
++	return hex.EncodeToString(sum[:])
++}
++
++// WithRefresh holds the same per-file lease as Manager until rotation is saved.
++// A reloaded object adopts a newer disk generation without reusing its old token.
++func (a *Auth) WithRefresh(rotate func() error) error {
++	a.mu.Lock()
++	requested := credentialGeneration(a.AccessToken, a.RefreshToken)
++	a.mu.Unlock()
++	a.refreshMu.Lock()
++	defer a.refreshMu.Unlock()
++	if a.FilePath == "" {
++		a.mu.Lock()
++		changed := requested != credentialGeneration(a.AccessToken, a.RefreshToken)
++		a.mu.Unlock()
++		if changed {
++			return nil
++		}
++		return rotate()
++	}
++	release, err := acquireRefreshFile(a.FilePath)
++	if err != nil {
++		return err
++	}
++	defer release()
++	raw, err := os.ReadFile(a.FilePath)
++	if err != nil {
++		return err
++	}
++	current, err := Parse(raw)
++	if err != nil {
++		return err
++	}
++	markerPath := ""
++	if current.RefreshToken != "" {
++		markerPath = refreshUsedPath(a.FilePath, current.RefreshToken)
++		markerRelease, err := acquireRefreshFile(markerPath)
++		if err != nil {
++			return err
++		}
++		defer markerRelease()
++		if err := safeRefreshPath(markerPath); err != nil {
++			return err
++		}
++		if _, err := os.Lstat(markerPath); err == nil {
++			return fmt.Errorf("refresh token already consumed; reload latest credentials or log in again")
++		} else if !os.IsNotExist(err) {
++			return err
++		}
++	}
++	a.mu.Lock()
++	if current.UID != a.UID {
++		a.mu.Unlock()
++		return fmt.Errorf("credential identity changed; reload required")
++	}
++	changed := requested != current.generation
++	if changed {
++		a.AccessToken, a.RefreshToken = current.AccessToken, current.RefreshToken
++		a.ExpiresAt, a.Domain, a.realm = current.ExpiresAt, current.Domain, current.realm
++	}
++	a.generation = current.generation
++	a.mu.Unlock()
++	if changed {
++		return nil
++	}
++	files, err := LoadAuthFiles(filepath.Dir(a.FilePath))
++	if err != nil {
++		return err
++	}
++	for _, file := range files {
++		if filepath.Clean(file) == filepath.Clean(a.FilePath) {
++			continue
++		}
++		raw, err := os.ReadFile(file)
++		if err != nil {
++			continue
++		}
++		duplicate, err := Parse(raw)
++		if err == nil && duplicate.UID == current.UID && duplicate.RefreshToken == current.RefreshToken {
++			return fmt.Errorf("duplicate active credential session; keep one refresh source")
++		}
++	}
++	statePath := a.FilePath + ".refresh-state"
++	if err := safeRefreshPath(statePath); err != nil {
++		return err
++	}
++	var state refreshState
++	if raw, err := os.ReadFile(statePath); err == nil {
++		if err := json.Unmarshal(raw, &state); err != nil {
++			return fmt.Errorf("invalid refresh state; inspect credential storage")
++		}
++	} else if !os.IsNotExist(err) {
++		return err
++	}
++	if state.Generation != current.generation {
++		state = refreshState{Generation: current.generation}
++	}
++	if state.Failures < 0 || state.Failures > 7 || math.IsNaN(state.RetryAt) || math.IsInf(state.RetryAt, 0) {
++		return fmt.Errorf("invalid refresh state; inspect credential storage")
++	}
++	if state.SessionRevoked {
++		return ErrSessionRevoked
++	}
++	if state.RetryAt > float64(time.Now().UnixNano())/1e9 {
++		return fmt.Errorf("credential refresh cooling down; retry later")
++	}
++	oldRefreshToken := current.RefreshToken
++
++	// All production refresh entrypoints share the configured dispatch cadence.
++	if err := paceRefresh(a.FilePath); err != nil {
++		return err
++	}
++	if err := rotate(); err != nil {
++		state.SessionRevoked = errors.Is(err, ErrSessionRevoked)
++		state.Failures++
++		if state.Failures > 7 {
++			state.Failures = 7
++		}
++		delay := 30 * time.Second * time.Duration(1<<uint(state.Failures-1))
++		if delay > 30*time.Minute {
++			delay = 30 * time.Minute
++		}
++		state.RetryAt = float64(time.Now().Add(delay).UnixNano()) / 1e9
++		if saveErr := writeRefreshState(statePath, state, a.FilePath); saveErr != nil {
++			return fmt.Errorf("refresh failed and state could not be saved: %w", saveErr)
++		}
++		return err
++	}
++	a.mu.Lock()
++	rotatedRefreshToken := a.RefreshToken
++	a.mu.Unlock()
++	if markerPath != "" && rotatedRefreshToken != oldRefreshToken {
++		if err := writeRefreshState(markerPath, true, a.FilePath); err != nil {
++			state = refreshState{Generation: current.generation, SessionRevoked: true}
++			if quarantineErr := writeRefreshState(statePath, state, a.FilePath); quarantineErr != nil {
++				return fmt.Errorf("rotated refresh token could not be recorded and old credentials could not be quarantined: %w", quarantineErr)
++			}
++			return fmt.Errorf("rotated refresh token could not be recorded; old credentials quarantined: %w", err)
++		}
++	}
++	if err := a.saveAtomic(); err != nil {
++		return err
++	}
++	a.mu.Lock()
++	state = refreshState{Generation: credentialGeneration(a.AccessToken, a.RefreshToken)}
++	a.mu.Unlock()
++	return writeRefreshState(statePath, state, a.FilePath)
++}
++
++func paceRefresh(path string) error {
++	interval, err := configuredRefreshInterval()
++	if err != nil {
++		return err
++	}
++	dispatch := filepath.Join(filepath.Dir(path), ".refresh-dispatch")
++	release, err := acquireRefreshFile(dispatch)
++	if err != nil {
++		return err
++	}
++	defer release()
++	var last float64
++	if raw, err := os.ReadFile(dispatch); err == nil {
++		if err := json.Unmarshal(raw, &last); err != nil {
++			return fmt.Errorf("invalid refresh dispatch state")
++		}
++	} else if !os.IsNotExist(err) {
++		return err
++	}
++	if math.IsNaN(last) || math.IsInf(last, 0) {
++		return fmt.Errorf("invalid refresh dispatch state")
++	}
++	waitSeconds := last + interval.Seconds() - float64(time.Now().UnixNano())/1e9
++	if waitSeconds > 0 {
++		wait := interval
++		if waitSeconds < interval.Seconds() {
++			wait = time.Duration(waitSeconds * float64(time.Second))
++		}
++		time.Sleep(wait)
++	}
++	return writeRefreshState(dispatch, float64(time.Now().UnixNano())/1e9, path)
++}
++
++func refreshUsedPath(path, refreshToken string) string {
++	digest := sha256.Sum256([]byte(refreshToken))
++	return filepath.Join(filepath.Dir(path), ".refresh-used-"+hex.EncodeToString(digest[:]))
++}
++
++func safeRefreshPath(path string) error {
++	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
++		return fmt.Errorf("unsafe refresh state file")
++	} else if err != nil && !os.IsNotExist(err) {
++		return err
++	}
++	return nil
++}
++
++func writeRefreshState(path string, state any, credential string) error {
++	if err := safeRefreshPath(path); err != nil {
++		return err
++	}
++	raw, err := json.Marshal(state)
++	if err != nil {
++		return err
++	}
++	file, err := os.CreateTemp(filepath.Dir(path), ".refresh-state-*.tmp")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(file.Name())
++	if _, err := file.Write(raw); err != nil {
++		file.Close()
++		return err
++	}
++	if err := file.Sync(); err != nil {
++		file.Close()
++		return err
++	}
++	if err := preserveRefreshOwner(file, credential); err != nil {
++		file.Close()
++		return err
++	}
++	if err := file.Close(); err != nil {
++		return err
++	}
++	return os.Rename(file.Name(), path)
++}
++
++func acquireRefreshFile(path string) (func(), error) {
++	lockPath := path + ".refresh.lock"
++	for _, name := range []string{path, lockPath} {
++		if info, err := os.Lstat(name); err == nil {
++			if !info.Mode().IsRegular() {
++				return nil, fmt.Errorf("credential lease requires regular files")
++			}
++		} else if !os.IsNotExist(err) {
++			return nil, err
++		}
++	}
++	file, err := openRefreshLock(filepath.Clean(lockPath))
++	if err != nil {
++		return nil, err
++	}
++	deadline := time.Now().Add(35 * time.Second)
++	for {
++		locked, err := tryRefreshLock(file)
++		if err != nil {
++			file.Close()
++			return nil, err
++		}
++		if locked {
++			return func() { unlockRefreshFile(file); file.Close() }, nil
++		}
++		if time.Now().After(deadline) {
++			file.Close()
++			return nil, fmt.Errorf("credential refresh busy; retry later")
++		}
++		time.Sleep(25 * time.Millisecond)
++	}
++}
+diff --git a/internal/auth/refresh_lock_unix.go b/internal/auth/refresh_lock_unix.go
+new file mode 100644
+index 0000000..99f7837
+--- /dev/null
++++ b/internal/auth/refresh_lock_unix.go
+@@ -0,0 +1,67 @@
++//go:build !windows
++
++package auth
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"syscall"
++)
++
++func openRefreshLock(path string) (*os.File, error) {
++	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
++	if err != nil {
++		return nil, err
++	}
++	file := os.NewFile(uintptr(fd), path)
++	var info syscall.Stat_t
++	if err := syscall.Fstat(fd, &info); err != nil {
++		file.Close()
++		return nil, err
++	}
++	if info.Mode&syscall.S_IFMT != syscall.S_IFREG || info.Nlink != 1 || info.Mode&0077 != 0 {
++		file.Close()
++		return nil, fmt.Errorf("unsafe credential lease")
++	}
++	source, err := os.Stat(path[:len(path)-len(".refresh.lock")])
++	if os.IsNotExist(err) {
++		source, err = os.Stat(filepath.Dir(path))
++	}
++	if err == nil {
++		owner := source.Sys().(*syscall.Stat_t)
++		if os.Geteuid() == 0 {
++			if err := file.Chown(int(owner.Uid), int(owner.Gid)); err != nil {
++				file.Close()
++				return nil, err
++			}
++		} else if info.Uid != owner.Uid {
++			file.Close()
++			return nil, fmt.Errorf("credential lease ownership mismatch")
++		}
++	}
++	return file, nil
++}
++
++func preserveRefreshOwner(file *os.File, credential string) error {
++	if os.Geteuid() != 0 {
++		return nil
++	}
++	source, err := os.Stat(credential)
++	if err != nil {
++		return err
++	}
++	owner := source.Sys().(*syscall.Stat_t)
++	return file.Chown(int(owner.Uid), int(owner.Gid))
++}
++
++func tryRefreshLock(file *os.File) (bool, error) {
++	err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
++	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES) {
++		return false, nil
++	}
++	return err == nil, err
++}
++
++func unlockRefreshFile(file *os.File) { syscall.Flock(int(file.Fd()), syscall.LOCK_UN) }
+diff --git a/internal/auth/refresh_lock_windows.go b/internal/auth/refresh_lock_windows.go
+new file mode 100644
+index 0000000..3bdbaf2
+--- /dev/null
++++ b/internal/auth/refresh_lock_windows.go
+@@ -0,0 +1,33 @@
++package auth
++
++import (
++	"os"
++	"syscall"
++	"unsafe"
++)
++
++var lockFileEx = syscall.NewLazyDLL("kernel32.dll").NewProc("LockFileEx")
++var unlockFileEx = syscall.NewLazyDLL("kernel32.dll").NewProc("UnlockFileEx")
++
++func openRefreshLock(path string) (*os.File, error) {
++	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
++}
++
++func preserveRefreshOwner(file *os.File, credential string) error { return nil }
++
++func tryRefreshLock(file *os.File) (bool, error) {
++	var overlap syscall.Overlapped
++	ok, _, err := lockFileEx.Call(file.Fd(), 3, 0, 1, 0, uintptr(unsafe.Pointer(&overlap)))
++	if ok != 0 {
++		return true, nil
++	}
++	if err == syscall.Errno(33) {
++		return false, nil
++	}
++	return false, err
++}
++
++func unlockRefreshFile(file *os.File) {
++	var overlap syscall.Overlapped
++	unlockFileEx.Call(file.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&overlap)))
++}
+diff --git a/internal/auth/refresh_test.go b/internal/auth/refresh_test.go
+new file mode 100644
+index 0000000..0aea300
+--- /dev/null
++++ b/internal/auth/refresh_test.go
+@@ -0,0 +1,211 @@
++package auth
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func writeRefreshFixture(t *testing.T, path, access, refresh string) *Auth {
++	t.Helper()
++	raw := []byte(`{"auth":{"accessToken":"` + access + `","refreshToken":"` + refresh + `","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`)
++	if err := os.WriteFile(path, raw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	a, err := Parse(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a.FilePath = path
++	return a
++}
++
++func TestWithRefreshCoordinatesStaleObjectsAcrossFileLease(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	first := writeRefreshFixture(t, path, "old-at", "old-rt")
++	second := writeRefreshFixture(t, path, "old-at", "old-rt")
++	var calls atomic.Int32
++	start := make(chan struct{})
++	var group sync.WaitGroup
++	errorsFound := make(chan error, 2)
++	for _, a := range []*Auth{first, second} {
++		group.Add(1)
++		go func(account *Auth) {
++			defer group.Done()
++			<-start
++			errorsFound <- account.WithRefresh(func() error {
++				calls.Add(1)
++				account.mu.Lock()
++				account.AccessToken, account.RefreshToken = "new-at", "new-rt"
++				account.mu.Unlock()
++				return nil
++			})
++		}(a)
++	}
++	close(start)
++	group.Wait()
++	close(errorsFound)
++	for err := range errorsFound {
++		if err != nil {
++			t.Errorf("refresh: %v", err)
++		}
++	}
++	if got := calls.Load(); got != 1 {
++		t.Fatalf("refresh calls=%d want 1", got)
++	}
++	stored, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	parsed, err := Parse(stored)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if parsed.AccessToken != "new-at" || parsed.RefreshToken != "new-rt" {
++		t.Fatalf("rotated generation not persisted: %+v", parsed)
++	}
++	if second.AccessToken != "new-at" || second.RefreshToken != "new-rt" {
++		t.Fatalf("stale object did not adopt persisted generation: %+v", second)
++	}
++}
++
++func TestWithRefreshRejectsDuplicateActiveSession(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	a := writeRefreshFixture(t, path, "at", "rt")
++	writeRefreshFixture(t, filepath.Join(dir, "workbuddy-copy.json"), "at-copy", "rt")
++	err := a.WithRefresh(func() error { t.Fatal("duplicate session must not reach upstream"); return nil })
++	if err == nil || err.Error() != "duplicate active credential session; keep one refresh source" {
++		t.Fatalf("duplicate session error=%v", err)
++	}
++}
++
++func TestWithRefreshPersistsRevocationAndAllowsNewLoginGeneration(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	a := writeRefreshFixture(t, path, "old-at", "old-rt")
++	statePath := path + ".refresh-state"
++	if err := writeRefreshState(statePath, refreshState{
++		Generation: a.generation, SessionRevoked: true,
++	}, path); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.WithRefresh(func() error { t.Fatal("revoked generation must not refresh"); return nil }); !errors.Is(err, ErrSessionRevoked) {
++		t.Fatalf("revoked error=%v", err)
++	}
++	newer := writeRefreshFixture(t, path, "login-at", "login-rt")
++	called := false
++	err := newer.WithRefresh(func() error {
++		called = true
++		newer.mu.Lock()
++		newer.AccessToken, newer.RefreshToken = "rotated-at", "rotated-rt"
++		newer.mu.Unlock()
++		return nil
++	})
++	if err != nil || !called {
++		t.Fatalf("new login should refresh: called=%v err=%v", called, err)
++	}
++	if _, err := os.Stat(statePath); err != nil {
++		t.Fatalf("new generation state was not persisted: %v", err)
++	}
++}
++
++func TestWithRefreshPersistsUsedMarkerWhenCredentialSaveFails(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	original := []byte(`{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`)
++	account := writeRefreshFixture(t, path, "old-at", "old-rt")
++	if err := account.WithRefresh(func() error {
++		account.mu.Lock()
++		account.AccessToken, account.RefreshToken = "new-at", "new-rt"
++		account.mu.Unlock()
++		if err := os.Remove(path); err != nil {
++			return err
++		}
++		return os.Mkdir(path, 0o700)
++	}); err == nil {
++		t.Fatal("credential save should fail after the simulated rotation")
++	}
++	marker := refreshUsedPath(path, "old-rt")
++	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "true" {
++		t.Fatalf("consumed-token marker raw=%q err=%v", raw, err)
++	}
++	if err := os.Remove(path); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, original, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	called := false
++	err := account.WithRefresh(func() error { called = true; return nil })
++	if err == nil || called || !strings.Contains(err.Error(), "already consumed") {
++		t.Fatalf("stale token retry called=%v err=%v", called, err)
++	}
++}
++
++func TestConfiguredRefreshIntervalUsesAccountActionSettings(t *testing.T) {
++	t.Setenv("WB_ACCOUNT_ACTION_MIN_INTERVAL", "2.5")
++	t.Setenv("WB_ACCOUNT_ACTION_PER_MINUTE", "120")
++	interval, err := configuredRefreshInterval()
++	if err != nil || interval != 2500*time.Millisecond {
++		t.Fatalf("interval=%v err=%v, want 2.5s", interval, err)
++	}
++
++	t.Setenv("WB_ACCOUNT_ACTION_MIN_INTERVAL", "0.1")
++	interval, err = configuredRefreshInterval()
++	if err != nil || interval != 500*time.Millisecond {
++		t.Fatalf("interval=%v err=%v, want 500ms", interval, err)
++	}
++
++	t.Setenv("WB_ACCOUNT_ACTION_PER_MINUTE", "0")
++	interval, err = configuredRefreshInterval()
++	if err != nil || interval != time.Minute {
++		t.Fatalf("interval=%v err=%v, want 1m for zero per-minute setting", interval, err)
++	}
++}
++
++func TestConfiguredRefreshIntervalRejectsInvalidValues(t *testing.T) {
++	t.Setenv("WB_ACCOUNT_ACTION_PER_MINUTE", "many")
++	if _, err := configuredRefreshInterval(); err == nil {
++		t.Fatal("invalid per-minute setting should fail")
++	}
++	t.Setenv("WB_ACCOUNT_ACTION_PER_MINUTE", "60")
++	t.Setenv("WB_ACCOUNT_ACTION_MIN_INTERVAL", "NaN")
++	if _, err := configuredRefreshInterval(); err == nil {
++		t.Fatal("non-finite interval should fail")
++	}
++}
++
++func TestWithRefreshBacksOffTransientFailures(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	a := writeRefreshFixture(t, path, "at", "rt")
++	calls := 0
++	for attempt := 0; attempt < 2; attempt++ {
++		err := a.WithRefresh(func() error { calls++; return errors.New("temporary upstream failure") })
++		if err == nil {
++			t.Fatal("transient failure must surface")
++		}
++	}
++	if calls != 1 {
++		t.Fatalf("upstream calls=%d want 1", calls)
++	}
++	var state refreshState
++	raw, err := os.ReadFile(path + ".refresh-state")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := json.Unmarshal(raw, &state); err != nil {
++		t.Fatal(err)
++	}
++	if state.SessionRevoked || state.Failures != 1 || state.RetryAt <= float64(time.Now().UnixNano())/1e9 {
++		t.Fatalf("transient state=%+v", state)
++	}
++}
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 8f62b3b..2be2849 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -364,6 +364,15 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
+ // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
+ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 	if e, ok := p.byUID[a.UID]; ok {
++		// Re-login replaces revoked credentials while retaining traffic settings.
++		if !e.a.SameCredentials(a) {
++			if e.disabled && e.reason == sessionDeadReason {
++				e.disabled = false
++				e.reason = ""
++			}
++			e.sessionDeadFails = 0
++			p.dirty.Store(true)
++		}
+ 		e.a = a // 保留 credits/cooling 状态
+ 		return
+ 	}
+diff --git a/internal/pool/sessiondead_test.go b/internal/pool/sessiondead_test.go
+index 4046314..4a7a428 100644
+--- a/internal/pool/sessiondead_test.go
++++ b/internal/pool/sessiondead_test.go
+@@ -210,6 +210,32 @@ func TestReviveDisabled(t *testing.T) {
+ 	}
+ }
+ 
++func TestReloginCredentialsReviveSessionDeadAccount(t *testing.T) {
++	p := New("")
++	p.Add(&auth.Auth{UID: "u1", AccessToken: "old-at", RefreshToken: "old-rt"})
++	p.SetCredits("u1", 321)
++	p.SetManualDisabled("u1", true, "maintenance")
++	p.NoteSessionDead("u1")
++	p.NoteSessionDead("u1")
++	if !p.NoteSessionDead("u1") {
++		t.Fatal("precondition: session death should disable account")
++	}
++	p.Add(&auth.Auth{UID: "u1", AccessToken: "new-at", RefreshToken: "new-rt"})
++	status, ok := p.Status("u1")
++	if !ok {
++		t.Fatal("account status missing")
++	}
++	if status.Disabled {
++		t.Fatalf("new login should clear automatic session-dead disable: %+v", status)
++	}
++	if !status.ManualDisabled {
++		t.Fatalf("re-login must retain operator manual disable: %+v", status)
++	}
++	if status.Credits != 321 {
++		t.Fatalf("re-login must retain account pool state: %+v", status)
++	}
++}
++
+ // TestReviveDisabledPersists 复活清 disabled + reason 落盘持久化（重启后不回退）。
+ func TestReviveDisabledPersists(t *testing.T) {
+ 	dir := t.TempDir()
+diff --git a/internal/scheduler/refresh_race_test.go b/internal/scheduler/refresh_race_test.go
+index 4a46a08..540963b 100644
+--- a/internal/scheduler/refresh_race_test.go
++++ b/internal/scheduler/refresh_race_test.go
+@@ -40,7 +40,7 @@ func TestKeepaliveSkipsAccountWithoutRefreshToken(t *testing.T) {
+ 
+ 	p := pool.New("")
+ 	p.Add(&auth.Auth{UID: "no-rt", AccessToken: "at", ExpiresAt: 9999999999})
+-	p.Add(&auth.Auth{UID: "has-rt", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
++	p.Add(&auth.Auth{UID: "has-rt", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1})
+ 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+ 	s := New(Config{Pool: p, Upstream: up})
+ 
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index 92a0eae..f984006 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -839,7 +839,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
+ 			continue
+ 		}
+ 		a := s.cfg.Pool.AuthByUID(st.UID)
+-		if a == nil || a.RefreshTokenValue() == "" {
++		if a == nil || a.RefreshTokenValue() == "" || !a.NeedsRefresh(3*24*time.Hour) {
+ 			continue
+ 		}
+ 		if !first && !sleepCtx(ctx, s.accountGap(ctx, 0)) {
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 9080d01..75d8fdb 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -1223,6 +1223,12 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
+ 	case upstream.ErrSessionDead:
+ 		h.cfg.Pool.Disable(uid, "12153 session dead")
++	case upstream.ErrClient:
++		if uerr != nil && uerr.Status == http.StatusUnauthorized {
++			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Time{}, "upstream authentication temporarily rejected")
++		} else {
++			h.cfg.Pool.NoteFailures(uid)
++		}
+ 	case upstream.ErrNotFound:
+ 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
+ 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index dcbb80e..dd06d9f 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -203,7 +203,7 @@ var softRateRule = errorRule{kind: ErrSoftRate, mode: matchFold, patterns: []str
+ 	"请求过于频繁", "限流",
+ }}
+ 
+-var sessionDeadRule = errorRule{kind: ErrSessionDead, mode: matchExact, patterns: []string{"Offline user session not found", "12153"}}
++var sessionDeadRule = errorRule{kind: ErrSessionDead, mode: matchFold, patterns: []string{"Offline user session not found", "refresh token revoked"}}
+ 
+ // contentBlockedRule 内容策略拦截关键词（大小写不敏感子串匹配）。
+ //
+@@ -648,6 +648,10 @@ func ParseQueueWait(body string) (time.Duration, bool) {
+ 	return d, true
+ }
+ 
++func invalidGrant(body string) bool {
++	return strings.Contains(strings.ToLower(body), `"invalid_grant"`)
++}
++
+ func Classify(status int, body string) ErrKind {
+ 	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
+ 	// 计费/限流都更具体——若不先判，msg 里的 "service info not found" 虽不含余额词、
+@@ -665,7 +669,7 @@ func Classify(status int, body string) ErrKind {
+ 	// sessionDead / accountFault 先于 status==429（原顺序已如此，此处只是跟随
+ 	// 429 前移保持相对次序）：账号级终态等不来自愈，限流状态码不得掩盖它们
+ 	// （429+14017 必须 accountFault，401+12153 混排 "rate limit" 必须 sessionDead）。
+-	if sessionDeadRule.hit(body, lower) {
++	if sessionDeadRule.hit(body, lower) || hasBusinessCode(body, "12153") || invalidGrant(body) {
+ 		return ErrSessionDead
+ 	}
+ 	// 渠道校验（/v2 上的新强校验，2026-10-17）：归**账号级**分类，但 applyErrorPolicy
+@@ -1131,7 +1135,7 @@ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error
+ 		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
+ 	}
+ 	if env.Code != 0 {
+-		kind := Classify(resp.StatusCode, env.Msg)
++		kind := Classify(resp.StatusCode, string(raw))
+ 		if kind == ErrNone {
+ 			kind = ErrClient
+ 		}
+@@ -1160,6 +1164,21 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
+ //   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
+ //     已变），本次结果直接采用（新 token 已生效），不再重复写回。
+ func (c *Client) RefreshToken(a *auth.Auth) error {
++	err := a.WithRefresh(func() error {
++		err := c.refreshToken(a)
++		var upstreamError *Error
++		if errors.As(err, &upstreamError) && upstreamError.Kind == ErrSessionDead {
++			return auth.ErrSessionRevoked
++		}
++		return err
++	})
++	if errors.Is(err, auth.ErrSessionRevoked) {
++		return &Error{Kind: ErrSessionDead, Status: http.StatusUnauthorized, Msg: auth.ErrSessionRevoked.Error()}
++	}
++	return err
++}
++
++func (c *Client) refreshToken(a *auth.Auth) error {
+ 	// 第 1 段（锁内）：读快照。
+ 	a.Lock()
+ 	rtSnapshot := a.RefreshToken
+@@ -1211,15 +1230,9 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
+ 	// 第 2 段（锁内）：校验快照一致后写回。
+ 	a.Lock()
+ 	defer a.Unlock()
+-	// 写回守卫是 AND 语义：锁外期间另一刷新已完成 → 两 token 必同时变化（实测 R-D：
+-	// refresh 响应 accessToken/refreshToken 总是一起 rotate，写回也同时写两个），AND
+-	// 即「并发刷新已完成」判据；AND 与 OR 在真实形态下等价。唯 OR 会额外放弃的
+-	// 「只有单 token 变化」（如手工只改 auth 文件一个字段）不构成放弃条件——本次
+-	// 结果覆盖手工编辑。
+-	if a.AccessToken != atBefore && a.RefreshToken != rtSnapshot {
+-		// 锁外期间另一 goroutine 已完成刷新：新 token 已生效，本次结果不必再写
+-		// （实测 R-E：服务端无 rotation 撤销，并发双刷新拿到的两个新 token 都有效，
+-		// 后写覆盖先写二者等价可用；提前返回避免无意义覆盖与 ExpiresAt 抖动）。
++	// Either credential changing invalidates this request's original generation.
++	if a.AccessToken != atBefore || a.RefreshToken != rtSnapshot {
++		// A new login or another writer owns the current credentials.
+ 		return nil
+ 	}
+ 	a.AccessToken = tok.AccessToken
+diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
+index ede96f8..c8e3332 100644
+--- a/internal/upstream/client_test.go
++++ b/internal/upstream/client_test.go
+@@ -85,6 +85,9 @@ func TestClassify(t *testing.T) {
+ 		{401, `Offline user session not found`, ErrSessionDead},
+ 		{401, `{"code":12153,"msg":"Offline user session not found"}`, ErrSessionDead},
+ 		{401, `{"code":9999,"msg":"bad token"}`, ErrClient},
++		{401, `{"error":"invalid_grant","error_description":"refresh token revoked"}`, ErrSessionDead},
++		{401, `{"data":{"error":"invalid_grant"}}`, ErrSessionDead},
++		{401, `Unauthorized`, ErrClient},
+ 		{500, `boom`, ErrServer},
+ 		{503, `unavailable`, ErrServer},
+ 		{200, ``, ErrNone},
+@@ -148,7 +151,7 @@ func TestIsWafBlocked(t *testing.T) {
+ 	}{
+ 		{403, "", true},
+ 		{403, "<html>blocked</html>", true},
+-		{403, `{"code":1}`, false},               // 有 "code": 字段
++		{403, `{"code":1}`, false},                // 有 "code": 字段
+ 		{403, `{"msg":"request illegal"}`, false}, // 有 "msg": 字段（且该文案本就该走 accountFault）
+ 		{402, "", false},                          // 非 403
+ 		{429, "", false},
