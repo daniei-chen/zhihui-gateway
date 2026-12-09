@@ -144,7 +144,7 @@ try {
     $firstRuntime = Wait-ForRuntime
     if ($firstRuntime.version -ne $firstVersion) { throw '首次隔离安装的实际运行版本与安装器不一致。' }
     $firstUi = Assert-Console $firstRuntime
-    Write-Host '[ACCEPT] 首次启动、免登录会话和侧栏导航通过。'
+    Write-Host '[ACCEPT] 首次启动、免登录会话和导航通过。'
 
     $envPath = Join-Path $profileRoot '.env'
     $dataSentinel = Join-Path $profileRoot 'data\upgrade-sentinel.txt'
@@ -163,6 +163,9 @@ try {
     Start-IsolatedApp
     $upgradeRuntime = Wait-ForRuntime
     $upgradeUi = Assert-Console $upgradeRuntime
+    if ($upgradeUi.navigationLayout -ne 'manager' -or -not $upgradeUi.dockVisible) {
+        throw '覆盖升级没有恢复原 manager 布局和底部导航。'
+    }
     Write-Host '[ACCEPT] 覆盖升级后的启动、会话和导航通过。'
 
     if ((Get-Content -LiteralPath $envPath -Raw -Encoding UTF8) -notmatch 'DESKTOP_UPGRADE_SENTINEL=preserved') {
@@ -191,6 +194,7 @@ try {
         upgrade_manager = $upgradeRuntime.manager_url
         upgrade_upstream = $upgradeRuntime.upstream_url
         upgrade_role = $upgradeUi.identity.role
+        navigation_layout = $upgradeUi.navigationLayout
         env_preserved = $true
         data_preserved = $true
         users_store_sha256_preserved = $true

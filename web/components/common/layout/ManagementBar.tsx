@@ -1,7 +1,6 @@
 import {useState, useEffect, useLayoutEffect, useRef, useCallback} from 'react';
 import {FloatingDock} from '@/components/ui/floating-dock';
 import type {FloatingDockItem} from '@/components/ui/floating-dock';
-import {ConsoleSidebar} from '@/components/common/layout/ConsoleSidebar';
 import packageJson from '../../../package.json';
 import {
   MessageCircleIcon,
@@ -946,13 +945,12 @@ export function ManagementBar() {
 
   return (
     <>
-      <ConsoleSidebar items={dockItems} />
       <div
         ref={dockRef}
         data-slot="dock-root"
         role="navigation"
         aria-label={t('nav.groupOverview')}
-          className="fixed z-40 select-none touch-none zh-console-mobile-dock"
+        className="fixed z-40 select-none touch-none"
         onPointerDown={handleDockPointerDown}
         onPointerUp={handleDockPointerEnd}
         onPointerCancel={handleDockPointerEnd}
@@ -1029,7 +1027,7 @@ export function ManagementBar() {
         )}
         <FloatingDock
           items={dockItems}
-          desktopClassName="!hidden"
+          desktopClassName="bg-background/70 backdrop-blur-md border border-border/40 shadow-lg shadow-black/10 dark:shadow-white/5 h-16 pb-3 px-4 gap-2"
           mobileButtonClassName="bg-background/70 backdrop-blur-md border border-border/40 shadow-lg shadow-black/10 dark:shadow-white/5 h-12 w-12"
         />
       </div>
