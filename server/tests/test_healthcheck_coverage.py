@@ -278,13 +278,13 @@ class ErrorRateDenominatorTests(unittest.TestCase):
         # 只说「推理 N 条」会藏掉总量；两个都给才看得出来探针占了多少。
         self.assertIn('其中推理', SOURCE)
 
-    def test_falls_back_when_there_is_no_inference_traffic(self):
-        # 刚上线或流量全来自控制台时，inference 为 0，不能除零。
-        self.assertIn('base=$total', SOURCE)
+    def test_reports_missing_inference_traffic_without_using_other_requests(self):
+        self.assertIn('[ "$base" -eq 0 ]', SOURCE)
+        self.assertIn("note '没有可核对的推理错误率'", SOURCE)
 
-    def test_verdict_still_uses_the_total_error_count(self):
-        # 判断仍按总 5xx：控制台端点挂了同样是故障，不能因为不算推理就忽略。
-        self.assertIn('[ "${errors:-0}" -eq 0 ]', SOURCE)
+    def test_keeps_non_inference_errors_visible_without_mixing_denominators(self):
+        self.assertIn('-v e="$inference_errors" -v t="$base"', SOURCE)
+        self.assertIn('近 24 小时非推理入口有 $((errors - inference_errors)) 次 5xx', SOURCE)
 
 
 class ApplicationBackupVisibilityTests(unittest.TestCase):

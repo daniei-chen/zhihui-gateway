@@ -72,9 +72,9 @@ _FLAG_LOCK = threading.Lock()
 class Trace:
     """一次请求的抓包上下文。关闭抓包时不存在这个对象（`begin` 返回 None）。"""
 
-    __slots__ = ('rid', 'started', 'request', 'client', 'gateway', 'status', 'response')
+    __slots__ = ('rid', 'started', 'request', 'client', 'gateway', 'status', 'response', 'request_oversize')
 
-    def __init__(self, rid: str, request, client):
+    def __init__(self, rid: str, request, client, *, request_oversize=False):
         self.rid = rid
         self.started = time.time()
         self.request = request
@@ -82,6 +82,7 @@ class Trace:
         self.gateway = None
         self.status = None
         self.response = None
+        self.request_oversize = request_oversize
 
 
 def _refresh_flag_locked() -> None:
@@ -306,7 +307,7 @@ def _dumps(payload: dict) -> bytes:
 
 def _prepare(payload: dict) -> bytes:
     """裁剪到可落盘尺寸，返回要写的字节。**保证 JSON 合法**，并遵守整体上限。"""
-    found: list[str] = []
+    found = list(payload.get('truncated_fields', ()))
     for section_name in ('client', 'gateway', 'response'):
         section = payload.get(section_name)
         if isinstance(section, (dict, list)):
@@ -469,19 +470,33 @@ def _enqueue(payload: dict) -> None:
 
 # ── 请求侧接入（三处调用，全在 `_chat` 里）───────────────────────────────
 
-def begin(body, request, *, upstream_path: str = '') -> Trace | None:
+def _large_request_summary(body):
+    model = body.get('model')
+    summary = {'_traffic_oversize': True, '_note': '请求体过大，已省略正文，仅保留元数据。'}
+    if isinstance(model, str):
+        summary['model'] = _scrub_text(model[:128])
+    if type(body.get('stream')) is bool:
+        summary['stream'] = body['stream']
+    return summary
+
+
+def begin(body, request, *, upstream_path: str = '', request_bytes: int = 0) -> Trace | None:
     """在读完请求体后立刻调用 —— 必须在任何改写**之前**，否则「客户端原样」就丢了。"""
     if not _flag():
         return None
     rid = f'{int(time.time() * 1000):x}{secrets.token_hex(4)}'
-    return Trace(rid, request, _scrub(body))
+    # Avoid copying and applying regexes to tens of MiB on the event loop.
+    oversize = request_bytes > 4 * LIMIT_BYTES
+    return Trace(rid, request, _large_request_summary(body) if oversize else _scrub(body),
+                 request_oversize=oversize)
 
 
-def forwarded(trace: Trace | None, body) -> None:
+def forwarded(trace: Trace | None, body, *, wire_bytes: int = 0) -> None:
     """记录网关实际发往上游的请求体。位置在最终序列化之后、发送之前。"""
     if trace is None:
         return
-    trace.gateway = _scrub(body)
+    trace.gateway = (_large_request_summary(body)
+                     if trace.request_oversize or wire_bytes > 4 * LIMIT_BYTES else _scrub(body))
 
 
 def response(trace: Trace | None, *, status: int, data=None, error: str | None = None) -> None:
@@ -542,6 +557,10 @@ def _finish(trace: Trace) -> None:
             'mapped': (trace.gateway or {}).get('model') if isinstance(trace.gateway, dict) else None,
         },
         'key': _key_brief(request),
+        'truncated_fields': [
+            name for name, snapshot in (('client', trace.client), ('gateway', trace.gateway))
+            if isinstance(snapshot, dict) and snapshot.get('_traffic_oversize') is True
+        ],
     }
     _enqueue(payload)
 

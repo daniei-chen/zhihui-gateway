@@ -435,6 +435,53 @@ class MemoryBudgetTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         isolate_database(self)
 
+    async def test_production_size_context_reaches_dispatch_with_shared_budget(self):
+        policy = dict(active=64, large=28, bytes=384 << 20, preauth=64,
+                      queue=64, queue_per_key=4, key_default=4, key_quota=1)
+        observed = []
+
+        async def app(scope, receive, send):
+            body, error = await gateway._read_json_body(Request(scope, receive))
+            if error is None:
+                result = await gateway._prepare_forward_async({'id': 1}, body)
+                if isinstance(result, bytes):
+                    observed.append((len(result), middleware.inflight_body_bytes))
+                    self.assertEqual(coordinator.snapshot()['body_bytes'], observed[-1][1])
+                    await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+                    await send({'type': 'http.response.body', 'body': b'ok'})
+                    return
+                error = result
+            await error(scope, receive, send)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {'WB_GATEWAY_MAX_BODY_MB': '64',
+                                        'WB_GATEWAY_MAX_BODY_CEILING_MB': '64',
+                                        'WB_GATEWAY_MAX_FORWARD_BODY_MB': '64',
+                                        'WB_GATEWAY_MAX_INFLIGHT_BODY_BYTES': str(policy['bytes']),
+                                        'WB_GATEWAY_BODY_PHYSICAL_FACTOR': '3',
+                                        'WB_GATEWAY_MAX_CONCURRENCY': '64',
+                                        'WB_GATEWAY_LARGE_MAX_CONCURRENCY': '28',
+                                        'WB_MAX_OUTPUT_BYTES': str(16 << 20)}), \
+                patch.object(gateway, 'preauthorize_body', return_value=None), \
+                patch.object(budget, 'prepare'), patch.object(budget, 'forwarded'), \
+                patch('server.ledger.forwarding'):
+            coordinator = Coordinator(Path(directory) / 'admission.db', policy,
+                                      owner=lambda: 'fixture', alive=lambda _: None)
+            try:
+                middleware = obs.RequestAuditMiddleware(app, shared=coordinator)
+                for size in (34_832_416, 64 << 20):
+                    with self.subTest(size=size):
+                        prefix = b'{"model":"synthetic","stream":true,"messages":[{"content":"'
+                        suffix = b'","role":"user"}]}'
+                        raw = prefix + b'x' * (size - len(prefix) - len(suffix)) + suffix
+                        messages = await drive(middleware, raw)
+                        self.assertEqual(messages[0]['status'], 200, messages)
+                        self.assertEqual(observed[-1][0], size)
+                        self.assertEqual(coordinator.snapshot()['body_bytes'], 0)
+                        self.assertEqual(middleware.inflight_body_bytes, 0)
+            finally:
+                coordinator.close()
+
     async def test_preparse_bound_covers_dense_and_wide_unicode_objects(self):
         values = [{'a': [1] * 10000}, {'a': [{'x': i} for i in range(3000)]},
                   {'a': 'x' * 10000 + '🙂'}, {'a': ['汉字', '🙂', '\\u0100', 'é'] * 1000}]

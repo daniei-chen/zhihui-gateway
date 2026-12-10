@@ -24,6 +24,12 @@ def json_allocation_bound(chunks) -> int:
     unicode_left = unicode_value = 0
     for chunk in chunks:
         total += len(chunk)
+        # Large text and data URLs usually fill whole frames with plain ASCII.
+        # In a string with no pending escape these bytes only grow its length.
+        if (quoted and not escaped and not unicode_left and chunk.isascii()
+                and b'"' not in chunk and b'\\' not in chunk):
+            string_bytes += len(chunk)
+            continue
         for byte in chunk:
             if byte >= 0xF0:
                 source_width = 4

@@ -650,6 +650,11 @@ async def _read_json_body(request: Request) -> tuple[dict | None, JSONResponse |
                                 'server_error', 'gateway_capacity_exceeded', retry_after=1)
     except Exception:  # noqa: BLE001
         return None, _oai_error('请求体不是合法 JSON', 400)
+    chunks.clear()
+    del chunk, frame
+    release_raw_body = getattr(request_state, 'release_raw_body', None)
+    if release_raw_body is not None:
+        release_raw_body()
     if not isinstance(body, dict):
         return None, _oai_error('请求体必须是 JSON 对象', 400)
 
@@ -2976,7 +2981,8 @@ def _prepare_forward(key,body, *, reserve=None, check_cancelled=None, defer_forw
 #: 事务，一个 8 MiB 请求就是 128 次事务（每次 `BEGIN IMMEDIATE` + 提交），外加 128
 #: 次跨线程往返。改成只在**跨过阶梯**时真正预留，中间块只更新本地计数：协调器上的
 #: 预留仍然 ≥ 实际字节，最多多留一个阶梯（4 倍），对 384 MiB 的池子可以接受。
-_RESERVE_STEPS = (64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20)
+_RESERVE_STEPS = (64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20,
+                  24 << 20, 32 << 20, 40 << 20, 48 << 20, 56 << 20, 64 << 20)
 
 
 def _reserve_step(size: int) -> int:
@@ -3154,7 +3160,11 @@ async def _chat(request: Request, upstream_path: str):
     # 抓包：快照**必须**在任何改写之前取。下面几步（注入会话键、模型映射、
     # 图片归一、补齐 stream_options）都会动 body，晚一步「客户端原样」就没了。
     # 关闭抓包时 trace 为 None，后续三处调用各自立即返回。
-    trace = traffic.begin(body, request, upstream_path=upstream_path)
+    audit = observability.current.get()
+    perf = getattr(audit, 'performance', None)
+    received_bytes = perf.sizes.get('received_bytes', 0) if perf else 0
+    trace = traffic.begin(body, request, upstream_path=upstream_path,
+                          request_bytes=max(received_bytes, getattr(audit, 'input_json_bytes', 0)))
 
     # 会话键：**先算键、后注入**（`_inject_session_key` 返回的就是注入前的键）。
     # 之后再对 body 算摘要就变成「记我们自己写进去的值」，换键一次计数就漂走。
@@ -3252,7 +3262,7 @@ async def _chat(request: Request, upstream_path: str):
         return wire
     # 抓包：此刻 body 已是最终形态（映射、归一、流式补全都做完了），
     # 记下来的就是真正发出去的内容。
-    traffic.forwarded(trace, body)
+    traffic.forwarded(trace, body, wire_bytes=len(wire))
     started = time.time()
     # K21：五类时间预算（连接 / 首包 / 流中空闲 / 总时长 / 客户端取消）。
     # 默认值不改变线上行为（见 deadline.Budgets.from_config 的说明）。

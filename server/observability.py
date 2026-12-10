@@ -1344,10 +1344,12 @@ class RequestAuditMiddleware:
                 self.large += 1
                 large = True
             return True
-        def capacity_rejected():
+        def capacity_rejected(reason=None):
             if state.error_stage != 'admission':
                 self.capacity_rejections += 1
             state.terminal_state,state.error_stage='rejected','admission'
+            if reason and state.performance is not None and state.performance.capacity_reason is None:
+                state.performance.capacity_reason = reason
         def reserve_wire_body(size):
             nonlocal reserved, charged, large, wire_reserved
             if not admitted or not inference:
@@ -1363,7 +1365,7 @@ class RequestAuditMiddleware:
             if (self.inflight_body_bytes + extra_charge > self.maximum_body_bytes
                     or needs_large and self.large >= self.large_maximum
                     or (extra > 0 or needs_large) and not shared_reserve(charged + extra_charge, large or needs_large)):
-                capacity_rejected()
+                capacity_rejected('forward_body')
                 raise CapacityError('aggregate transformed-body capacity exceeded')
             self.inflight_body_bytes += extra_charge
             charged += extra_charge
@@ -1381,7 +1383,7 @@ class RequestAuditMiddleware:
             # the input copying factor is not applied to an output promise.
             if (self.inflight_body_bytes+extra>self.maximum_body_bytes
                     or extra>0 and not shared_reserve(charged + extra,large)):
-                capacity_rejected()
+                capacity_rejected('response_body')
                 raise CapacityError('aggregate response-body capacity exceeded')
             self.inflight_body_bytes+=extra
             charged+=extra
@@ -1394,12 +1396,33 @@ class RequestAuditMiddleware:
             extra_charge = size - decoded_reserved
             if (self.inflight_body_bytes + extra_charge > self.maximum_body_bytes
                     or not shared_reserve(charged + extra_charge, large)):
-                capacity_rejected()
+                capacity_rejected('decoded_json')
                 raise CapacityError('aggregate decoded-object capacity exceeded')
             self.inflight_body_bytes += extra_charge
             charged += extra_charge
             decoded_reserved = size
         state.reserve_decoded_body = reserve_decoded_body
+        def release_raw_body():
+            nonlocal charged, reserved, inbound_retained
+            # The JSON reader has dropped its raw frames and joined the worker.
+            # Keep the minimum reservation and independently charged object graph.
+            if not admitted or not inbound_retained or wire_reserved or output_reserved:
+                return
+            remaining = min(reserved, self.minimum_body_bytes)
+            returned = (reserved - remaining) * self.body_physical_factor
+            if returned and self.shared is not None:
+                try:
+                    self.shared.release_body_bytes(state.request_id, returned)
+                except Exception:
+                    # Keep the local and shared accounting conservative on failure.
+                    log.warning('shared request workspace release deferred')
+                    return
+            self.inflight_body_bytes -= returned
+            charged -= returned
+            reserved = remaining
+            inbound_retained = 0
+            self.fair_gate.notify()
+        state.release_raw_body = release_raw_body
         def reserve_input(size):
             nonlocal received,large,reserved,charged
             received=size
@@ -1414,7 +1437,7 @@ class RequestAuditMiddleware:
                 if (self.inflight_body_bytes + extra_charge > self.maximum_body_bytes
                         or needs_large and self.large >= self.large_maximum
                         or (extra > 0 or needs_large) and not shared_reserve(charged + extra_charge, large or needs_large)):
-                    capacity_rejected()
+                    capacity_rejected('request_body')
                     raise CapacityError('aggregate request-body capacity exceeded')
                 self.inflight_body_bytes += extra_charge
                 charged += extra_charge
@@ -1442,8 +1465,8 @@ class RequestAuditMiddleware:
                 out_headers.extend(_response_headers(state))
                 message["headers"] = out_headers
             await send(message)
-        async def reject_capacity():
-            capacity_rejected()
+        async def reject_capacity(reason=None):
+            capacity_rejected(reason)
             await reject_response(gateway._oai_error(
                 '网关处理容量已满，请稍后重试', 503, 'server_error',
                 'gateway_capacity_exceeded', retry_after=1))
@@ -1489,7 +1512,7 @@ class RequestAuditMiddleware:
                 from .services.asyncwork import joined_thread
                 # Bound thread submissions independently of admitted bodies.
                 if self.preauth_active >= self.maximum:
-                    await reject_capacity()
+                    await reject_capacity('preauthorization')
                     return
                 if self.shared is not None:
                     try:
@@ -1497,7 +1520,7 @@ class RequestAuditMiddleware:
                     except Exception:
                         permitted = False
                     if not permitted:
-                        await reject_capacity()
+                        await reject_capacity('preauthorization')
                         return
                 self.preauth_active += 1
                 try:
@@ -1520,7 +1543,7 @@ class RequestAuditMiddleware:
                 state.terminal_state,state.error_stage='rejected','validation'
                 await reject_response(gateway._payload_too_large(per_request_limit))
             elif inference and not await acquire_capacity():
-                await reject_capacity()
+                await reject_capacity('request_queue')
             else:
                 if inference:
                     # Validate and reserve the JSON body before entering FastAPI.
@@ -1539,6 +1562,7 @@ class RequestAuditMiddleware:
                                                          window=body_window, reserve=reserve_input):
                             if message.get('body') or not message.get('more_body',False):
                                 chunks.append(message)
+                    del message
                     requestperf.mark('body_received')
                     state.performance.size('received_bytes', received)
                     reading_body=False
@@ -1695,7 +1719,7 @@ class RequestAuditMiddleware:
                 try:
                     # This telemetry is independent of billing and never contains bodies.
                     from .services import persistence
-                    if admitted:
+                    if admitted or state.performance is not None and state.performance.capacity_reason:
                         await persistence.run(requestperf.record, state)
                 except Exception:
                     log.warning('request performance persistence unavailable')
@@ -1717,5 +1741,6 @@ class RequestAuditMiddleware:
                     state.reserve_wire_body = None
                     state.reserve_output_body = None
                     state.reserve_decoded_body = None
+                    state.release_raw_body = None
                     current.reset(token)
 
