@@ -181,23 +181,25 @@ if [ -r "$DB" ]; then
         "SELECT count(*) FROM request_outcomes WHERE ts > strftime('%s','now')-86400
          AND (endpoint LIKE '/v1/%' OR endpoint LIKE '/v2/%'
          OR endpoint LIKE '/qoder/v1/%' OR endpoint LIKE '/trae/v1/%'
-         OR endpoint IN ('/messages', '/responses'));" 2>/dev/null)
-    errors=$(sqlite3 -readonly "$DB" \
+         OR rtrim(endpoint, '/') IN ('/messages', '/responses'));" 2>/dev/null)
+    inference_errors=$(sqlite3 -readonly "$DB" \
         "SELECT count(*) FROM request_outcomes WHERE ts > strftime('%s','now')-86400
          AND http_status >= 500 AND (endpoint LIKE '/v1/%' OR endpoint LIKE '/v2/%'
          OR endpoint LIKE '/qoder/v1/%' OR endpoint LIKE '/trae/v1/%'
-         OR endpoint IN ('/messages', '/responses'));" 2>/dev/null)
+         OR rtrim(endpoint, '/') IN ('/messages', '/responses'));" 2>/dev/null)
+    errors=$(sqlite3 -readonly "$DB" \
+        "SELECT count(*) FROM request_outcomes WHERE ts > strftime('%s','now')-86400 AND http_status >= 500;" 2>/dev/null)
     if [ "${total:-0}" -gt 0 ] 2>/dev/null; then
         base=${inference:-0}
         case "$base" in '' | *[!0-9]*) base=0 ;; esac
-        rate=$(awk -v e="${errors:-0}" -v t="$base" 'BEGIN{printf "%.2f", t>0 ? 100*e/t : 0}')
-        printf '  请求 %s（其中推理 %s），5xx %s（按推理算 %s%%）\n' \
-            "$total" "${inference:-0}" "${errors:-0}" "$rate"
-        if [ -z "$errors" ] || [ "$base" -eq 0 ]; then
+        rate=$(awk -v e="$inference_errors" -v t="$base" 'BEGIN{if (t>0 && e!="") printf "%.2f%%", 100*e/t; else print "无数据"}')
+        printf '  请求 %s（其中推理 %s），5xx %s（推理 5xx %s，推理错误率 %s）\n' \
+            "$total" "${inference:-未知}" "${errors:-未知}" "${inference_errors:-未知}" "$rate"
+        if [ -z "$errors" ] || [ -z "$inference_errors" ] || [ "$base" -eq 0 ]; then
             note '没有可核对的推理错误率'
-        elif [ "$errors" -eq 0 ]; then
+        elif [ "$inference_errors" -eq 0 ]; then
             pass '近 24 小时推理无 5xx'
-        elif [ "$(awk -v r="$rate" 'BEGIN{print (r<1)?1:0}')" = 1 ]; then
+        elif [ "$(awk -v e="$inference_errors" -v t="$base" 'BEGIN{print (100*e<t)?1:0}')" = 1 ]; then
             # 低于 1% 记 ok，不记 warn。
             #
             # 原来的判断是：「有 5xx 但低于 1%」→ note（即 warn）。这在 LLM 网关
@@ -209,7 +211,10 @@ if [ -r "$DB" ]; then
             # 低于 1% 能用，就该是 ok；占比数字仍照常打印出来，不会被藏起来。
             pass '近 24 小时推理 5xx 低于 1%'
         else
-            broken "5xx 占比 $rate%，需要排查"
+            broken "推理 5xx 占比 $rate，需要排查"
+        fi
+        if [ -n "$errors" ] && [ -n "$inference_errors" ] && [ "$errors" -gt "$inference_errors" ]; then
+            note "近 24 小时非推理入口有 $((errors - inference_errors)) 次 5xx"
         fi
     else
         note '近 24 小时没有请求记录'
