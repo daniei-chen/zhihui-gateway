@@ -253,6 +253,17 @@ CREATE INDEX IF NOT EXISTS admission_key ON admission_leases(key_id);
             conn.execute('UPDATE admission_leases SET queued=1 WHERE request_id=?', (request_id,))
             return True
 
+    def release_body_bytes(self, request_id, amount):
+        """Return a released workspace without surrendering the request's slots."""
+        if type(amount) is not int or amount <= 0:
+            raise ValueError('invalid_shared_body_release')
+        with self._transaction() as conn:
+            row = self._row(conn, request_id)
+            if row is None or not row['admitted'] or amount > row['body_bytes']:
+                raise Unavailable('shared_admission_body_release_mismatch')
+            conn.execute('UPDATE admission_leases SET body_bytes=body_bytes-? WHERE request_id=?',
+                         (amount, request_id))
+
     def end_queue(self, request_id):
         with self._transaction() as conn:
             self._row(conn, request_id)

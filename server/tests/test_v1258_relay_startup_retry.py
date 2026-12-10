@@ -25,9 +25,13 @@ from server.rollingrelay import StreamingRelay
 class BytesBody(httpx.AsyncByteStream):
     def __init__(self, content=b'data: [DONE]\n\n'):
         self.content = content
+        self.closed = 0
 
     async def __aiter__(self):
         yield self.content
+
+    async def aclose(self):
+        self.closed += 1
 
 
 class OneShot(httpx.AsyncByteStream):
@@ -155,11 +159,12 @@ class StartupRetryTest(unittest.IsolatedAsyncioTestCase):
         其实已经能服务。这类应答里没有任何业务数据，重试是安全的。
         """
         attempts = []
+        maintenance_body = BytesBody(DRAIN_BODY)
 
         async def provider(request):
             attempts.append(request)
             if len(attempts) == 1:
-                return httpx.Response(503, stream=BytesBody(DRAIN_BODY),
+                return httpx.Response(503, stream=maintenance_body,
                                       headers={'retry-after': '1', 'connection': 'close',
                                                'content-type': 'application/json'})
             return httpx.Response(200, stream=BytesBody(),
@@ -171,6 +176,7 @@ class StartupRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(attempts), 2, '排空期的 503 被原样透传了')
         self.assertEqual(self.relay.transport_errors, 0)
+        self.assertEqual(maintenance_body.closed, 1)
 
     async def test_plain_503_without_retry_after_is_not_retried(self):
         """上游 503 不带 Retry-After：重试只会放大故障。"""

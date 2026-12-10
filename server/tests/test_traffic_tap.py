@@ -149,6 +149,26 @@ class DiffTest(unittest.TestCase):
 
 
 class WriteTest(TrafficBase):
+    def test_large_request_capture_preserves_metadata_without_reading_content(self):
+        class UnreadableContent(str):
+            def encode(self, *args, **kwargs):
+                raise AssertionError('large capture read the request content')
+
+        request = _FakeRequest()
+        body = {'model': 'fixture', 'stream': True, 'messages': [
+            {'content': UnreadableContent('s' * (2 << 20))}]}
+        trace = traffic.begin(body, request, request_bytes=2 << 20)
+        traffic.forwarded(trace, body, wire_bytes=2 << 20)
+        traffic.response(trace, status=200, data={'ok': True})
+        traffic._QUEUE.join()
+        record = traffic.read_record(self._records()[0]['request_id'])
+        self.assertTrue(record['truncated'])
+        self.assertEqual(record['truncated_fields'], ['client', 'gateway'])
+        self.assertEqual(record['client']['model'], 'fixture')
+        self.assertNotIn('messages', record['client'])
+        self.assertNotIn('messages', record['gateway'])
+        self.assertIn('messages', body)
+
     def test_request_response_roundtrip(self) -> None:
         request = _FakeRequest()
         trace = traffic.begin({'model': 'glm-5.3-flash', 'messages': []}, request)

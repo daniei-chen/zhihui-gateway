@@ -21,6 +21,8 @@ SPANS = frozenset(('preauthorization', 'admission_wait', 'body_receive', 'json_p
                    'transport_headers', 'connect', 'tls', 'request_send',
                    'headers_wait', 'settlement', 'finalize'))
 MARKS = frozenset(('body_received', 'forward_prepared', 'first_useful', 'response_headers'))
+CAPACITY_REASONS = frozenset(('preauthorization', 'request_queue', 'request_body',
+                              'decoded_json', 'forward_body', 'response_body'))
 _lock = threading.Lock()
 _totals = {}
 _writes = 0
@@ -32,6 +34,7 @@ class Trace:
     spans: dict = field(default_factory=dict)
     marks: dict = field(default_factory=dict)
     sizes: dict = field(default_factory=dict)
+    capacity_reason: str | None = None
 
     def add(self, name, seconds):
         if name in SPANS and math.isfinite(seconds) and seconds >= 0:
@@ -46,9 +49,12 @@ class Trace:
             self.sizes[name] = value
 
     def payload(self):
-        return {'version': 1, 'spans_ms': {k: round(v, 3) for k, v in self.spans.items()},
-                'marks_ms': {k: round(v, 3) for k, v in self.marks.items()},
-                'sizes': dict(self.sizes)}
+        payload = {'version': 1, 'spans_ms': {k: round(v, 3) for k, v in self.spans.items()},
+                   'marks_ms': {k: round(v, 3) for k, v in self.marks.items()},
+                   'sizes': dict(self.sizes)}
+        if self.capacity_reason in CAPACITY_REASONS:
+            payload['capacity_reason'] = self.capacity_reason
+        return payload
 
 
 def current():

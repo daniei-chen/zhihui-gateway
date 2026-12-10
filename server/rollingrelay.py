@@ -275,6 +275,14 @@ class StreamingRelay:
                     last = error
                 else:
                     if not await is_draining_response(response):
+                        if draining is not None:
+                            previous, draining = draining, None
+                            from .services.asyncwork import joined_task
+                            try:
+                                await joined_task(asyncio.create_task(previous.aclose()))
+                            except Exception:
+                                # A stale response must not replace a live backend response.
+                                pass
                         return response
                     # 排空应答里没有业务数据；关掉它再重试是安全的。
                     if draining is not None:

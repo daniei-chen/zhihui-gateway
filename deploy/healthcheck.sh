@@ -179,18 +179,24 @@ if [ -r "$DB" ]; then
     # 探针本身不算「没机会出错」，它们就该被排除在用户体验之外。
     inference=$(sqlite3 -readonly "$DB" \
         "SELECT count(*) FROM request_outcomes WHERE ts > strftime('%s','now')-86400
-         AND endpoint LIKE '/v1/%';" 2>/dev/null)
+         AND (endpoint LIKE '/v1/%' OR endpoint LIKE '/v2/%'
+         OR endpoint LIKE '/qoder/v1/%' OR endpoint LIKE '/trae/v1/%'
+         OR endpoint IN ('/messages', '/responses'));" 2>/dev/null)
     errors=$(sqlite3 -readonly "$DB" \
-        "SELECT count(*) FROM request_outcomes WHERE ts > strftime('%s','now')-86400 AND http_status >= 500;" 2>/dev/null)
+        "SELECT count(*) FROM request_outcomes WHERE ts > strftime('%s','now')-86400
+         AND http_status >= 500 AND (endpoint LIKE '/v1/%' OR endpoint LIKE '/v2/%'
+         OR endpoint LIKE '/qoder/v1/%' OR endpoint LIKE '/trae/v1/%'
+         OR endpoint IN ('/messages', '/responses'));" 2>/dev/null)
     if [ "${total:-0}" -gt 0 ] 2>/dev/null; then
         base=${inference:-0}
         case "$base" in '' | *[!0-9]*) base=0 ;; esac
-        [ "$base" -gt 0 ] || base=$total
-        rate=$(awk -v e="${errors:-0}" -v t="$base" 'BEGIN{printf "%.2f", 100*e/t}')
+        rate=$(awk -v e="${errors:-0}" -v t="$base" 'BEGIN{printf "%.2f", t>0 ? 100*e/t : 0}')
         printf '  请求 %s（其中推理 %s），5xx %s（按推理算 %s%%）\n' \
             "$total" "${inference:-0}" "${errors:-0}" "$rate"
-        if [ "${errors:-0}" -eq 0 ]; then
-            pass '近 24 小时无 5xx'
+        if [ -z "$errors" ] || [ "$base" -eq 0 ]; then
+            note '没有可核对的推理错误率'
+        elif [ "$errors" -eq 0 ]; then
+            pass '近 24 小时推理无 5xx'
         elif [ "$(awk -v r="$rate" 'BEGIN{print (r<1)?1:0}')" = 1 ]; then
             # 低于 1% 记 ok，不记 warn。
             #
@@ -201,8 +207,7 @@ if [ -r "$DB" ]; then
             # 规范写得很清楚：报「零中断」时只限定在**部署窗口**内，全天有失败是
             # 正常的，那不是发版责任。巡检这一行的职责是判断「能不能用」——
             # 低于 1% 能用，就该是 ok；占比数字仍照常打印出来，不会被藏起来。
-            printf '  低于 1%%，属上游侧正常波动\n'
-            pass '近 24 小时 5xx 低于 1%'
+            pass '近 24 小时推理 5xx 低于 1%'
         else
             broken "5xx 占比 $rate%，需要排查"
         fi
