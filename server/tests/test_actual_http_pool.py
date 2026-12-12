@@ -99,6 +99,20 @@ class ActualHttpPoolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests), 30)
         self.assertEqual(self.connections, 1)
 
+    async def test_account_clients_reuse_only_their_own_tcp_connections(self):
+        from server.services import tencent
+
+        for uid in ('synthetic-account-one', 'synthetic-account-one',
+                    'synthetic-account-two', 'synthetic-account-one'):
+            with mock.patch.object(config, 'account_proxy', return_value=''):
+                client = tencent._account_http_client({'uid': uid, 'realm': 'cn'})
+            self.clients.append(client)
+            async with client:
+                response = await client.get(self.url + '/ok')
+                self.assertEqual(response.content, b'ok')
+        self.assertEqual(len(self.requests), 4)
+        self.assertEqual(self.connections, 2)
+
     async def test_upstream_set_cookie_stays_in_its_own_lease(self):
         first, second = self.client(), self.client()
         await first.get(self.url + '/setcookie')

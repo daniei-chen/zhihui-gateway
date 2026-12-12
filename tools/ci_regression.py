@@ -73,6 +73,7 @@ MODULES = (
     # 当时按主题逐步纳入；2026-11-27 已收完全部存量并对两个 loader 校验非空。
     "server.tests.test_credits_flow",
     "server.tests.test_background_checkin_receipts",
+    "server.tests.test_workbuddy_recovery",
     "server.tests.test_credits_snapshot",
     "server.tests.test_checkin_logs_realm",
     "server.tests.test_v1294_snapshot_age",
