@@ -663,7 +663,7 @@ def _checkin_account_states(day_start: int) -> dict:
     rows = db.query(
         'SELECT uid, success, code, message FROM checkin_logs'
         ' WHERE ts>=? AND ts<? AND kind=? AND uid!=? AND (code IS NULL OR code!=?)'
-        " AND lower(message) NOT LIKE 'skip%' AND lower(message) NOT LIKE 'skipped%'"
+        " AND lower(COALESCE(message, '')) NOT LIKE 'skip%'"
         ' ORDER BY ts DESC, id DESC', (day_start, day_start + 86400, 'checkin', '', -2))
     prefixes = {}
     from .services import wb2api

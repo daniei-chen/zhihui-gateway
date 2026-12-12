@@ -158,6 +158,14 @@ class WorkBuddyRecoveryTest(unittest.TestCase):
         self.assertEqual((summary['total'], summary['success'], summary['already'],
                           summary['failed']), (1, 0, 1, 0))
 
+    def test_legacy_success_without_a_message_is_counted_and_does_not_retry(self):
+        self.account()
+        self.record(UID, True, message=None, code=None)
+        summary = credit_watch.checkin_today_summary()
+        self.assertEqual((summary['total'], summary['success'], summary['failed']), (1, 1, 0))
+        self.assertEqual(credit_watch._checkin_recovery_targets(
+            credit_watch._local_day_start(), failed_only=False), [])
+
     def test_retry_ignores_recovered_removed_and_disabled_accounts(self):
         self.account()
         self.account(OTHER_UID)
