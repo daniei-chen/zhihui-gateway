@@ -63,3 +63,12 @@ class BackgroundCheckinReceiptsTest(unittest.TestCase):
         self.assertEqual(rows[0]['uid'], uid)
         self.assertEqual(rows[0]['ts'], epoch)
         self.assertEqual(db.checkin_done_since(credit_watch._local_day_start()), {uid: epoch})
+
+    def test_skipped_accounts_are_not_signed_in(self):
+        uid = '1234abcd-0000-0000-0000-000000000001'
+        text = f'checkin global(1234abcd): skip global account\n{uid} | global | SKIP | 100\n'
+        proc = subprocess.CompletedProcess([], 0, stdout=text.encode(), stderr=b'')
+        with mock.patch.object(credit_watch.subprocess, 'run', return_value=proc), \
+             mock.patch.object(wb2api, 'list_auth_accounts', return_value=[{'uid': uid}]):
+            self.assertEqual(credit_watch.sync_checkin_from_logs(container='fixture'), 0)
+        self.assertEqual(db.list_checkin_logs(), [])

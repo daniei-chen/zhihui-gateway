@@ -640,8 +640,9 @@ def sync_checkin_from_logs(hours: int = 14, container: str | None = None) -> int
         seen.add(uid8)
         result = hit.group('result').strip()
         low = result.lower()
-        if 'already' in low or 'skip' in low:
-            # 已签到 / 跳过：都不算失败，只是没产生新积分。
+        if low.startswith(('skip', 'skipped')):
+            continue
+        if 'already' in low:
             success = True
         elif 'done' in low or low == 'ok' or low.startswith('ok'):
             success = True
@@ -674,6 +675,8 @@ def sync_checkin_from_logs(hours: int = 14, container: str | None = None) -> int
             continue
         seen.add(uid8)
         status = item['status']
+        if status == 'SKIP':
+            continue
         success = status in ('OK', 'ALREADY')
         try:
             exists = db.query_one(
