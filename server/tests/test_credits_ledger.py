@@ -128,6 +128,13 @@ class CreditsCacheAndLedger(unittest.TestCase):
         self._get()                       # 命中缓存
         self.assertEqual(db.task_log_stats()['total'], 1)
 
+    def test_later_gain_to_previous_balance_is_not_dropped(self) -> None:
+        credits.record_balance('repeat', '', 900)
+        credits.record_balance('repeat', '', 1000)
+        credits.record_balance('repeat', '', 900)
+        credits.record_balance('repeat', '', 1000)
+        self.assertEqual(db.task_log_stats()['total_credits'], 200)
+
     def test_error_is_not_cached(self) -> None:
         async def failing(auth: dict):
             return False, None, 'network down', []

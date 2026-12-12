@@ -243,6 +243,15 @@ def capture_once() -> int:
             (row['platform'], row['account'], row['plan'], row['total'],
              row['used'], row['remain'], now,
              json.dumps(row, ensure_ascii=False)))
+        if row['platform'] == 'workbuddy':
+            # Use the balances already fetched by the background sampler. Without
+            # this, income is only recorded when somebody opens the account page,
+            # after intervening inference has consumed the morning's reward.
+            from .services import credits
+            for account in row.get('accounts') or []:
+                credits.record_balance(str(account.get('uid') or ''),
+                                       str(account.get('nickname') or ''),
+                                       account.get('remain'))
     _prune(now)
     # 上游自动签到的结果只在容器日志里。每小时采集顺带同步一次，
     # 面板上的「今日签到」才不会一直显示未签到（用户明明签过了）。
@@ -568,7 +577,7 @@ def sync_checkin_from_logs(hours: int = 14, container: str | None = None) -> int
         return 0
     try:
         proc = subprocess.run(
-            ['docker', 'logs', '--since', '%dh' % max(1, int(hours)), name],
+            ['docker', 'logs', '--timestamps', '--since', '%dh' % max(1, int(hours)), name],
             capture_output=True, timeout=60, check=False)
     except Exception as exc:  # noqa: BLE001
         log.warning('签到日志读取失败，本轮跳过：%s', exc)
@@ -580,10 +589,46 @@ def sync_checkin_from_logs(hours: int = 14, container: str | None = None) -> int
         decoded = text.decode('utf-8', 'replace')
     except Exception:  # noqa: BLE001
         return 0
+    from .services import tasklog, wb2api
+    # Resolve only unique prefixes. A short identifier must never mark two
+    # accounts as signed in, and historical logs keep their original date.
+    identities = {}
+    for account in wb2api.list_auth_accounts():
+        uid = str(account.get('uid') or '')
+        if uid:
+            identities.setdefault(uid[:8], set()).add(uid)
     day = db.day_of()
     written = 0
     seen = set()
     for line in decoded.splitlines():
+        event = tasklog.parse_line(line)
+        if event and event['kind'] == 'checkin' and event['uid'] and event['ts']:
+            uid8 = event['uid'][:8]
+            matches = identities.get(uid8, set())
+            if len(matches) != 1 or db.day_of(event['ts']) != day:
+                continue
+            uid = next(iter(matches))
+            message = event['message']
+            already = any(marker in message.lower() for marker in
+                          ('already', '已签到', '重复签到'))
+            success = event['level'] == 'ok' and (already or message == 'ok'
+                                                  or message.startswith('ok '))
+            if not success:
+                continue
+            with db.transaction():
+                exists = db.query_one(
+                    'SELECT id FROM checkin_logs WHERE uid=? AND ts>=?'
+                    ' AND kind=? AND success=1 LIMIT 1',
+                    (uid, _local_day_start(), 'checkin'))
+                if not exists:
+                    db.execute(
+                        'INSERT INTO checkin_logs(ts,uid,nickname,source,kind,success,code,message)'
+                        ' VALUES(?,?,?,?,?,?,?,?)',
+                        (event['ts'], uid, '', 'upstream-auto', 'checkin', 1,
+                         10001 if already else 0, message[:120]))
+                    written += 1
+            seen.add(uid8)
+            continue
         hit = _CHECKIN_LINE.search(line)
         if not hit:
             continue
