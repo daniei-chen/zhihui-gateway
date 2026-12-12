@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -146,6 +147,8 @@ def _wb_pool_snapshot() -> dict | None:
     except ValueError as exc:
         log.warning('workbuddy 积分返回不是 JSON，本轮跳过：%s', exc)
         return None
+    if not isinstance(payload, dict):
+        return None
     accounts = payload.get('accounts')
     if not isinstance(accounts, list) or not accounts:
         return None
@@ -153,38 +156,42 @@ def _wb_pool_snapshot() -> dict | None:
     ok_rows, failed, lows = [], [], []
     for item in accounts:
         if not isinstance(item, dict):
+            failed.append({'uid': '', 'nickname': '', 'error': 'invalid account row'})
             continue
-        if not item.get('ok'):
+        if item.get('ok') is not True:
             # 单个号上游拒绝（session 失效等）不影响整池统计，
             # 但要在 raw 里留痕，否则「池子变少」会没有解释。
             failed.append({'uid': item.get('uid'), 'nickname': item.get('nickname'),
                            'error': str(item.get('error') or '')[:120]})
             continue
         size, rem, use = item.get('size'), item.get('remain'), item.get('used')
-        if not isinstance(rem, (int, float)):
+        if type(rem) not in (int, float) or not math.isfinite(rem):
+            failed.append({'uid': item.get('uid'), 'nickname': item.get('nickname'),
+                           'error': 'invalid credit balance'})
             continue
-        total += float(size or 0)
+        total += float(size) if type(size) in (int, float) and math.isfinite(size) else 0
         remain += float(rem)
-        used += float(use or 0)
+        used += float(use) if type(use) in (int, float) and math.isfinite(use) else 0
         row = {'uid': item.get('uid'), 'nickname': item.get('nickname'),
                'remain': rem, 'used': use, 'size': size}
         ok_rows.append(row)
         if isinstance(rem, (int, float)) and rem < WB_LOW_ACCOUNT:
             lows.append(row)
-    if not ok_rows:
+    if not ok_rows and not failed:
         return None
     return {
         'platform': 'workbuddy',
         'account': 'pool',
-        'plan': '%d 个可用账号' % len(ok_rows),
+        'plan': '%d 个账号余额可读' % len(ok_rows),
         'total': total or None,
         'used': used or None,
-        'remain': remain,
+        'remain': remain if ok_rows else None,
         'accounts_ok': len(ok_rows),
         # 明细整份留在 raw 里：面板要按 uid 把真实余额贴回账号列表，
         # 而 wb2api 自己的 credits 字段滞后可达数小时（多数时候就是 0）。
         # 23 个账号约 2KB，一小时一条完全可接受。
         'accounts': ok_rows,
+        'accounts_total': len(accounts),
         'accounts_failed': failed,
         'low_accounts': lows,
     }
@@ -519,12 +526,6 @@ def consumption_rate(platform: str = 'workbuddy', days: int = 14,
             'span_hours': span / 3600.0, 'samples': len(rows)}
 
 
-#: 上游调度器打印的签到结果形如 `checkin 昵称(uid前8): done`。
-#: 这里只认这个形状；对不上就跳过，不去猜别的格式。
-_CHECKIN_LINE = re.compile(
-    r'checkin\s+(?P<name>\S+?)\((?P<uid8>[0-9a-f]{8})\):\s*(?P<result>.+?)\s*$')
-
-
 #: 上游签到脚本的输出是表格，不是 `checkin xx: done` 那种日志行：
 #:
 #:   uid                                  | nick   | status  | remain | detail
@@ -535,7 +536,7 @@ _CHECKIN_LINE = re.compile(
 #: 签到其实成功了（余额 +2200），但记录一条都没落库。
 _SIGNIN_ROW = re.compile(
     r'^(?P<uid>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
-    r'\s*\|\s*(?P<nick>[^|]*?)\s*\|\s*(?P<status>[A-Za-z]+)\s*\|'
+    r'\s*\|\s*(?P<nick>[^|]*?)\s*\|\s*(?P<status>[A-Za-z_]+)\s*\|'
     r'\s*(?P<remain>\d+)?')
 
 
@@ -544,19 +545,21 @@ def _parse_signin_output(text: str) -> list:
 
     返回 [{'uid', 'nickname', 'status', 'remain'}]；解析不出的行跳过。
     """
+    from .services import tasklog
     rows = []
-    seen = set()
     for line in text.splitlines():
+        stamp = 0
+        dated = tasklog._DOCKER_TS.match(line)
+        if dated:
+            stamp = tasklog._iso_to_epoch(dated.group(1))
+            line = dated.group(2)
         hit = _SIGNIN_ROW.match(line)
         if not hit:
             continue
         uid = hit.group('uid')
-        if uid in seen:
-            continue
-        seen.add(uid)
         rows.append({'uid': uid, 'nickname': (hit.group('nick') or '').strip(),
                      'status': (hit.group('status') or '').upper(),
-                     'remain': hit.group('remain')})
+                     'remain': hit.group('remain'), 'ts': stamp})
     return rows
 
 
@@ -570,7 +573,7 @@ def sync_checkin_from_logs(hours: int = 14, container: str | None = None) -> int
     解析失败、容器不可用、日志为空都只跳过，不抛异常 —— 这是展示层补齐，
     不该影响任何在线请求。
 
-    去重按 (uid8, 本地日)：同一账号同一天只记一次，避免每小时采集重复插入。
+    按完整账号身份和本地日去重，恢复成功后保留结果与之前的失败记录。
     """
     name = (container or os.environ.get('WB2API_CONTAINER') or '').strip()
     if not name:
@@ -593,129 +596,110 @@ def sync_checkin_from_logs(hours: int = 14, container: str | None = None) -> int
     # Resolve only unique prefixes. A short identifier must never mark two
     # accounts as signed in, and historical logs keep their original date.
     identities = {}
+    known = set()
     for account in wb2api.list_auth_accounts():
         uid = str(account.get('uid') or '')
         if uid:
+            known.add(uid)
             identities.setdefault(uid[:8], set()).add(uid)
-    day = db.day_of()
+    day_start = _local_day_start()
     written = 0
-    seen = set()
+
+    def record(uid, nickname, success, code, message, stamp):
+        nonlocal written
+        if stamp and not day_start <= stamp < day_start + 86400:
+            return
+        with db.transaction():
+            exists = db.query_one(
+                'SELECT id FROM checkin_logs WHERE uid=? AND ts>=? AND ts<?'
+                ' AND kind=? AND (success=1 OR success=?) LIMIT 1',
+                (uid, day_start, day_start + 86400, 'checkin', int(success)))
+            if exists:
+                return
+            db.execute(
+                'INSERT INTO checkin_logs(ts,uid,nickname,source,kind,success,code,message)'
+                ' VALUES(?,?,?,?,?,?,?,?)',
+                (stamp or int(time.time()), uid, nickname, 'upstream-auto',
+                 'checkin', int(success), code, message[:120]))
+            written += 1
+
     for line in decoded.splitlines():
         event = tasklog.parse_line(line)
-        if event and event['ts'] and db.day_of(event['ts']) != day:
+        if not event or event['kind'] != 'checkin' or not event['uid']:
             continue
-        if event and event['kind'] == 'checkin' and event['uid'] and event['ts']:
-            uid8 = event['uid'][:8]
-            matches = identities.get(uid8, set())
-            if len(matches) != 1 or db.day_of(event['ts']) != day:
-                continue
-            uid = next(iter(matches))
-            message = event['message']
-            already = any(marker in message.lower() for marker in
-                          ('already', '已签到', '重复签到'))
-            success = event['level'] == 'ok' and (already or message == 'ok'
-                                                  or message.startswith('ok '))
-            if not success:
-                continue
-            with db.transaction():
-                exists = db.query_one(
-                    'SELECT id FROM checkin_logs WHERE uid=? AND ts>=?'
-                    ' AND kind=? AND success=1 LIMIT 1',
-                    (uid, _local_day_start(), 'checkin'))
-                if not exists:
-                    db.execute(
-                        'INSERT INTO checkin_logs(ts,uid,nickname,source,kind,success,code,message)'
-                        ' VALUES(?,?,?,?,?,?,?,?)',
-                        (event['ts'], uid, '', 'upstream-auto', 'checkin', 1,
-                         10001 if already else 0, message[:120]))
-                    written += 1
-            seen.add(uid8)
-            continue
-        hit = _CHECKIN_LINE.search(line)
-        if not hit:
-            continue
-        uid8 = hit.group('uid8')
-        if uid8 in seen:
-            continue
-        seen.add(uid8)
-        result = hit.group('result').strip()
-        low = result.lower()
-        if low.startswith(('skip', 'skipped')):
-            continue
-        if 'already' in low:
-            success = True
-        elif 'done' in low or low == 'ok' or low.startswith('ok'):
-            success = True
+        if event['uid'] in known:
+            matches = {event['uid']}
+        elif len(event['uid']) == 8:
+            matches = identities.get(event['uid'], set())
         else:
-            success = False
-        try:
-            exists = db.query_one(
-                'SELECT id FROM checkin_logs WHERE uid LIKE ? AND ts>=? AND kind=?'
-                ' ORDER BY id DESC LIMIT 1',
-                (uid8 + '%', _local_day_start(),
-                 'checkin'))
-        except Exception:  # noqa: BLE001
-            exists = None
-        if exists:
             continue
-        try:
-            db.add_checkin_log(uid8, hit.group('name'), 'upstream-auto',
-                               success, None, result[:120])
-            written += 1
-        except Exception:  # noqa: BLE001
-            log.warning('签到记录写入失败 uid8=%s', uid8)
+        if len(matches) != 1:
+            continue
+        uid = next(iter(matches))
+        message = event['message']
+        lower = message.lower()
+        if lower.startswith(('skip', 'skipped')) or message.startswith('save:'):
+            continue
+        already = any(marker in lower for marker in ('already', '已签到', '重复签到'))
+        success = lower == 'done' or (event['level'] == 'ok' and (
+            already or lower == 'ok' or lower.startswith('ok ')))
+        record(uid, '', success, 10001 if already and success else (0 if success else -1),
+               message, event['ts'])
 
-    # 第二种形状：上游脚本的表格输出（`uid | nick | status | remain`）。
-    # 这条日志里到底会出现哪种形状是上游决定的，不是我们能选的 ——
-    # 2026-11-23 就因为只认第一种，兜底签到成功后一条记录都没落库。
-    # 两种都收，谁出现收谁。
     for item in _parse_signin_output(decoded):
-        uid8 = item['uid'][:8]
-        if uid8 in seen:
+        if item['status'] == 'SKIP':
             continue
-        seen.add(uid8)
-        status = item['status']
-        if status == 'SKIP':
-            continue
-        success = status in ('OK', 'ALREADY')
-        try:
-            exists = db.query_one(
-                'SELECT id FROM checkin_logs WHERE uid LIKE ? AND ts>=? AND kind=?'
-                ' ORDER BY id DESC LIMIT 1',
-                (uid8 + '%', _local_day_start(),
-                 'checkin'))
-        except Exception:  # noqa: BLE001
-            exists = None
-        if exists:
-            continue
-        detail = status + ((' remain=' + item['remain']) if item['remain'] else '')
-        try:
-            db.add_checkin_log(uid8, item['nickname'], 'upstream-auto',
-                               success, None, detail[:120])
-            written += 1
-        except Exception:  # noqa: BLE001
-            log.warning('签到记录写入失败 uid8=%s（表格）', uid8)
+        success = item['status'] in ('OK', 'ALREADY')
+        detail = item['status'] + ((' remain=' + item['remain']) if item['remain'] else '')
+        code = 10001 if item['status'] == 'ALREADY' else (0 if success else -1)
+        record(item['uid'], item['nickname'], success, code, detail, item['ts'])
     if written:
-        log.info('已从上游日志同步 %d 条签到记录（%s）', written, day)
+        log.info('已从上游日志同步 %d 条签到记录（%s）', written, db.day_of())
     return written
 
 
-def checkin_today_summary() -> dict | None:
+def _checkin_account_states(day_start: int) -> dict:
+    """One outcome per identity, retaining any confirmed success for this day."""
+    rows = db.query(
+        'SELECT uid, success, code, message FROM checkin_logs'
+        ' WHERE ts>=? AND ts<? AND kind=? AND uid!=? AND (code IS NULL OR code!=?)'
+        " AND lower(COALESCE(message, '')) NOT LIKE 'skip%'"
+        ' ORDER BY ts DESC, id DESC', (day_start, day_start + 86400, 'checkin', '', -2))
+    prefixes = {}
+    from .services import wb2api
+    for account in wb2api.list_auth_accounts():
+        uid = str(account.get('uid') or '')
+        if len(uid) > 8:
+            prefixes.setdefault(uid[:8], set()).add(uid)
+    for row in rows:
+        uid = str(row['uid'])
+        if len(uid) > 8:
+            prefixes.setdefault(uid[:8], set()).add(uid)
+    states = {}
+    for row in rows:
+        uid = str(row['uid'])
+        matches = prefixes.get(uid, set())
+        if len(uid) == 8 and len(matches) == 1:
+            uid = next(iter(matches))
+        previous = states.get(uid)
+        if previous is None or (row['success'] and not previous['success']):
+            states[uid] = dict(row)
+    return states
+
+
+def checkin_today_summary(now: float | None = None) -> dict | None:
     """今天签到结果的汇总：多少个成功、多少失败、多少是「今天已签过」。
 
     数据来自本端签到记录（含从上游日志同步来的那些）。`already` 单独计数，
     因为「本次新签到拿到积分」和「今天早就签过了」对运维是两个不同的事实 ——
     前者说明签到真的跑了，后者只能说明「今天这件事已经办过」。
 
-    今天还没有任何记录时返回 None（不是全 0 —— 「还没签」和「签了但都失败」
-    得区分开）。
+    没有记录时通过 no_record_today 标注，读取失败时返回 None。
     """
-    now = time.time()
+    now = time.time() if now is None else now
     day_start = _local_day_start(now)
     try:
-        rows = db.query(
-            'SELECT success, message FROM checkin_logs'
-            ' WHERE ts>=? AND kind=? ORDER BY ts DESC', (day_start, 'checkin'))
+        rows = list(_checkin_account_states(day_start).values())
     except Exception:  # noqa: BLE001
         return None
     # 今天一条记录都没有时**仍然返回**（不再是 None）：上一次成功签到距今多久
@@ -728,7 +712,7 @@ def checkin_today_summary() -> dict | None:
     for row in rows:
         msg = str(row['message'] or '').lower()
         if row['success']:
-            if 'already' in msg:
+            if row['code'] == 10001 or 'already' in msg or '已签到' in msg:
                 already += 1
             else:
                 success += 1
@@ -766,73 +750,98 @@ def checkin_today_summary() -> dict | None:
 CHECKIN_FALLBACK_HOUR = 6
 
 
-def checkin_fallback(now: float | None = None) -> dict | None:
-    """兜底签到：确认今天一笔都没签成时，主动跑一次上游签到脚本。
-
-    为什么不信任上游调度器：它只在启动日志里说「签到已启用：[5] 点」，
-    **没有任何执行记录**（2026-11-23 实测 05:00-05:59 窗口内一条 checkin
-    日志都没有）。签到这件事每天只有一次机会，不能把结果完全押在一个
-    看不见的调度器上。
-
-    触发条件全部满足才动手：
-      1. 处于兜底时段（06 点这一小时）
-      2. 今天签到记录里 success + already 都为 0
-      3. 容器与签到脚本都可用
-
-    重复调用的保护：签到脚本本身对「今天已签」返回 already，不会重复领；
-    而且这里以本端签到记录为前提，签过一次就不会再进。
-    """
-    # 小时口径同 `db.hour_of`：固定 UTC+8，不跟进程 TZ 走（全库日边界同一套）。
-    if db.hour_of(now) != CHECKIN_FALLBACK_HOUR:
-        return None
-    try:
-        summary = checkin_today_summary()
-    except Exception:  # noqa: BLE001
-        return None
-    if not summary:
-        return None
-    if (summary.get('success') or 0) + (summary.get('already') or 0) > 0:
-        return None
-    name = (os.environ.get('WB2API_CONTAINER') or '').strip()
-    if not name:
-        return None
-    try:
-        proc = subprocess.run(
-            ['docker', 'exec', name, 'sh', '-c',
-             'cd /app && ./signin.sh 2>&1 | tail -40'],
-            capture_output=True, timeout=300, check=False)
-    except Exception as exc:  # noqa: BLE001
-        log.warning('兜底签到执行失败：%s', exc)
-        return {'ran': False, 'reason': str(exc)}
-    out = ''
-    try:
-        out = (proc.stdout or b'').decode('utf-8', 'replace')
-    except Exception:  # noqa: BLE001
-        out = ''
-    rows = _parse_signin_output(out)
-    written = 0
-    for item in rows:
-        status = item['status']
-        if status == 'SKIP':
+def _checkin_recovery_targets(day_start: int, *, failed_only: bool) -> list:
+    from .services import wb2api
+    states = _checkin_account_states(day_start)
+    accounts = wb2api.list_auth_accounts()
+    targets = []
+    for account in accounts:
+        uid = str(account.get('uid') or '')
+        if (not uid or account.get('disabled_by_panel') or account.get('invalid_reason')
+                or not account.get('checkin_supported')):
             continue
-        # OK = 本次签到成功；ALREADY = 今天已签过。两者对「今天签没签」都是肯定。
-        success = status in ('OK', 'ALREADY')
-        detail = '兜底签到：' + status + ((' remain=' + item['remain'])
-                                         if item['remain'] else '')
+        outcome = states.get(uid)
+        if outcome and outcome['success']:
+            continue
+        if not failed_only or outcome:
+            targets.append(account)
+    return targets
+
+
+async def _run_checkin_recovery(targets: list, source: str) -> dict:
+    from . import accountguard, config
+    from .services import credentialrefresh, renew, tencent, wb2api
+    from .services.realm import realm_of, supports_checkin
+    import asyncio
+
+    recovered = already = attempted = 0
+    day_start = _local_day_start()
+    delay = max(1.0, accountguard.DEFAULT_MIN_INTERVAL,
+                60 / max(1, accountguard.DEFAULT_PER_MINUTE))
+    for account in targets:
+        if attempted:
+            await asyncio.sleep(delay)
+        uid, filename = account['uid'], account['file']
+        if _local_day_start() != day_start:
+            break
+        current = _checkin_account_states(day_start)
+        if current.get(uid, {}).get('success'):
+            continue
+        code, message = -1, '账号签到未确认'
+        attempted += 1
         try:
-            db.add_checkin_log(item['uid'], item['nickname'], 'fallback',
-                               success, None, detail[:120])
-            written += 1
-        except Exception:  # noqa: BLE001
-            log.warning('兜底签到记录写入失败 uid=%s', item['uid'])
-    ok_count = sum(1 for i in rows if i['status'] == 'OK')
-    already_count = sum(1 for i in rows if i['status'] == 'ALREADY')
-    log.warning('兜底签到已执行（退出码 %s）：解析 %d 行，ok=%d already=%d，'
-                '写入签到记录 %d 条', proc.returncode, len(rows),
-                ok_count, already_count, written)
-    return {'ran': True, 'returncode': proc.returncode, 'parsed': len(rows),
-            'ok': ok_count, 'already': already_count, 'written': written,
-            'output_tail': out[-600:]}
+            # Always use the canonical file so refresh ownership, atomic
+            # writes and account-specific routing remain on the same path.
+            raw = wb2api.read_account_file(filename)
+            payload = renew._account_payload(raw)
+            realm = realm_of(payload)
+            if (payload['uid'] != uid or not supports_checkin(realm)
+                    or payload['enterprise_id']):
+                attempted -= 1
+                continue
+            expiry = int((raw.get('auth') or {}).get('expiresAt') or 0)
+            if expiry and expiry <= time.time() + 600:
+                refreshed, message, _ = await credentialrefresh.refresh(
+                    filename, payload, config.AUTH_DIR)
+                if not refreshed:
+                    raise RuntimeError(message)
+                raw = wb2api.read_account_file(filename)
+                payload = renew._account_payload(raw)
+                if payload['uid'] != uid:
+                    raise ValueError('credential identity changed')
+            code, message = await tencent.checkin(payload, realm_of(payload))
+        except Exception as exc:  # noqa: BLE001 - continue with the next account
+            message = '补签未确认（%s），请核对账号状态' % type(exc).__name__
+            log.warning('签到恢复失败 uid=%s reason=%s', uid[:8], type(exc).__name__)
+        ok = code in (0, 10001)
+        db.add_checkin_log(uid, account.get('nickname') or '', source,
+                           ok, code, message[:120])
+        recovered += int(ok)
+        already += int(code == 10001)
+    return {'retried': attempted, 'recovered': recovered,
+            'already': already, 'still_failed': attempted - recovered}
+
+
+def checkin_fallback(now: float | None = None) -> dict | None:
+    """Recover a missed daily round using the existing account clients and leases."""
+    if not _wb_container() or db.hour_of(now) != CHECKIN_FALLBACK_HOUR:
+        return None
+    try:
+        summary = checkin_today_summary(now)
+        if not summary or summary['success'] + summary['already']:
+            return None
+        targets = _checkin_recovery_targets(_local_day_start(now), failed_only=False)
+    except Exception:  # noqa: BLE001 - missing evidence cannot authorize a retry
+        log.warning('兜底签到目标读取失败', exc_info=True)
+        return None
+    if not targets:
+        return None
+    import asyncio
+    result = asyncio.run(_run_checkin_recovery(targets, 'fallback'))
+    return {'ran': True, 'returncode': int(bool(result['still_failed'])),
+            'parsed': result['retried'], 'written': result['retried'],
+            'ok': result['recovered'] - result['already'],
+            'already': result['already']}
 
 
 def _local_utc_offset_hours() -> int:
@@ -848,124 +857,23 @@ def _local_utc_offset_hours() -> int:
 
 
 def checkin_retry_failed(now: float | None = None) -> dict | None:
-    """对今天签到失败的账号单独重试一次。
-
-    ## 为什么需要它
-
-    2026-11-23 实测：签到在 UTC 整点触发后一口气打完 23 个账号，
-    其中 4 个吃到上游限流：
-
-        user-resource 带个糖给你(1df31610): upstream soft_rate (http 429)
-        user-resource 192****6832(3084fd29): upstream soft_rate (http 429)
-
-    **失败的不是账号，是节奏** —— 打太快。而失败代价是当天这 100 分拿不到。
-
-    ## 怎么做
-
-    把失败的 uid 挑出来，软链到容器内的临时目录，隔一会儿只对这几个打一次。
-    单个账号的签到路径已验证可用（`signin.sh <dir>` 只遍历该目录下的 json）。
-
-    ## 触发条件
-
-    只在「今天有成功记录、同时有失败记录」时动手。完全没签到的情况由
-    `checkin_fallback` 负责，两者不重叠。
-
-    返回 None 表示「不需要重试」；返回 dict 表示确实跑过。
-    """
-    summary = checkin_today_summary()
-    if summary.get('no_record_today'):
-        return None            # 完全没记录 → 交给 checkin_fallback
-    if not summary.get('failed'):
-        return None            # 没有失败 → 什么都不用做
-    if not (summary.get('success') or summary.get('already')):
-        return None            # 全失败 → 全量重签更合适，交给 fallback
-
-    # 从今天的签到记录里取失败账号的完整 uid
-    day_start = _local_day_start(now)
-    rows = db.query(
-        'SELECT DISTINCT uid FROM checkin_logs WHERE kind=? AND ts>=? AND success=0',
-        ('checkin', day_start))
-    failed_uids = []
-    for row in rows:
-        row = dict(row)
-        uid = str(row.get('uid') or '')
-        if uid:
-            failed_uids.append(uid)
-    if not failed_uids:
+    """Retry unresolved failures once after the scheduled daily round."""
+    if not _wb_container():
         return None
-
-    # 格式闸门：uid 是 8 位短 id，合法字符集只有 [0-9A-Za-z_-]。
-    # 面板写入路径已经有同样的白名单（services/tencent.py），这里再挡一次 ——
-    # auths 目录里的 JSON 还能从旁路进来（手工放置、备份还原、上游自己写入），
-    # 而下面那段 shell 脚本会拿 uid 去匹配文件名。
-    safe_uids = [u for u in failed_uids
-                 if re.fullmatch(r'[0-9A-Za-z_-]{1,80}', u)]
-    if len(safe_uids) != len(failed_uids):
-        log.warning('签到重试：%d 个 uid 含非法字符，已跳过',
-                    len(failed_uids) - len(safe_uids))
-    failed_uids = safe_uids
-    if not failed_uids:
+    summary = checkin_today_summary(now)
+    if (not summary or not summary['failed']
+            or not (summary['success'] or summary['already'])):
         return None
-
-    name = _wb_container()
-    delay = 30
-    log.warning('今日有 %d 个账号签到失败，%d 秒后单独重试：%s',
-                len(failed_uids), delay, '、'.join(u[:8] for u in failed_uids[:6]))
-    time.sleep(delay)
-
-    # 建临时目录，只放失败账号
-    # 注意：checkin_logs 里存的是 8 位 uid，而 auths 目录里的文件名是完整
-    # uuid（workbuddy-<uuid>.json）。用前缀通配匹配，不要直接拼全名 ——
-    # 拼全名会一个文件都链不上，重试变成空转。
-    #
-    # uid 一律作为**参数**传给 sh，绝不拼进命令串。
-    #
-    # 原来这里逐个 `setup += '...workbuddy-%s*.json...' % uid`，把 uid 直接
-    # 拼进 `sh -c` 的脚本文本。面板写入路径有正则白名单，正常流程带不进恶意
-    # 字符；但一处「外部输入 + 拼 shell」就足以在 workbuddy2api 容器里执行任意
-    # 命令 —— 那个容器挂着全部账号 token。现在 uid 走 argv，脚本里用 "$u"
-    # 引用，shell 不对它做任何解析（上面那层格式闸门是第二道保险）。
-    try:
-        subprocess.run(
-            ['docker', 'exec', name, 'sh', '-c',
-             'mkdir -p /tmp/retry && rm -f /tmp/retry/*.json && '
-             'for u in "$@"; do for f in /app/auths/workbuddy-"$u"*.json; do '
-             '[ -e "$f" ] && ln -sf "$f" /tmp/retry/; done; done',
-             'sh', *failed_uids],
-            capture_output=True, timeout=60)
-        proc = subprocess.run(
-            ['docker', 'exec', name, 'sh', '-c', 'cd /app && ./signin.sh /tmp/retry 2>&1'],
-            capture_output=True, timeout=300)
-    except (OSError, subprocess.SubprocessError) as exc:
-        log.warning('重试签到执行失败：%r', exc)
-        return {'retried': len(failed_uids), 'recovered': 0, 'error': repr(exc)}
-    finally:
-        try:
-            subprocess.run(['docker', 'exec', name, 'sh', '-c', 'rm -rf /tmp/retry'],
-                           capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-    out = (proc.stdout or b'').decode('utf-8', 'replace')
-    parsed = _parse_signin_output(out)
-    recovered = 0
-    for item in parsed:
-        if item['status'] not in ('OK', 'ALREADY'):
-            continue
-        try:
-            db.add_checkin_log(item['uid'][:8], item['nickname'], 'retry',
-                               True, None, ('重试成功：' + item['status'])[:120])
-            recovered += 1
-        except Exception:  # noqa: BLE001
-            log.warning('重试记录写入失败 uid=%s', item['uid'][:8])
-    still = len(failed_uids) - recovered
-    if recovered:
-        log.warning('失败重试完成：%d 个里 %d 个补签成功，%d 个仍失败',
-                    len(failed_uids), recovered, still)
-    else:
-        log.warning('失败重试完成：%d 个全部仍失败', len(failed_uids))
-    return {'retried': len(failed_uids), 'recovered': recovered,
-            'still_failed': still, 'output_tail': out[-400:]}
+    targets = _checkin_recovery_targets(_local_day_start(now), failed_only=True)
+    if not targets:
+        return None
+    # Keep the existing grace period, then recheck successes written meanwhile.
+    time.sleep(30)
+    targets = _checkin_recovery_targets(_local_day_start(now), failed_only=True)
+    if not targets:
+        return None
+    import asyncio
+    return asyncio.run(_run_checkin_recovery(targets, 'retry'))
 
 
 def checkin_window() -> dict | None:
@@ -1329,12 +1237,35 @@ def workbuddy_alerts() -> list:
     # 采集成功、告警却在装配阶段抛 AttributeError，把后面所有告警一起跳过。
     # 统一转成 dict，后面按下标/键取都安全。
     row = dict(row)
+    try:
+        raw = json.loads(row.get('raw') or '{}')
+        if not isinstance(raw, dict):
+            raise ValueError('invalid snapshot')
+        accounts = raw.get('accounts')
+        lows = raw.get('low_accounts', [])
+        failed = raw.get('accounts_failed', [])
+        if any(not isinstance(items, list) or any(not isinstance(a, dict) for a in items)
+               for items in (accounts, lows, failed)):
+            raise ValueError('invalid account details')
+        accounts_ok = raw.get('accounts_ok', len(accounts))
+        accounts_total = raw.get('accounts_total', len(accounts) + len(failed))
+        if (type(accounts_ok) is not int or accounts_ok != len(accounts)
+                or type(accounts_total) is not int
+                or accounts_total != accounts_ok + len(failed) or accounts_total < 1):
+            raise ValueError('incomplete account coverage')
+        age = time.time() - float(row['captured_at'])
+        if not -300 <= age <= 2 * TICK_SECONDS + WB_CREDIT_TIMEOUT:
+            raise ValueError('stale snapshot')
+    except (KeyError, TypeError, ValueError):
+        # Unknown data cannot resolve an earlier account failure.
+        return [('workbuddy_credit_snapshot', True, 'WorkBuddy 积分快照缺失明细或已过期，请核对采集状态')]
     lines = []
+    lines.append(('workbuddy_credit_snapshot', False, 'WorkBuddy 积分快照已更新'))
     ratio = _ratio(row['remain'], row['total'])
-    if ratio is None:
+    if ratio is None and not failed:
         lines.append(('account_credits_workbuddy', False,
                       'WorkBuddy 积分口径不完整（缺 total/remain）'))
-    else:
+    elif ratio is not None and not failed:
         threshold = low_ratio_threshold()
         detail = ('workbuddy 池剩余 %.0f/%.0f（%.1f%%），%s'
                   % (row['remain'] or 0, row['total'] or 0, ratio * 100,
@@ -1372,13 +1303,6 @@ def workbuddy_alerts() -> list:
             # 不该只在快见底时才告诉他。active=False 表示不告警，文案照样有信息。
             lines.append(('account_credits_workbuddy', False, detail))
     # 单号余额：从 raw 里取最近一次采集的明细
-    lows = []
-    try:
-        raw = json.loads(row.get('raw') or '{}') if row.get('raw') else {}
-        lows = raw.get('low_accounts') or []
-        failed = raw.get('accounts_failed') or []
-    except (ValueError, TypeError):
-        lows, failed = [], []
     if lows:
         # 带上余额数字：只说「低于 1000」，看不出是 990 还是 90。
         names = '、'.join(
@@ -1418,7 +1342,7 @@ def workbuddy_alerts() -> list:
             else:
                 detail += '；每日签到各 +100，若日消耗低于 100 会自行回升'
             lines.append(('workbuddy_low_accounts', True, detail))
-    else:
+    elif accounts and not failed:
         lines.append(('workbuddy_low_accounts', False,
                       '所有 WorkBuddy 账号余额均高于 %d 分' % WB_LOW_ACCOUNT))
     if failed:
@@ -1426,6 +1350,10 @@ def workbuddy_alerts() -> list:
                       '%d 个 WorkBuddy 账号余额读不到（上游拒绝）：%s'
                       % (len(failed),
                          '、'.join(str(a.get('nickname') or '?') for a in failed[:5]))))
+    elif (accounts and not failed and 'accounts_failed' in raw
+          and raw.get('accounts_ok') == len(accounts)):
+        lines.append(('workbuddy_credit_unreadable', False,
+                      '%d 个 WorkBuddy 账号余额均已读取' % len(accounts)))
     return lines
 
 

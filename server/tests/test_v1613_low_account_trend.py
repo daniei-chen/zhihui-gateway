@@ -20,17 +20,18 @@
 from __future__ import annotations
 
 import json
+import time
 import unittest
 from unittest import mock
 
 from server import credit_watch
 
 
-def _row(accounts, low, captured_at=1795660479):
+def _row(accounts, low, captured_at=None):
     return {
         'platform': 'workbuddy', 'account': 'pool', 'plan': '24 个可用账号',
         'total': 100000.0, 'used': 1000.0, 'remain': 99000.0,
-        'captured_at': captured_at,
+        'captured_at': int(time.time()) if captured_at is None else captured_at,
         'raw': json.dumps({'accounts': accounts, 'low_accounts': low}),
     }
 

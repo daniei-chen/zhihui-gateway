@@ -171,10 +171,12 @@ def _account_http_client(auth: dict, *, lane: str = ''):
     否则批量把池占满时，用户手点的那次测活会一直排队到 PoolTimeout。
     """
     proxy = config.account_proxy(auth)
-    # lane 只在**非空**时才传：既有调用点（签到/积分/刷新…）的调用形态保持
-    # `http_client(15, connect=5)` 一字不差 —— 那些路径的 mock 断言就是这么写的，
-    # 多传一个空 lane 会把它们全打红，而语义上「默认车道」本来就不该有痕迹。
     extra = {'lane': lane} if lane else {}
+    uid = str(auth.get('uid') or '').strip()
+    if uid:
+        # Stable across token rotation, isolated across accounts and realms.
+        extra['identity'] = json.dumps([realm_of(auth), uid,
+                                       str(auth.get('enterprise_id') or '')])
     if proxy is None:
         return config.http_client(config.TENCENT_TIMEOUT, connect=5, **extra)
     return config.http_client(config.TENCENT_TIMEOUT, connect=5, proxy=proxy, **extra)
