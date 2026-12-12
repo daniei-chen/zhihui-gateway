@@ -3138,6 +3138,9 @@ async def _prepare_forward_async(key, body, *, request=None):
         result = await asyncio.shield(task)
         if isinstance(result, JSONResponse):
             return result
+        release_preparation = getattr(state, 'release_preparation', None)
+        if release_preparation is not None:
+            release_preparation()
         # Revalidation, IP binding and durable dispatch marking can wait for the
         # SQLite writer. Keep that wait off the event loop, while retaining the
         # same joined cancellation ownership as request encoding above.

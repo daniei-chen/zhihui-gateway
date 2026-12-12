@@ -51,6 +51,11 @@ function Read-UpstreamSrcPin {
 
     $sha = [string]$values['sha256']
     $bytes = [string]$values['bytes']
+    $release = [string]$values['release']
+    $asset = [string]$values['asset']
+    if ($release -cne 'upstream-src' -or $asset -cnotmatch '^workbuddy2api-src([a-zA-Z0-9._-]*)\.tar\.gz$') {
+        throw '上游源码锁文件的发行来源或资产名不合法。'
+    }
     if ($sha -cnotmatch '^[0-9a-f]{64}$') {
         throw ("上游源码锁文件缺少合法 sha256，拒绝构建：$LockPath（读到 '$sha'）`n" +
                '  合法形式：sha256=<64 位小写十六进制>，与 release.yml 的 ^[0-9a-f]{64}$ 同口径')
@@ -64,6 +69,8 @@ function Read-UpstreamSrcPin {
         Sha256 = $sha
         Bytes  = [int64]$bytes
         Path   = $LockPath
+        Release = $release
+        Asset = $asset
     }
 }
 

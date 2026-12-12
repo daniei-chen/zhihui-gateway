@@ -1,6 +1,6 @@
 {
   "name": "zhihui-gateway-desktop",
-  "version": "1.6.37",
+  "version": "1.6.38",
   "private": true,
   "description": "智汇网关 Windows 桌面应用",
   "main": "main.cjs",

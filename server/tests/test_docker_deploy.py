@@ -1089,7 +1089,7 @@ class UpstreamSourceFallbackTest(unittest.TestCase):
         import yaml
         wf = (_ROOT / '.github' / 'workflows' / 'release.yml').read_text(encoding='utf-8')
         yaml.safe_load(wf)   # 先确保 YAML 没写坏
-        self.assertIn('releases/download/upstream-src/workbuddy2api-src.tar.gz', wf,
+        self.assertIn('releases/download/$UPSTREAM_RELEASE/$UPSTREAM_ASSET', wf,
                       '没有从载体 Release 取上游源码')
         self.assertIn("$STAGE/upstream", wf, '取回来的源码没有放进发布目录')
         self.assertIn('::error::', wf, '取不到源码时应让发布失败')
