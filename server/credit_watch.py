@@ -602,6 +602,8 @@ def sync_checkin_from_logs(hours: int = 14, container: str | None = None) -> int
     seen = set()
     for line in decoded.splitlines():
         event = tasklog.parse_line(line)
+        if event and event['ts'] and db.day_of(event['ts']) != day:
+            continue
         if event and event['kind'] == 'checkin' and event['uid'] and event['ts']:
             uid8 = event['uid'][:8]
             matches = identities.get(uid8, set())
@@ -808,6 +810,8 @@ def checkin_fallback(now: float | None = None) -> dict | None:
     written = 0
     for item in rows:
         status = item['status']
+        if status == 'SKIP':
+            continue
         # OK = 本次签到成功；ALREADY = 今天已签过。两者对「今天签没签」都是肯定。
         success = status in ('OK', 'ALREADY')
         detail = '兜底签到：' + status + ((' remain=' + item['remain'])
