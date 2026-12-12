@@ -53,9 +53,10 @@ $RuntimeBuildRecipeVersion = '4'
 # 校验逻辑在 `windows/launcher/upstream-pin.ps1`。这里曾经有一份手写 pin，于是
 # 同一个包在两处各有一份值：第三方载体上的同名文件被换掉之后，release.yml 跟着
 # lock 走（对），安装器守着自己那份旧值（把正确的包也拒了）。
-$UpstreamSrcUrl = 'https://github.com/daniei-chen/zhihui-gateway/releases/download/upstream-src/workbuddy2api-src.tar.gz'
 $UpstreamSrcLock = Join-Path $repoRoot 'dev/upstream-source.lock'
 . (Join-Path $scriptDir 'upstream-pin.ps1')
+$sourcePin = Read-UpstreamSrcPin -LockPath $UpstreamSrcLock
+$UpstreamSrcUrl = 'https://github.com/daniei-chen/zhihui-gateway/releases/download/' + $sourcePin.Release + '/' + $sourcePin.Asset
 $UvUrl = 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip'
 $GoToolchainUrl = 'https://go.dev/dl/go1.27.0.windows-amd64.zip'
 # 显式用 Windows 自带 bsdtar：PATH 里的 GNU tar 会把 C:\ 路径当作「远程主机:路径」

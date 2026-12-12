@@ -1,0 +1,88 @@
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -530,6 +530,13 @@
+ 		} else {
+ 			oc.Status = CheckinOK
+ 		}
++		// Emit the per-account result even when the subsequent balance query
++		// fails. A missing balance must not erase evidence of a successful sign-in.
++		if oc.Status == CheckinOK {
++			log.Printf("checkin %s: ok", logfmt.Label(st.UID, st.Nickname))
++		} else if oc.Status == CheckinAlready {
++			log.Printf("checkin %s: already", logfmt.Label(st.UID, st.Nickname))
++		}
+ 		// 分桶查余额：快过期窗口内的积分单独标记，pool 优先消耗（issue:积分过期）。
+ 		// ExpiringSoonWindow<=0 时退化为纯总量（与引入前一致）。
+ 		remain, buckets, err := s.cfg.Upstream.UserResourceDetailed(a, s.cfg.ExpiringSoonWindow)
+diff --git a/internal/scheduler/checkin_receipt_test.go b/internal/scheduler/checkin_receipt_test.go
+--- /dev/null
++++ b/internal/scheduler/checkin_receipt_test.go
+@@ -0,0 +1,32 @@
++package scheduler
++
++import (
++	"bytes"
++	"log"
++	"strings"
++	"testing"
++)
++
++func TestCheckinEmitsPerAccountReceipt(t *testing.T) {
++	for _, tc := range []struct {
++		body string
++		want string
++	}{
++		{`{"code":0,"data":{}}`, "checkin u1: ok"},
++		{`{"code":14001,"msg":"今天已签到"}`, "checkin u1: already"},
++	} {
++		t.Run(tc.want, func(t *testing.T) {
++			s, _ := newCheckinS(t, &checkinStub{checkinBody: tc.body, resourceRemain: 500})
++			var output bytes.Buffer
++			previous := log.Writer()
++			log.SetOutput(&output)
++			defer log.SetOutput(previous)
++			if _, err := s.CheckinAll(); err != nil {
++				t.Fatal(err)
++			}
++			if !strings.Contains(output.String(), tc.want) {
++				t.Fatalf("missing account receipt %q in %q", tc.want, output.String())
++			}
++		})
++	}
++}
+diff --git a/cmd/signin/main.go b/cmd/signin/main.go
+--- a/cmd/signin/main.go
++++ b/cmd/signin/main.go
+@@ -44,7 +44,7 @@
+ 	up.GlobalEnabled = true
+ 
+ 	var rows []row
+-	okN, alreadyN, failN := 0, 0, 0
++	okN, alreadyN, failN, skipN := 0, 0, 0, 0
+ 	for _, f := range files {
+ 		r := row{file: filepath.Base(f)}
+ 		raw, err := os.ReadFile(f)
+@@ -63,6 +63,13 @@
+ 		}
+ 		a.FilePath = f
+ 		r.uid, r.nick = a.UID, a.Nickname
++		// Match the scheduler's realm gate before refreshing any credentials.
++		if a.IsGlobal() {
++			r.status, r.detail = "SKIP", "global realm has no check-in"
++			rows = append(rows, r)
++			skipN++
++			continue
++		}
+ 
+ 		// refresh 过期 token
+ 		if a.NeedsRefresh(2 * 3600) {
+@@ -111,7 +118,7 @@
+ 		fmt.Printf("%-36s | %-11s | %-12s | %-6s | %s\n",
+ 			logfmt.Truncate(r.uid, 36), logfmt.Truncate(r.nick, 11), r.status, remain, r.detail)
+ 	}
+-	fmt.Printf("\ntotal=%d ok=%d already=%d fail=%d\n", len(rows), okN, alreadyN, failN)
++	fmt.Printf("\ntotal=%d ok=%d already=%d fail=%d skipped=%d\n", len(rows), okN, alreadyN, failN, skipN)
+ }
+ 
+ // idempotentCodes 幂等/不适用**业务码数字**（裸数字，同时覆盖 doJSON 拼出的

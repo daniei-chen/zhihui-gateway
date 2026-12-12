@@ -435,6 +435,67 @@ class MemoryBudgetTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         isolate_database(self)
 
+    async def test_concurrent_large_contexts_wait_before_upload_in_shared_cohort(self):
+        policy = dict(active=64, large=28, bytes=384 << 20, preauth=64,
+                      queue=64, queue_per_key=4, key_default=4, key_quota=1)
+        first_entered, release_first = asyncio.Event(), asyncio.Event()
+        dispatched = []
+
+        async def app(scope, receive, send):
+            if not first_entered.is_set():
+                first_entered.set()
+                await release_first.wait()
+            body, error = await gateway._read_json_body(Request(scope, receive))
+            if error is None:
+                result = await gateway._prepare_forward_async({'id': 1}, body)
+                if isinstance(result, bytes):
+                    dispatched.append(len(result))
+                    await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+                    await send({'type': 'http.response.body', 'body': b'ok'})
+                    return
+                error = result
+            await error(scope, receive, send)
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                'WB_GATEWAY_MAX_BODY_MB': '64', 'WB_GATEWAY_MAX_BODY_CEILING_MB': '64',
+                'WB_GATEWAY_MAX_FORWARD_BODY_MB': '64',
+                'WB_GATEWAY_MAX_INFLIGHT_BODY_BYTES': str(policy['bytes']),
+                'WB_GATEWAY_BODY_PHYSICAL_FACTOR': '3', 'WB_GATEWAY_MAX_CONCURRENCY': '64',
+                'WB_GATEWAY_LARGE_MAX_CONCURRENCY': '28', 'WB_GATEWAY_QUEUE_WAIT_MS': '5000',
+                'WB_MAX_OUTPUT_BYTES': str(16 << 20)}), \
+                patch.object(gateway, 'preauthorize_body', return_value=None), \
+                patch.object(budget, 'prepare'), patch.object(budget, 'forwarded'), \
+                patch('server.ledger.forwarding'):
+            coordinators = [Coordinator(Path(directory) / 'admission.db', policy,
+                                       owner=lambda i=i: str(i), alive=lambda _: None)
+                            for i in range(2)]
+            wrappers = [obs.RequestAuditMiddleware(app, shared=c) for c in coordinators]
+            prefix = b'{"model":"synthetic","stream":true,"messages":[{"content":"'
+            suffix = b'","role":"user"}]}'
+            raw = prefix + b'x' * ((64 << 20) - len(prefix) - len(suffix)) + suffix
+            tasks = []
+            try:
+                tasks.append(asyncio.create_task(drive(wrappers[0], raw)))
+                await first_entered.wait()
+                tasks.append(asyncio.create_task(drive(wrappers[1], raw)))
+                await until(lambda: wrappers[1].fair_gate.pending == 1)
+                self.assertEqual(coordinators[0].snapshot()['active'], 1)
+                self.assertEqual(wrappers[1].inflight_body_bytes, 0)
+                release_first.set()
+                results = await asyncio.gather(*tasks)
+                self.assertEqual([r[0]['status'] for r in results], [200, 200])
+                self.assertEqual(dispatched, [64 << 20, 64 << 20])
+                self.assertEqual(coordinators[0].snapshot()['body_bytes'], 0)
+                self.assertTrue(all(w.inflight_body_bytes == 0 for w in wrappers))
+            finally:
+                release_first.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                for coordinator in coordinators:
+                    coordinator.close()
+
     async def test_production_size_context_reaches_dispatch_with_shared_budget(self):
         policy = dict(active=64, large=28, bytes=384 << 20, preauth=64,
                       queue=64, queue_per_key=4, key_default=4, key_quota=1)

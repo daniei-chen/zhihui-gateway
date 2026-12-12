@@ -1,6 +1,6 @@
 # The upstream-src asset is a release input, not a floating download.
 # Update this file only after reviewing the new snapshot and its patch set.
 release=upstream-src
-asset=workbuddy2api-src.tar.gz
-sha256=5dc368af3322bd13e9c76944841f41ebde3429e8edcfe1cdf8f1b4c0494e0725
-bytes=7447634
+asset=workbuddy2api-src-v1.6.38-9c760f18.tar.gz
+sha256=9c760f18373b11baf5b34e3bd39d6c4812de5606d4a66f4e6a6536a8f15d9fcc
+bytes=7449068

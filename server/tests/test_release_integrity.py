@@ -159,7 +159,7 @@ class UpstreamSourceLockTest(unittest.TestCase):
         values = dict(line.split('=', 1) for line in lock.splitlines()
                       if line and not line.startswith('#'))
         self.assertEqual(values['release'], 'upstream-src')
-        self.assertEqual(values['asset'], 'workbuddy2api-src.tar.gz')
+        self.assertRegex(values['asset'], r'^workbuddy2api-src[a-zA-Z0-9._-]*\.tar\.gz$')
         self.assertRegex(values['sha256'], r'^[0-9a-f]{64}$')
         self.assertRegex(values['bytes'], r'^[1-9][0-9]*$')
         workflow = (_ROOT / '.github' / 'workflows' / 'release.yml').read_text(encoding='utf-8')

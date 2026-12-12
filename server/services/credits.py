@@ -145,8 +145,9 @@ def record_balance(uid: str, nickname: str, credits: int | float | None) -> int 
         'credits': delta,
         'message': f'余额 +{delta}（{prev} → {value}）'
                    + (f' · {nickname}' if nickname else ''),
-        # 用余额值做去重键：同一余额只会留下一条流水
-        'dedup_key': f'credit|{uid}|{value}',
+        # Returning to the same balance on a later day is another real gain.
+        # The transaction and saved baseline prevent duplicate observations.
+        'dedup_key': f'credit|{uid}|{time.time_ns()}|{prev}|{value}',
     }])
     return delta
 

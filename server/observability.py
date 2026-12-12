@@ -1311,6 +1311,7 @@ class RequestAuditMiddleware:
         # 释放时按 `charged` 归还，因此加减始终配对。
         admitted=False; large=False; received=0; reserved=0; charged=0
         inbound_retained=0; wire_reserved=0; output_reserved=0; decoded_reserved=0
+        preparation_headroom = 0
         reading_body=False
         per_request_limit=None
         if inference:
@@ -1318,6 +1319,15 @@ class RequestAuditMiddleware:
         try: declared=max(0,int(headers.get(b'content-length',b'0')))
         except ValueError: declared=0
         initial_reservation = max(declared, self.minimum_body_bytes)
+        def preparation_bytes(size):
+            # Admit large uploads with room for their next allocation phase.
+            # Otherwise two uploads can fill the byte budget and both fail
+            # when JSON parsing starts. Dense JSON still uses its scanned bound.
+            if size <= 16 * 1024 * 1024:
+                return 0
+            from .outputlimits import maximum_bytes, FAILURE_ENVELOPE_BYTES
+            graphs = 2 if protocol in ('anthropic', 'responses') else 1
+            return graphs * size + maximum_bytes() + FAILURE_ENVELOPE_BYTES
         def shared_reserve(size, is_large):
             if self.shared is None:
                 return True
@@ -1327,8 +1337,9 @@ class RequestAuditMiddleware:
                 # No local fallback: losing the coordinator must not double limits.
                 return False
         def reserve_capacity():
-            nonlocal admitted, reserved, charged, large
-            initial_charge = initial_reservation * self.body_physical_factor
+            nonlocal admitted, reserved, charged, large, preparation_headroom
+            headroom = preparation_bytes(initial_reservation)
+            initial_charge = initial_reservation * self.body_physical_factor + headroom
             if (self.active >= self.maximum
                     or declared > 1024*1024 and self.large >= self.large_maximum
                     or self.inflight_body_bytes + initial_charge > self.maximum_body_bytes):
@@ -1338,6 +1349,7 @@ class RequestAuditMiddleware:
             self.active += 1
             admitted = True
             reserved = initial_reservation
+            preparation_headroom = headroom
             charged = initial_charge
             self.inflight_body_bytes += initial_charge
             if declared > 1024*1024:
@@ -1351,7 +1363,7 @@ class RequestAuditMiddleware:
             if reason and state.performance is not None and state.performance.capacity_reason is None:
                 state.performance.capacity_reason = reason
         def reserve_wire_body(size):
-            nonlocal reserved, charged, large, wire_reserved
+            nonlocal reserved, charged, large, wire_reserved, preparation_headroom
             if not admitted or not inference:
                 return
             if size <= wire_reserved:
@@ -1361,6 +1373,8 @@ class RequestAuditMiddleware:
             # 转发体是**输入体的序列化副本**，与输入同性质：它也是一段字节，
             # 但它的量级与输入同阶，所以按输入倍率记账。
             extra_charge = extra * self.body_physical_factor
+            covered = min(preparation_headroom, extra_charge)
+            extra_charge -= covered
             needs_large = size > 1024*1024 and not large
             if (self.inflight_body_bytes + extra_charge > self.maximum_body_bytes
                     or needs_large and self.large >= self.large_maximum
@@ -1369,16 +1383,19 @@ class RequestAuditMiddleware:
                 raise CapacityError('aggregate transformed-body capacity exceeded')
             self.inflight_body_bytes += extra_charge
             charged += extra_charge
+            preparation_headroom -= covered
             reserved, wire_reserved = needed, size
             if needs_large:
                 self.large += 1; large=True
         state.reserve_wire_body = reserve_wire_body
         def reserve_output_body(size):
-            nonlocal reserved, charged, output_reserved
+            nonlocal reserved, charged, output_reserved, preparation_headroom
             if not admitted or not inference or size<=output_reserved:
                 return
             needed=max(reserved,inbound_retained+wire_reserved+size)
             extra=needed-reserved
+            covered = min(preparation_headroom, extra)
+            extra -= covered
             # Callers include actual decoded byte buffers and JSON graph bounds;
             # the input copying factor is not applied to an output promise.
             if (self.inflight_body_bytes+extra>self.maximum_body_bytes
@@ -1387,29 +1404,41 @@ class RequestAuditMiddleware:
                 raise CapacityError('aggregate response-body capacity exceeded')
             self.inflight_body_bytes+=extra
             charged+=extra
+            preparation_headroom -= covered
             reserved,output_reserved=needed,size
         state.reserve_output_body=reserve_output_body
         def reserve_decoded_body(size):
-            nonlocal charged, decoded_reserved
+            nonlocal charged, decoded_reserved, preparation_headroom
             if not admitted or not inference or size <= decoded_reserved:
                 return
             extra_charge = size - decoded_reserved
+            covered = min(preparation_headroom, extra_charge)
+            extra_charge -= covered
             if (self.inflight_body_bytes + extra_charge > self.maximum_body_bytes
                     or not shared_reserve(charged + extra_charge, large)):
                 capacity_rejected('decoded_json')
                 raise CapacityError('aggregate decoded-object capacity exceeded')
             self.inflight_body_bytes += extra_charge
             charged += extra_charge
+            preparation_headroom -= covered
             decoded_reserved = size
         state.reserve_decoded_body = reserve_decoded_body
         def release_raw_body():
-            nonlocal charged, reserved, inbound_retained
+            nonlocal charged, reserved, inbound_retained, preparation_headroom
             # The JSON reader has dropped its raw frames and joined the worker.
             # Keep the minimum reservation and independently charged object graph.
             if not admitted or not inbound_retained or wire_reserved or output_reserved:
                 return
             remaining = min(reserved, self.minimum_body_bytes)
             returned = (reserved - remaining) * self.body_physical_factor
+            if preparation_bytes(inbound_retained):
+                # Carry the released upload workspace into encoding. Returning
+                # it to another uploader here recreates the phase-transition
+                # deadlock that the admission headroom is intended to prevent.
+                preparation_headroom += returned
+                reserved = remaining
+                inbound_retained = 0
+                return
             if returned and self.shared is not None:
                 try:
                     self.shared.release_body_bytes(state.request_id, returned)
@@ -1423,14 +1452,32 @@ class RequestAuditMiddleware:
             inbound_retained = 0
             self.fair_gate.notify()
         state.release_raw_body = release_raw_body
+        def release_preparation():
+            nonlocal charged, preparation_headroom
+            returned = preparation_headroom
+            if not returned:
+                return
+            if self.shared is not None:
+                try:
+                    self.shared.release_body_bytes(state.request_id, returned)
+                except Exception:
+                    log.warning('shared preparation workspace release deferred')
+                    return
+            self.inflight_body_bytes -= returned
+            charged -= returned
+            preparation_headroom = 0
+            self.fair_gate.notify()
+        state.release_preparation = release_preparation
         def reserve_input(size):
-            nonlocal received,large,reserved,charged
+            nonlocal received,large,reserved,charged,preparation_headroom
             received=size
             if inference:
                 needed = max(reserved, received + output_reserved)
                 extra = needed - reserved
                 # 输入体：按物理倍率记账（它会被解析成对象图）。
                 extra_charge = extra * self.body_physical_factor
+                headroom = max(preparation_headroom, preparation_bytes(received))
+                extra_charge += headroom - preparation_headroom
                 needs_large = received > 1024*1024 and not large
                 # No await between checking and reserving: atomic within this
                 # ASGI worker, including chunked or understated-length requests.
@@ -1441,6 +1488,7 @@ class RequestAuditMiddleware:
                     raise CapacityError('aggregate request-body capacity exceeded')
                 self.inflight_body_bytes += extra_charge
                 charged += extra_charge
+                preparation_headroom = headroom
                 reserved = needed
                 if needs_large:
                     self.large+=1; large=True
@@ -1742,5 +1790,6 @@ class RequestAuditMiddleware:
                     state.reserve_output_body = None
                     state.reserve_decoded_body = None
                     state.release_raw_body = None
+                    state.release_preparation = None
                     current.reset(token)
 

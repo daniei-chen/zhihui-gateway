@@ -198,8 +198,12 @@ jobs:
           #   · 升级：update.py 把它同步进上游目录（保留 config/auths/data）
           # 上游已由本项目维护，管理端 Release 是唯一更新源：取不到源码或缺少
           # `.upstream-id` 时必须让发布失败，不能发出一个用户无法更新上游的包。
-          UPSTREAM_SRC_URL="${UPSTREAM_SRC_URL:-https://github.com/${{ github.repository }}/releases/download/upstream-src/workbuddy2api-src.tar.gz}"
           UPSTREAM_LOCK=dev/upstream-source.lock
+          UPSTREAM_RELEASE="$(sed -n 's/^release=//p' "$UPSTREAM_LOCK")"
+          UPSTREAM_ASSET="$(sed -n 's/^asset=//p' "$UPSTREAM_LOCK")"
+          test "$UPSTREAM_RELEASE" = upstream-src
+          printf '%s' "$UPSTREAM_ASSET" | grep -qE '^workbuddy2api-src([a-zA-Z0-9._-]*)\.tar\.gz$'
+          UPSTREAM_SRC_URL="https://github.com/${{ github.repository }}/releases/download/$UPSTREAM_RELEASE/$UPSTREAM_ASSET"
           EXPECTED_UPSTREAM_SHA="$(sed -n 's/^sha256=//p' "$UPSTREAM_LOCK")"
           EXPECTED_UPSTREAM_BYTES="$(sed -n 's/^bytes=//p' "$UPSTREAM_LOCK")"
           if ! printf '%s' "$EXPECTED_UPSTREAM_SHA" | grep -qE '^[0-9a-f]{64}$' \
@@ -451,7 +455,7 @@ jobs:
             # **草稿**（issue #127/#129）：产物还在构建、还没核对时不能让用户看到。
             # `releases/latest`（面板与更新器的版本检查都是它）会跳过草稿，所以
             # 「CI 先建、维护者核对后发布」这段窗口里，用户侧只会看到上一个已发布
-            # 的版本，不会出现「点了更新却拿到半成品」。
+            # 的版本，不会出现「点了更新却拿到半成品」的情况。
             echo "draft_writable=true" >> "$GITHUB_OUTPUT"
             gh release create "$TAG" \
               --draft \

@@ -511,6 +511,7 @@ class UpstreamSourcePinTests(unittest.TestCase):
         url = found.group(1)
         self.assertIn(f'github.com/{OFFICIAL_REPO}/releases/download/', url,
                       f'安装器仍从别处取上游源码：{url}')
+        self.assertIn("$sourcePin.Release + '/' + $sourcePin.Asset", self.source)
         self.assertNotIn(THIRD_PARTY_REPO, self.source,
                          'build.ps1 仍指向第三方仓库（SWO-87 的根因就是它）')
 
@@ -536,7 +537,7 @@ class UpstreamSourcePinTests(unittest.TestCase):
             key, _, value = line.partition('=')
             values[key.strip()] = value.strip()
         self.assertEqual(values.get('release'), 'upstream-src')
-        self.assertEqual(values.get('asset'), 'workbuddy2api-src.tar.gz')
+        self.assertRegex(values.get('asset', ''), r'^workbuddy2api-src[a-zA-Z0-9._-]*\.tar\.gz$')
         self.assertRegex(values.get('sha256', ''), r'^[0-9a-f]{64}$')
         self.assertRegex(values.get('bytes', ''), r'^[1-9][0-9]*$')
 

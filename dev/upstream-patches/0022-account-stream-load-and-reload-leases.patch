@@ -1,0 +1,175 @@
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -12,8 +12,10 @@
+ )
+ 
+ type Pool struct {
+-	mu      sync.RWMutex
+-	byUID   map[string]*entry
++	mu    sync.RWMutex
++	byUID map[string]*entry
++	// Removed accounts retain their live leases until every stream releases them.
++	retired map[string]*entry
+ 	stateFp string
+ 	dirty   atomic.Bool // 内存有变更待落盘
+ 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
+@@ -98,6 +100,7 @@
+ 	p := &Pool{
+ 		egress:             newEgressTracker(),
+ 		byUID:              map[string]*entry{},
++		retired:            map[string]*entry{},
+ 		stateFp:            stateFp,
+ 		breakerThreshold:   defaultBreakerThreshold,
+ 		breakerCooldown:    defaultBreakerCooldown,
+@@ -281,13 +284,12 @@
+ // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
+ func (p *Pool) Acquire(uid string) bool {
+ 	p.mu.RLock()
++	defer p.mu.RUnlock()
+ 	e, ok := p.byUID[uid]
+-	if !ok {
+-		p.mu.RUnlock()
++	if !ok || e.disabled || e.manualDisabled {
+ 		return false
+ 	}
+ 	limit := p.inFlightLimit(e)
+-	p.mu.RUnlock()
+ 	if limit <= 0 {
+ 		// 不限：计数仍累加（供状态观测），但永不拒绝。
+ 		e.inFlight.Add(1)
+@@ -306,11 +308,14 @@
+ 
+ // Release 释放一个在途名额。幂等减到 0 为止（防重复释放扣成负数）。
+ func (p *Pool) Release(uid string) {
+-	p.mu.RLock()
++	p.mu.Lock()
++	defer p.mu.Unlock()
+ 	e, ok := p.byUID[uid]
+-	p.mu.RUnlock()
+ 	if !ok {
+-		return
++		e = p.retired[uid]
++		if e == nil {
++			return
++		}
+ 	}
+ 	for {
+ 		cur := e.inFlight.Load()
+@@ -318,6 +323,9 @@
+ 			return
+ 		}
+ 		if e.inFlight.CompareAndSwap(cur, cur-1) {
++			if cur == 1 {
++				delete(p.retired, uid)
++			}
+ 			return
+ 		}
+ 	}
+@@ -349,8 +357,11 @@
+ 		p.upsertLocked(a)
+ 	}
+ 	changed := false
+-	for uid := range p.byUID {
++	for uid, e := range p.byUID {
+ 		if !seen[uid] {
++			if e.inFlight.Load() > 0 {
++				p.retired[uid] = e
++			}
+ 			delete(p.byUID, uid)
+ 			changed = true
+ 		}
+@@ -363,6 +374,10 @@
+ // upsertLocked 更新或插入单个账号；已存在则只换凭证、保留 credits/cooling 状态。
+ // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
+ func (p *Pool) upsertLocked(a *auth.Auth) {
++	if e := p.retired[a.UID]; e != nil {
++		p.byUID[a.UID] = e
++		delete(p.retired, a.UID)
++	}
+ 	if e, ok := p.byUID[a.UID]; ok {
+ 		// Re-login replaces revoked credentials while retaining traffic settings.
+ 		if !e.a.SameCredentials(a) {
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -403,5 +403,7 @@
+ 	// 权重只放大/缩小这个结论。硬门槛（healthy / 在途 / 成本分层）在本函数之前
+ 	// 已经过滤完，所以调大权重也不能把冷却号或已实测收费的号塞进候选。
+ 	w *= e.a.PickWeight()
++	// Favor an account with free capacity while preserving cost tiers and weights.
++	w /= 1 + float64(e.inFlight.Load())
+ 	return w
+ }
+diff --git a/internal/pool/lease_reload_test.go b/internal/pool/lease_reload_test.go
+--- /dev/null
++++ b/internal/pool/lease_reload_test.go
+@@ -0,0 +1,68 @@
++package pool
++
++import (
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestRemoveAndReaddKeepsLiveStreamLease(t *testing.T) {
++	p := New("")
++	p.SetMaxInFlight(1)
++	a := &auth.Auth{UID: "account", AccessToken: "first"}
++	p.Add(a)
++	if !p.Acquire(a.UID) {
++		t.Fatal("initial acquire failed")
++	}
++	p.SyncToDir(nil)
++	if p.Pick("") != nil || p.Acquire(a.UID) {
++		t.Fatal("withdrawn account must leave selection")
++	}
++	p.SyncToDir([]*auth.Auth{{UID: a.UID, AccessToken: "relogin"}})
++	if p.Acquire(a.UID) {
++		t.Fatal("re-login lost the existing stream lease")
++	}
++	p.Release(a.UID)
++	if !p.Acquire(a.UID) {
++		t.Fatal("completed old stream did not release its lease")
++	}
++	p.SyncToDir(nil)
++	p.Release(a.UID)
++	if len(p.retired) != 0 {
++		t.Fatal("drained retired account was retained")
++	}
++}
++
++func TestDisableBetweenPickAndAcquireRejectsLease(t *testing.T) {
++	p := New("")
++	p.Add(&auth.Auth{UID: "account"})
++	a := p.Pick("")
++	p.Disable(a.UID, "12153 session dead")
++	if p.Acquire(a.UID) {
++		t.Fatal("disabled account acquired after selection")
++	}
++}
++
++func TestWeightAccountsForCurrentStreamLoad(t *testing.T) {
++	p := New("")
++	p.Add(&auth.Auth{UID: "busy"})
++	p.Add(&auth.Auth{UID: "idle"})
++	for i := 0; i < 3; i++ {
++		if !p.Acquire("busy") {
++			t.Fatal("unlimited acquire failed")
++		}
++	}
++	now := time.Now()
++	busy := p.weightOf(p.byUID["busy"], 0, now)
++	idle := p.weightOf(p.byUID["idle"], 0, now)
++	if busy*4 != idle {
++		t.Fatalf("load weighting busy=%v idle=%v", busy, idle)
++	}
++	for i := 0; i < 3; i++ {
++		p.Release("busy")
++	}
++	if p.weightOf(p.byUID["busy"], 0, now) != idle {
++		t.Fatal("released stream load kept penalizing account")
++	}
++}
