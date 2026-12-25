@@ -5,12 +5,12 @@
 # 走优雅关闭，会等既有连接（含 nginx 的 keep-alive 空闲连接）自然结束 —— 实测
 # 从发出停止到新进程就绪有约 11 秒的窗口，那段时间所有推理请求得到 502。
 #
-# 做法：入站流量的目标是一个 map 变量。先把变量切到主服务（直连），reload 之后
+# 做法：入站流量的目标是 map 变量或具名上游组。先切到主服务（直连），reload 之后
 # 新连接不再经过转发层；此时重启转发层不会影响任何在途请求；就绪后再切回来。
 # reload 是平滑的（旧 worker 处理完存量连接才退出），本身不产生中断。
 #
 # 前置条件：/etc/nginx/conf.d/zhihui-relay-upstream.conf 已存在，且
-# zhihui-rolling-relay.location.conf 用的是 `proxy_pass $zhihui_relay_upstream`。
+# 所有推理入口共用 $zhihui_relay_upstream 或 zhihui_relay。
 set -euo pipefail
 
 MAP=/etc/nginx/conf.d/zhihui-relay-upstream.conf
@@ -53,33 +53,75 @@ else:
 PY
 }
 
-# Every inference listener must use the same map while the relay is removed.
-# A hard-coded loopback location would otherwise keep calling the stopped port.
-nginx -T 2>/dev/null | /usr/bin/python3 -c '
+# Preserve the deployed format and ownership. Limit edits to one recognized
+# loopback destination, including on hosts that use an upstream keepalive pool.
+test -f "$MAP" && test ! -L "$MAP" || exit 1
+cp -p -- "$MAP" "$work/original"
+cp -p -- "$MAP" "$work/direct"
+nginx -T 2>/dev/null > "$work/nginx.dump"
+/usr/bin/python3 -I -S -B - "$work" <<'PY'
+from pathlib import Path
 import re, sys
-text = sys.stdin.read()
-if not text or re.search(r"proxy_pass\s+http://(?:127\.0\.0\.1|localhost|\[::1\]):7867(?:/|;|\s)", text):
-    raise SystemExit("nginx 仍有直写中继端口的 location，请先接入统一切流变量")
-'
+
+root = Path(sys.argv[1])
+config = (root / 'original').read_bytes()
+dump = (root / 'nginx.dump').read_bytes()
+comments = re.compile(rb'#[^\r\n]*')
+clean = comments.sub(lambda m: b' ' * len(m[0]), config)
+active = comments.sub(b'', dump)
+address = rb'127\.0\.0\.1:(7867)'
+if re.fullmatch(rb'\s*upstream\s+zhihui_relay\s*\{[^{}]*\}\s*', clean):
+    match = re.search(rb'(?:\{|;)\s*server\s+' + address + rb'(?=\s|;)', clean)
+    if (not match or len(re.findall(rb'\bserver\s+', clean)) != 1
+            or re.search(rb'\binclude\s+', clean)
+            or not re.search(rb'\bproxy_pass\s+http://zhihui_relay(?:/|;|\s)', active)):
+        raise SystemExit('无法确认唯一中继上游')
+elif re.fullmatch(rb'\s*map\s+\$host\s+\$zhihui_relay_upstream\s*\{\s*default\s+http://'
+                  + address + rb'\s*;\s*\}\s*', clean):
+    match = re.search(address, clean)
+    if not re.search(rb'\bproxy_pass\s+\$zhihui_relay_upstream(?:/|;|\s)', active):
+        raise SystemExit('未找到中继变量引用')
+else:
+    raise SystemExit('无法识别中继配置，保留原文件')
+if active.count(b':7867') != 1 or clean.strip() not in comments.sub(lambda m: b' ' * len(m[0]), dump):
+    raise SystemExit('中继配置未生效或存在其他中继端口引用')
+start, end = match.span(1)
+(root / 'direct').write_bytes(config[:start] + b'7866' + config[end:])
+PY
 direct_code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$DIRECT/readyz" || true)
 [ "$direct_code" = 200 ] || { echo '主网关未就绪，中继维护未开始' >&2; exit 1; }
 
+matches_config() {
+    [[ -f "$MAP" && ! -L "$MAP" ]] && cmp -s -- "$MAP" "$1" &&
+        [[ $(stat -c '%u:%g:%a' "$MAP") == "$(stat -c '%u:%g:%a' "$1")" ]]
+}
+
+replace_config() {
+    local next
+    next=$(mktemp "$MAP.next.XXXXXXXX")
+    cp -p -- "$2" "$next"
+    if ! matches_config "$1"; then
+        rm -f -- "$next"
+        echo '中继配置发生变化，停止维护并保留现场' >&2
+        return 1
+    fi
+    mv -f -- "$next" "$MAP"
+}
+
 switch_to() {
-    local target="$1"
-    cp -a -- "$MAP" "$work/map.before"
-    printf 'map $host $zhihui_relay_upstream {\n    default %s;\n}\n' "$target" > "$work/map.next"
-    chmod 644 "$work/map.next"
-    cp -- "$work/map.next" "$MAP.next"
-    mv -f -- "$MAP.next" "$MAP"
+    local before="$work/original" after="$work/direct"
+    if [[ $1 == "$RELAY" ]]; then
+        before="$work/direct"
+        after="$work/original"
+    fi
+    replace_config "$before" "$after"
     if ! nginx -t >/dev/null 2>&1; then
-        cp -a -- "$work/map.before" "$MAP.next"
-        mv -f -- "$MAP.next" "$MAP"
+        replace_config "$after" "$before"
         echo 'nginx -t 失败，已恢复磁盘配置，流量继续使用现有配置' >&2
         return 1
     fi
     if ! nginx -s reload; then
-        cp -a -- "$work/map.before" "$MAP.next"
-        mv -f -- "$MAP.next" "$MAP"
+        replace_config "$after" "$before"
         nginx -t >/dev/null 2>&1 && nginx -s reload
         return 1
     fi
@@ -101,6 +143,8 @@ if ! workers drain; then
 fi
 
 echo "2/4 重启 $UNIT"
+matches_config "$work/direct" || { echo '排空时中继配置发生变化，停止重启' >&2; exit 1; }
+[ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$DIRECT/readyz")" = 200 ] || exit 1
 systemctl restart "$UNIT"
 
 echo "3/4 等转发层就绪"
