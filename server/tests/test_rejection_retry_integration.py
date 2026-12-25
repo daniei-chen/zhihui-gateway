@@ -79,6 +79,9 @@ class RejectionRetryIntegrationTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        from server import budgetowner
+        cls.c.close()
+        budgetowner.close()
         if db._conn is not None:
             db._conn.close()
         db._conn = None
@@ -93,7 +96,7 @@ class RejectionRetryIntegrationTest(unittest.TestCase):
         db.set_setting('upstream_rejection_retry', 2)
         self.key = keysvc.create_key(name='retry-it')['key']
 
-    def _post(self, *, script: list, stream: bool = False) -> tuple:
+    def _post(self, *, script: list, stream: bool = False, retry_after=None) -> tuple:
         """按脚本依次返回上游响应，返回 (响应, 上游被调用次数)。"""
         calls = {'n': 0}
 
@@ -103,10 +106,12 @@ class RejectionRetryIntegrationTest(unittest.TestCase):
             index = min(calls['n'], len(script) - 1)
             calls['n'] += 1
             status, body = script[index]
+            headers = {'x-wb-provider-attempts': '1'}
             if stream:
-                return httpx.Response(status, json=body,
-                                      headers={'content-type': 'text/event-stream', 'x-wb-provider-attempts': '1'})
-            return httpx.Response(status, json=body, headers={'x-wb-provider-attempts': '1'})
+                headers['content-type'] = 'text/event-stream'
+            if retry_after is not None and status == 503:
+                headers['Retry-After'] = retry_after
+            return httpx.Response(status, json=body, headers=headers)
 
         with mock.patch.object(config, 'http_client',
                                lambda *a, **k: httpx.AsyncClient(
@@ -117,6 +122,16 @@ class RejectionRetryIntegrationTest(unittest.TestCase):
         return response, calls['n']
 
     # ── 非流式 ────────────────────────────────────────────────────────
+    def test_rejection_with_backoff_does_not_replay_early(self) -> None:
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                response, calls = self._post(script=[(503, REJECT_BODY), (200, _OK)],
+                                             stream=stream, retry_after='30')
+                self.assertEqual(calls, 1)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers['retry-after'], '30')
+                self.assertEqual(response.json()['error']['retry_after_seconds'], 30)
+
     def test_rejection_then_success_is_retried_once(self) -> None:
         r, n = self._post(script=[(503, REJECT_BODY), (200, _OK)])
         self.assertEqual(r.status_code, 200, r.text)

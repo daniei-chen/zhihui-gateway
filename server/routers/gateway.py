@@ -3300,6 +3300,7 @@ async def _chat(request: Request, upstream_path: str):
                     rejection_limit = _rejection_retry_limit()
                     if (budget_available and attempt < rejection_limit
                             and resp.status_code in _REJECTION_RETRY_CODES
+                            and not _upstream_retry_after(resp)
                             and _is_not_processed_rejection(resp.status_code,
                                                             _response_text(resp))):
                         attempt += 1
@@ -3428,7 +3429,9 @@ async def _chat(request: Request, upstream_path: str):
                 break
             early = await deadline_mod.read_error_body(resp, request_deadline, preserve_status=True)
             text = early.decode('utf-8', 'replace')
-            if budget_available and attempt < rejection_limit and _is_not_processed_rejection(resp.status_code, text):
+            if (budget_available and attempt < rejection_limit
+                    and not _upstream_retry_after(resp)
+                    and _is_not_processed_rejection(resp.status_code, text)):
                 # Each attempt owns its client facade; transport pooling is shared.
                 await _close_pending_response(resp, client, budgets)
                 resp = None

@@ -592,6 +592,7 @@ MODULES = (
     "server.tests.test_recovery_closure",
     "server.tests.test_refresh_all_tokens",
     "server.tests.test_refresh_plan",
+    "server.tests.test_refresh_snapshot",
     "server.tests.test_release_quality_closure",
     "server.tests.test_runtime_ownership_memory",
     "server.tests.test_rolling_stream_evidence",
