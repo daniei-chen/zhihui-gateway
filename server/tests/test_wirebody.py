@@ -41,6 +41,38 @@ class EncodingTests(unittest.TestCase):
         with self.assertRaises(observability.CapacityError):
             wirebody.encode({'text':'x'},1024,reserve=unavailable)
 
+    def test_fragmented_utf8_crosses_blocks_with_exact_charges(self):
+        body = {'items': [{'n': i, 'v': '汉🌊"\n'} for i in range(6000)]}
+        expected = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        self.assertGreater(len(expected), 2 * 65536)
+        sizes = []
+        self.assertEqual(wirebody.encode(body, len(expected), reserve=sizes.append), expected)
+        self.assertEqual(sizes, [*range(65536, len(expected), 65536), len(expected)])
+        with self.assertRaises(wirebody.TooLarge):
+            wirebody.encode(body, len(expected) - 1)
+
+    def test_full_block_reserved_before_next_fragment_or_validation_error(self):
+        # The first value ends exactly on a block boundary, before the comma.
+        prefix = b'{"a":""'
+        body = {'a': 'a' * (65536 - len(prefix)), 'b': float('nan')}
+        sizes = []
+
+        def unavailable(size):
+            sizes.append(size)
+            raise observability.CapacityError()
+
+        with self.assertRaises(observability.CapacityError):
+            wirebody.encode(body, 131072, reserve=unavailable)
+        self.assertEqual(sizes, [65536])
+
+    def test_multibyte_fragment_too_large_before_any_charge(self):
+        # A single fragment can fit in one character slice but span four byte blocks.
+        body = {'v': '🌊' * 65534}
+        sizes = []
+        with self.assertRaises(wirebody.TooLarge):
+            wirebody.encode(body, 131072, reserve=sizes.append)
+        self.assertEqual(sizes, [])
+
 
 class ForwardPreparationTests(unittest.TestCase):
     def setUp(self):
