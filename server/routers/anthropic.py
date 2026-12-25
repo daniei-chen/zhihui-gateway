@@ -32,6 +32,7 @@ import asyncio
 import logging
 import time
 import uuid
+from enum import Enum
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -915,8 +916,33 @@ MAX_TOOL_ARGUMENT_BYTES = 4 << 20
 MAX_TOOL_METADATA_BYTES = 4096
 
 
+class _ToolFailure(Enum):
+    """Bounded internal labels. Never derive a label from a provider string."""
+
+    INVALID_CALLS = 'invalid_calls'
+    INVALID_INDEX = 'invalid_index'
+    CALL_LIMIT = 'call_limit'
+    INVALID_METADATA = 'invalid_metadata'
+    CHANGED_IDENTITY = 'changed_identity'
+    METADATA_LIMIT = 'metadata_limit'
+    ARGUMENT_TYPE = 'argument_type'
+    ARGUMENT_LIMIT = 'argument_limit'
+    INVALID_UNICODE = 'invalid_unicode'
+    LENGTH_FINISH = 'length_finish'
+    UNEXPECTED_FINISH = 'unexpected_finish'
+    MISSING_ID = 'missing_id'
+    MISSING_NAME = 'missing_name'
+    DUPLICATE_ID = 'duplicate_id'
+    EMPTY_ARGUMENTS = 'empty_arguments'
+    INVALID_ARGUMENTS = 'invalid_arguments'
+
+
 class ToolStreamError(ValueError):
-    """Malformed upstream tool stream; never include argument contents in errors."""
+    """Malformed upstream tool stream, without call metadata or arguments."""
+
+    def __init__(self, reason: _ToolFailure):
+        super().__init__(reason.value)
+        self.reason = reason
 
 
 class ToolBodyError(ValueError):
@@ -954,6 +980,7 @@ class _StreamTranslator:
         # contentBlock/inputJson callbacks still refer to the last opened block.
         self.tools: dict[int, dict] = {}
         self.tool_argument_bytes = 0
+        self.tool_failure: _ToolFailure | None = None
         self.think_index: int | None = None      # 当前打开的思考块
         self.think_buf = []                      # 思考全文（用于算签名）
         from ..outputlimits import OutputBudget
@@ -1029,15 +1056,15 @@ class _StreamTranslator:
     def _tool_delta(self, call: dict) -> list[bytes]:
         index = call.get('index')
         if type(index) is not int or not 0 <= index < MAX_STREAM_TOOLS:
-            raise ToolStreamError('invalid tool index')
+            raise ToolStreamError(_ToolFailure.INVALID_INDEX)
         fn = call.get('function')
         if fn is None:
             fn = {}
         if not isinstance(fn, dict):
-            raise ToolStreamError('invalid tool function')
+            raise ToolStreamError(_ToolFailure.INVALID_CALLS)
         if index not in self.tools:
             if len(self.tools) >= MAX_STREAM_TOOLS:
-                raise ToolStreamError('too many tool calls')
+                raise ToolStreamError(_ToolFailure.CALL_LIMIT)
             self.tools[index] = {'id': '', 'name': '', 'block': None, 'arguments': bytearray(),
                                  'deferred': False, 'emitted': 0, 'sealed': False}
         tool = self.tools[index]
@@ -1045,10 +1072,10 @@ class _StreamTranslator:
             if value is None or value == '':
                 continue
             if not isinstance(value, str):
-                raise ToolStreamError('invalid tool metadata')
+                raise ToolStreamError(_ToolFailure.INVALID_METADATA)
             if tool['sealed']:
                 if value != tool[name]:
-                    raise ToolStreamError('tool identity changed after arguments started')
+                    raise ToolStreamError(_ToolFailure.CHANGED_IDENTITY)
                 continue  # repeated complete metadata does not create another tool
             current = tool[name]
             # 单字符重复仍按分片拼接（既有契约：a + a = aa）；
@@ -1062,16 +1089,16 @@ class _StreamTranslator:
             else:
                 merged = current + value
             if len(merged.encode('utf-8')) > MAX_TOOL_METADATA_BYTES:
-                raise ToolStreamError('tool metadata too large')
+                raise ToolStreamError(_ToolFailure.METADATA_LIMIT)
             tool[name] = merged
         args = fn.get('arguments')
         if args is not None and not isinstance(args, str):
-            raise ToolStreamError('invalid tool arguments')
+            raise ToolStreamError(_ToolFailure.ARGUMENT_TYPE)
         if args:
             encoded = args.encode('utf-8')
             size = len(encoded)
             if self.tool_argument_bytes + size > MAX_TOOL_ARGUMENT_BYTES:
-                raise ToolStreamError('tool arguments too large')
+                raise ToolStreamError(_ToolFailure.ARGUMENT_LIMIT)
             self.tool_argument_bytes += size
             tool['arguments'].extend(encoded)
             if not tool['id'] or not tool['name']:
@@ -1124,7 +1151,19 @@ class _StreamTranslator:
         # 而那些块永远等不到 content_block_stop —— 协议被污染。
         if self.finished:
             return out
-        self.output_budget.add(obj)
+        try:
+            self.output_budget.add(obj)
+        except UnicodeError:
+            # A JSON escape can decode to an unpaired surrogate. The byte
+            # budget may see it before _tool_delta attempts UTF-8 encoding.
+            choices = obj.get('choices')
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            if isinstance(choice, dict):
+                delta = choice.get('delta') or choice.get('message')
+                if isinstance(delta, dict) and delta.get('tool_calls'):
+                    self.abort()
+                    raise ToolStreamError(_ToolFailure.INVALID_UNICODE) from None
+            raise
         if not self.started:
             out += self._start_message()
 
@@ -1191,16 +1230,19 @@ class _StreamTranslator:
         calls = delta.get('tool_calls') or []
         if not isinstance(calls, list):
             self.abort()
-            raise ToolStreamError('invalid tool call list')
+            raise ToolStreamError(_ToolFailure.INVALID_CALLS)
         for call in calls:
             if not isinstance(call, dict):
                 self.abort()
-                raise ToolStreamError('invalid tool call')
+                raise ToolStreamError(_ToolFailure.INVALID_CALLS)
             try:
                 out += self._tool_delta(call)
-            except (ToolStreamError, UnicodeError) as exc:
+            except ToolStreamError:
                 self.abort()
-                raise ToolStreamError('invalid indexed tool stream') from exc
+                raise
+            except UnicodeError:
+                self.abort()
+                raise ToolStreamError(_ToolFailure.INVALID_UNICODE) from None
 
         finish = choice.get('finish_reason')
         if finish:
@@ -1220,18 +1262,25 @@ class _StreamTranslator:
         # clients remain unchanged; malformed/truncated arguments never run as {}.
         try:
             if self.tools and finish_reason not in (None,'tool_calls','stop'):
-                raise ToolStreamError('Upstream tool turn did not complete')
+                raise ToolStreamError(_ToolFailure.LENGTH_FINISH if finish_reason == 'length'
+                                      else _ToolFailure.UNEXPECTED_FINISH)
             identities = set()
             for tool in self.tools.values():
-                if not tool['id'] or not tool['name']:
-                    raise ToolStreamError('missing tool identity')
+                if not tool['id']:
+                    raise ToolStreamError(_ToolFailure.MISSING_ID)
+                if not tool['name']:
+                    raise ToolStreamError(_ToolFailure.MISSING_NAME)
                 if tool['id'] in identities:
-                    raise ToolStreamError('duplicate tool identity')
+                    raise ToolStreamError(_ToolFailure.DUPLICATE_ID)
                 identities.add(tool['id'])
                 from ..outputlimits import tool_object
                 raw=tool['arguments']
+                if not raw:
+                    raise ToolStreamError(_ToolFailure.EMPTY_ARGUMENTS)
                 tool_object(raw.decode('utf-8') if isinstance(raw,(bytes,bytearray)) else raw)
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError) as exc:
+            self.tool_failure = (exc.reason if isinstance(exc, ToolStreamError)
+                                 else _ToolFailure.INVALID_ARGUMENTS)
             self.abort()
             return [_event('error', {'type': 'error', 'error': {
                 'type': 'api_error', 'code': 'invalid_upstream_tool_stream',
@@ -1599,7 +1648,8 @@ async def messages(request: Request):
             error_text='Upstream output exceeds the configured byte limit'
             audit.error_stage='protocol'
             audit.error_code='upstream_output_limit'
-        except ToolStreamError:
+        except ToolStreamError as exc:
+            translator.tool_failure = exc.reason
             error_text='Upstream tool stream is invalid or exceeds its limit'
             audit.error_stage='protocol'
             audit.error_code='invalid_upstream_tool_stream'
@@ -1655,6 +1705,12 @@ async def messages(request: Request):
                 translator.failed=True
                 yield _event('error',output_limit_failure('messages',request_id=state.request_id if state else None))
             finally:
+                # Keep the SSE error and the stable outcome code unchanged. Only
+                # our own validation failures carry a reason in the request log.
+                if (not cancelled and audit.error_code == 'invalid_upstream_tool_stream'
+                        and translator.tool_failure is not None):
+                    error_text = f'上游工具流异常 [tool_stream:{translator.tool_failure.value}]'
+                    audit.error = error_text
                 observability.set_stream_state(audit,error_text,cancelled)
                 try:
                     # U13：取消关闭窗口 = budgets.client_cancel_s（三条协议同一口径）。

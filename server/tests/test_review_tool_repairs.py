@@ -155,6 +155,52 @@ class ToolRepairs(unittest.TestCase):
         translator.feed(frame(call(0, '{}', 'f', 'same'), call(1, '{}', 'g', 'same')))
         output = events(translator.finish('tool_calls'))
         self.assertEqual([event['type'] for event in output], ['error'])
+        self.assertEqual(translator.tool_failure.value, 'duplicate_id')
+
+    def test_finish_reasons_are_bounded_and_never_return_provider_fields(self):
+        valid = call(0, '{}', 'private-name', 'private-id')
+        for data, finish, reason in (
+            (valid, 'length', 'length_finish'),
+            (valid, 'private-finish', 'unexpected_finish'),
+            (call(0, '{}', 'private-name'), 'stop', 'missing_id'),
+            (call(0, '{}', None, 'private-id'), 'stop', 'missing_name'),
+            (call(0, '', 'private-name', 'private-id'), 'stop', 'empty_arguments'),
+            (call(0, '{"private-key":', 'private-name', 'private-id'), 'stop', 'invalid_arguments'),
+        ):
+            with self.subTest(reason=reason):
+                translator = anthropic._StreamTranslator('synthetic')
+                translator.feed(frame(data))
+                output = events(translator.finish(finish))
+                self.assertEqual(translator.tool_failure.value, reason)
+                self.assertEqual(output, [{'type': 'error', 'error': {
+                    'type': 'api_error', 'code': 'invalid_upstream_tool_stream',
+                    'message': 'Upstream tool arguments are incomplete or invalid',
+                }}])
+                self.assertEqual(translator.tools, {})
+                self.assertEqual(translator.finish(finish), [])
+
+    def test_delta_reasons_do_not_include_provider_values(self):
+        for data, reason in (
+            (call(-1), 'invalid_index'),
+            (call(0, ['private-value']), 'argument_type'),
+            (call(0, '{}', ['private-name']), 'invalid_metadata'),
+            (call(0, 'private-value' + chr(0xd800)), 'invalid_unicode'),
+            ({'index': 0, 'function': 'private-name'}, 'invalid_calls'),
+        ):
+            with self.subTest(reason=reason):
+                translator = anthropic._StreamTranslator('synthetic')
+                with self.assertRaises(anthropic.ToolStreamError) as caught:
+                    translator.feed(frame(data))
+                self.assertEqual(caught.exception.reason.value, reason)
+                self.assertNotIn('private-', str(caught.exception))
+                self.assertTrue(translator.failed)
+                self.assertEqual(translator.finish(), [])
+
+    def test_non_tool_encoding_failure_is_not_labeled_a_tool_failure(self):
+        translator = anthropic._StreamTranslator('synthetic')
+        with self.assertRaises(UnicodeError):
+            translator.feed(frame(text=chr(0xd800)))
+        self.assertIsNone(translator.tool_failure)
 
 
 class ToolHTTPRepairs(unittest.IsolatedAsyncioTestCase):
@@ -176,30 +222,44 @@ class ToolHTTPRepairs(unittest.IsolatedAsyncioTestCase):
                 frames=[frame(call(0,'{"a":','alpha','call-a')),frame(call(1,'{"b":','beta','call-b')),
                         frame(call(0,'1}')),frame(call(1,'2}'))]
             elif mode=='truncated':
-                frames=[frame(call(0,'{"a":','alpha','call-a'))]
+                frames=[frame(call(0,'{"private-key":','private-function','private-id'))]
+            elif mode=='length':
+                frames=[frame(call(0,'{}','private-function','private-id'))]
+            elif mode=='duplicate':
+                frames=[frame(call(0,'{}','f','private-id'),call(1,'{}','g','private-id'))]
+            elif mode=='unicode':
+                frames=[frame(call(0,'private-value'+chr(0xd800),'f','private-id'))]
             else:
                 frames=[frame(call(0,'{','alpha','call-a')),frame(call(0,'}','beta','call-a'))]
-            frames.append({'choices':[{'index':0,'delta':{},'finish_reason':'tool_calls'}],
+            finish = 'length' if mode == 'length' else 'tool_calls'
+            frames.append({'choices':[{'index':0,'delta':{},'finish_reason':finish}],
                            'usage':{'prompt_tokens':1,'completion_tokens':2}})
             raw=''.join('data: '+json.dumps(value)+'\n\n' for value in frames)+'data: [DONE]\n\n'
             return httpx.Response(200,content=raw,headers={'content-type':'text/event-stream'})
         def client(*args,**kwargs):return httpx.AsyncClient(transport=httpx.MockTransport(provider))
         with mock.patch.object(config,'http_client',side_effect=client),mock.patch.object(gateway,'RATE_MAX_PER_MIN',0):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver') as caller:
-                for mode in ('valid','truncated','identity-change'):
+                cases = {'valid': None, 'truncated': 'invalid_arguments', 'identity-change': 'changed_identity',
+                         'length': 'length_finish', 'duplicate': 'duplicate_id', 'unicode': 'invalid_unicode'}
+                for mode, reason in cases.items():
                     with self.subTest(mode=mode):
                         made=keysvc.create_key('synthetic-tool-http',quota=100000)
                         result=await caller.post('/v1/messages',headers={'authorization':'Bearer '+made['key']},json={
                             'model':'synthetic','stream':True,'max_tokens':16,'messages':[{'role':'user','content':'synthetic'}]})
                         self.assertEqual(result.status_code,200,result.text)
                         output=events([result.content])
-                        row=db.query_one('SELECT terminal_state,status FROM request_logs WHERE key_id=?',(made['id'],))
+                        row=db.query_one('SELECT terminal_state,status,error FROM request_logs WHERE key_id=?',(made['id'],))
                         if mode=='valid':
                             parsed=ToolRepairs.assert_well_formed(self,output)
                             self.assertEqual(parsed,{'call-a':('alpha','{"a":1}'),'call-b':('beta','{"b":2}')})
-                            self.assertEqual(tuple(row),('completed',200))
+                            self.assertEqual(tuple(row)[:2],('completed',200))
+                            self.assertFalse(row['error'])
                         else:
                             self.assertFalse(any(value['type']=='message_stop' for value in output))
                             self.assertEqual([value['error']['code'] for value in output if value['type']=='error'],['invalid_upstream_tool_stream'])
-                            self.assertEqual(tuple(row),('protocol_incomplete',502))
-        self.assertEqual(len(calls),3,'no tool failure may replay an accepted provider request')
+                            self.assertEqual(tuple(row),('protocol_incomplete',502,f'上游工具流异常 [tool_stream:{reason}]'))
+                            self.assertNotIn('private-', result.text)
+                            self.assertNotIn('tool_stream:', result.text)
+                            outcome = db.query_one('SELECT error_code FROM request_outcomes WHERE key_id=?', (made['id'],))
+                            self.assertEqual(outcome['error_code'], 'invalid_upstream_tool_stream')
+        self.assertEqual(len(calls),len(cases),'no tool failure may replay an accepted provider request')

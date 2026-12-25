@@ -1,5 +1,5 @@
 {
-  "base_commit": "42544e46779db72d8351609dd015b48aff0fd00f",
+  "base_commit": "6df41e4c45eadef47148c24c4dc7178b1983d299",
   "base_release": "v1.6.39",
   "candidate_only": true,
   "database_rollback": false,
@@ -153,7 +153,7 @@
     "server/recoverystate.py": "e586984a633c8c681b8a6c69e36805c122c1d8679696eda48da4b82887104300",
     "server/relay_app.py": "f47a0b750b3441d1d1d44040ee00aed45bef49da52d059d5eede999b4a182ebf",
     "server/rollingrelay.py": "7356a8509f85e495567857bd4052c05326ae7268f5bc5f936a84e4465c3bb40a",
-    "server/routers/anthropic.py": "03368ea428723bb80e33ab7bae31e3ad0d514033d6de3e4bfef90734a26fe7f6",
+    "server/routers/anthropic.py": "ef614a0d12be1718139696ff737558250a1f4dbce3a7c1dc029cdd4b7ec53b19",
     "server/routers/gateway.py": "aaaadc850ebf0bca0828edda5cf538282ff9fcf20ef670d1432a71b9ef010842",
     "server/routers/portal.py": "f84611892d74b3c72678127b1a23e5c2907838721bf8a4a56183d5ef4a7c2247",
     "server/routers/redpackets.py": "7ec8c15f09ff786100519495c55769bd5b35e3bf381316ca49e47936a4e5f18c",
