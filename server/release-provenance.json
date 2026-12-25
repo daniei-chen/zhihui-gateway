@@ -1,5 +1,5 @@
 {
-  "base_commit": "46026a5915fd2e98d7a36a606fa625ffdd5d824e",
+  "base_commit": "660116be4c09a47d55707c005f53135610da79a7",
   "base_release": "v1.6.38",
   "candidate_only": true,
   "database_rollback": false,
@@ -331,8 +331,8 @@
     "web/lib/use-heartbeat.ts": "e56ae3163aaba0599f008f7122a5633e06b9a0ddb2a87f3111bd742c886eaee3",
     "web/lib/use-now.ts": "e29cc7b1784fa2ffca6a53b4f1fd11d607736c685eacda54a4108660047b9a98",
     "web/lib/use-task-run.ts": "8d43d010a6b7a390e7ef2c406dcd8f6a263bff89ee6b42628872f6e4b579c021",
-    "web/package-lock.json": "b4b1831d240eb17581cd442524af288aa6df37ee3669e2ad645d27584d4e325d",
-    "web/package.json": "c23aefcbdb42e0af4ae2ed51c9c16a9d6b6d54beb4cd2bda788f3c0d027dc091",
+    "web/package-lock.json": "e06b3f6df44592e3d52796bf109c9cea1c3de4de417bac649fdd7d186ffdf76a",
+    "web/package.json": "ae52efecdc194cd125eeac0ba8e7703cc662cdd1de3605f03bd1639d7fbd96f9",
     "web/tests/audit-business-state.test.cjs": "587a12111d2ad9c6fa277f5065292c413f348350e9e0bd91b826949d781e2cc6",
     "web/tests/audit-closure-browser.cjs": "b82604582d9c02a4840bac2fed148a1906165a0ae74d96a5ccec7d94f5b7730e",
     "web/tests/browser-reconstruction.cjs": "c4d23ac5abf7bd29ed7ec2b0b76db7f9a123ee9fae46f08293646c815ca86802",
