@@ -12,17 +12,30 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'ops/container-maintenance/maintenance.py'
+RELAY_MAP = '''map $host $zhihui_relay_upstream {
+    default http://127.0.0.1:7867;
+}
+'''
+RELAY_GROUP = '''# One loopback hop, reused connections per worker.
+upstream zhihui_relay {
+    server 127.0.0.1:7867 max_fails=0;
+    keepalive 64;
+    keepalive_timeout 60s;
+    keepalive_requests 100000;
+}
+'''
 
 
 @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'Linux shell is required')
 class RelayMaintenanceTest(unittest.TestCase):
-    def run_maintenance(self, **overrides):
+    def run_maintenance(self, *, initial=RELAY_MAP, **overrides):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'bin').mkdir()
             (root / 'backup.lock').touch()
             mapping = root / 'map.conf'
-            mapping.write_text('old relay map\n')
+            mapping.write_text(initial)
+            mapping.chmod(0o600)
             source = (ROOT / 'deploy/relay-restart-safe.sh').read_text()
             source = source.replace('/etc/nginx/conf.d/zhihui-relay-upstream.conf', str(mapping))
             source = source.replace('/run/zh-release.lock', str(root / 'release.lock'))
@@ -32,20 +45,25 @@ class RelayMaintenanceTest(unittest.TestCase):
             # must respect its result before it may stop a service.
             source = re.sub(r'(?ms)^workers\(\) \{.*?^}', '''workers() {
     printf 'workers-%s\\n' "$1" >> "$TEST_EVENTS"
+    if [ "$1" = drain ] && [ "$TEST_DRIFT" = 1 ]; then echo '# concurrent edit' >> "$TEST_MAP"; fi
     [ "$1" != drain ] || [ "${TEST_DRAIN_FAIL:-0}" != 1 ]
 }''', source, count=1)
             commands = {
                 'id': 'printf 0', 'flock': 'exit 0',
                 'nginx': '''printf 'nginx-%s\\n' "$*" >> "$TEST_EVENTS"
 if [ "$1" = -T ]; then
-    if [ "${TEST_HARDCODED:-0}" = 1 ]; then printf 'proxy_pass http://127.0.0.1:7867;'; else printf 'proxy_pass $zhihui_relay_upstream;'; fi
+    cat "$TEST_MAP"
+    if [ -n "$TEST_GROUP" ]; then echo 'proxy_pass http://zhihui_relay;'; else echo 'proxy_pass $zhihui_relay_upstream;'; fi
+    if [ "$TEST_HARDCODED" = 1 ]; then echo 'proxy_pass http://127.0.0.1:7867;'; fi
 fi
+if [ "$1" = -s ] && [ "$TEST_RELOAD_FAIL" = 1 ]; then exit 1; fi
 if [ "$1" = -t ] && [ "${TEST_CONFIG_FAIL:-0}" = 1 ]; then exit 1; fi''',
                 'curl': '''case "$*" in
     *7866*) printf '%s' "${TEST_DIRECT_CODE:-200}" ;;
     *) printf '%s' "${TEST_RELAY_CODE:-401}" ;;
 esac''',
                 'systemctl': '''printf 'restart\\n' >> "$TEST_EVENTS"
+cp -p "$TEST_MAP" "$TEST_MAP.during"
 [ "${TEST_RESTART_FAIL:-0}" != 1 ]''',
                 'seq': 'printf 1', 'sleep': 'exit 0',
             }
@@ -57,14 +75,36 @@ esac''',
             script.write_text(source)
             result = subprocess.run(['bash', str(script)], text=True, capture_output=True, timeout=10,
                                     env={**os.environ, 'PATH': str(root / 'bin') + ':' + os.environ['PATH'],
-                                         'TEST_EVENTS': str(root / 'events'), **overrides})
+                                         'TEST_EVENTS': str(root / 'events'), 'TEST_MAP': str(mapping),
+                                         'TEST_DRIFT': '0', 'TEST_RELOAD_FAIL': '0', 'TEST_HARDCODED': '0',
+                                         'TEST_GROUP': '1' if 'upstream zhihui_relay' in initial else '', **overrides})
+            if initial in (RELAY_GROUP, RELAY_MAP):
+                self.assertEqual(mapping.stat().st_mode & 0o777, 0o600)
+                during = root / 'map.conf.during'
+                if during.exists():
+                    self.assertEqual(during.read_bytes(), initial.replace(':7867', ':7866').encode())
+                    self.assertEqual(during.stat().st_mode & 0o777, 0o600)
             return result, (root / 'events').read_text().splitlines(), mapping.read_text()
+
+    def test_upstream_group_preserves_keepalive_and_restores_original(self):
+        result, events, mapping = self.run_maintenance(initial=RELAY_GROUP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(events.index('workers-drain'), events.index('restart'))
+        self.assertEqual(mapping, RELAY_GROUP)
+
+    def test_group_drain_failure_keeps_direct_and_does_not_restart(self):
+        result, events, mapping = self.run_maintenance(initial=RELAY_GROUP, TEST_DRAIN_FAIL='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('workers-drain', events)
+        self.assertIn('旧 nginx 代仍有连接', result.stderr)
+        self.assertNotIn('restart', events)
+        self.assertEqual(mapping, RELAY_GROUP.replace(':7867', ':7866'))
 
     def test_relay_restarts_only_after_the_old_connections_drain(self):
         result, events, mapping = self.run_maintenance()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(events.index('workers-drain'), events.index('restart'))
-        self.assertIn('127.0.0.1:7867', mapping)
+        self.assertEqual(mapping, RELAY_MAP)
 
     def test_failed_preconditions_keep_the_existing_relay_and_map(self):
         for failure in ({'TEST_HARDCODED': '1'}, {'TEST_DIRECT_CODE': '503'}, {'TEST_CONFIG_FAIL': '1'}):
@@ -72,7 +112,30 @@ esac''',
                 result, events, mapping = self.run_maintenance(**failure)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn('restart', events)
-                self.assertEqual(mapping, 'old relay map\n')
+                self.assertEqual(mapping, RELAY_MAP)
+
+    def test_group_reload_failure_restores_original_before_restart(self):
+        result, events, mapping = self.run_maintenance(initial=RELAY_GROUP, TEST_RELOAD_FAIL='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('nginx--s reload', events)
+        self.assertNotIn('restart', events)
+        self.assertEqual(mapping, RELAY_GROUP)
+
+    def test_concurrent_edit_while_draining_prevents_restart(self):
+        result, events, mapping = self.run_maintenance(initial=RELAY_GROUP, TEST_DRIFT='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('排空时中继配置发生变化', result.stderr)
+        self.assertNotIn('restart', events)
+        self.assertEqual(mapping, RELAY_GROUP.replace(':7867', ':7866') + '# concurrent edit\n')
+
+    def test_ambiguous_config_is_not_rewritten(self):
+        for initial in ('unknown config\n', RELAY_GROUP.replace('keepalive 64;', 'server 127.0.0.1:7865;'),
+                        RELAY_GROUP.replace('keepalive 64;', 'include extra.conf;'), RELAY_MAP + RELAY_GROUP):
+            with self.subTest(initial=initial):
+                result, events, mapping = self.run_maintenance(initial=initial)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('restart', events)
+                self.assertEqual(mapping, initial)
 
     def test_failed_drain_or_restart_keeps_the_verified_direct_gateway(self):
         for failure in ({'TEST_DRAIN_FAIL': '1'}, {'TEST_RESTART_FAIL': '1'}, {'TEST_RELAY_CODE': '503'}):
@@ -82,6 +145,8 @@ esac''',
                 self.assertIn('127.0.0.1:7866', mapping)
                 if 'TEST_DRAIN_FAIL' in failure:
                     self.assertNotIn('restart', events)
+                else:
+                    self.assertIn('restart', events)
 
 
 class InferenceFenceTest(unittest.TestCase):
