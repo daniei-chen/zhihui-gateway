@@ -126,6 +126,7 @@ MODULES = (
     "server.tests.test_count_tokens_admission",
     "server.tests.test_first_token",
     "server.tests.test_wirebody",
+    "server.tests.test_v1613_low_account_trend",
     "server.tests.test_windows_scripts",
     "server.tests.test_config_contract",
     "server.tests.test_audit_gateway_boundaries",

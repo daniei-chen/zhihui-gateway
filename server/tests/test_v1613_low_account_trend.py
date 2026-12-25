@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import unittest
 from unittest import mock
 
@@ -38,6 +39,9 @@ def _row(accounts, low, captured_at=1795660479):
 class LowAccountTrendTests(unittest.TestCase):
     def _alerts(self, accounts, low, before_accounts):
         row = _row(accounts, low)
+        snapshot = json.loads(row['raw'])
+        snapshot.update(accounts_ok=len(accounts), accounts_reported=len(accounts), accounts_failed=[])
+        row['raw'] = json.dumps(snapshot)
         before = (None if before_accounts is None
                   else {'raw': json.dumps({'accounts': before_accounts}),
                         'captured_at': row['captured_at'] - 86400})
@@ -104,6 +108,116 @@ class LowAccountTrendTests(unittest.TestCase):
         now = [{'uid': 'a', 'nickname': 'ì', 'remain': 800}]
         active, _ = self._alerts(now, list(now), None)['workbuddy_low_accounts']
         self.assertTrue(active, '判不出来时宁可报，不可静默')
+
+    def test_partial_rebound_is_not_all_rising(self):
+        now = [{'uid': 'a', 'remain': 800}, {'uid': 'b', 'remain': 900}]
+        for other in ([], [{'uid': 'b', 'remain': None}], [{'uid': 'b', 'remain': 900}]):
+            with self.subTest(other=other):
+                old = [{'uid': 'a', 'remain': 700}, *other]
+                active, detail = self._alerts(now, now, old)['workbuddy_low_accounts']
+                self.assertTrue(active)
+                self.assertNotIn('都在回升', detail)
+
+    def _snapshot_alerts(self, raw):
+        row = _row([], [])
+        row.update(raw=raw)
+        with mock.patch.object(credit_watch, 'latest', return_value=row), \
+                mock.patch.object(credit_watch, 'usage_credit_rate', return_value=None), \
+                mock.patch.object(credit_watch, 'today_gain', return_value=None), \
+                mock.patch.object(credit_watch, 'low_ratio_threshold', return_value=0.2):
+            return {name: (active, detail)
+                    for name, active, detail in credit_watch.workbuddy_alerts()}
+
+    def test_unreadable_alert_recovers_only_with_complete_snapshot(self):
+        body = {'accounts': [{'uid': 'a', 'remain': credit_watch.WB_LOW_ACCOUNT}],
+                'accounts_ok': 1, 'accounts_reported': 1, 'accounts_failed': [], 'low_accounts': []}
+        alerts = self._snapshot_alerts(json.dumps(body))
+        self.assertFalse(alerts['workbuddy_credit_unreadable'][0])
+        self.assertFalse(alerts['workbuddy_low_accounts'][0])
+        for raw in ('{', 'null', '[]', '{}', '{"accounts_failed": []}',
+                    json.dumps(dict(body, accounts_reported=2)),
+                    json.dumps(dict(body, accounts_failed=None)),
+                    json.dumps(dict(body, accounts=[{'remain': float('nan')}])),
+                    json.dumps(dict(body, accounts=[{'remain': True}])),
+                    json.dumps(dict(body, accounts=[{'remain': None}]))):
+            with self.subTest(raw=raw):
+                alerts = self._snapshot_alerts(raw)
+                self.assertNotIn('workbuddy_credit_unreadable', alerts)
+                self.assertNotIn('workbuddy_low_accounts', alerts)
+
+    def test_partial_pool_cannot_clear_incident_when_all_visible_balances_rise(self):
+        readable = [{'uid': 'a', 'remain': 500}]
+        raw = {'accounts': readable, 'accounts_ok': 1, 'accounts_reported': 2,
+               'accounts_failed': [{'error': 'HTTP 401'}], 'low_accounts': readable}
+        with mock.patch.object(credit_watch, '_account_trend', return_value={'a': 100}):
+            alerts = self._snapshot_alerts(json.dumps(raw))
+        self.assertTrue(alerts['workbuddy_low_accounts'][0])
+        self.assertTrue(alerts['workbuddy_credit_unreadable'][0])
+
+    def test_legacy_snapshot_does_not_clear_partial_rebound(self):
+        visible = [{'uid': 'a', 'remain': 500}]
+        raw = {'accounts': visible, 'accounts_ok': 1, 'accounts_failed': [], 'low_accounts': visible}
+        with mock.patch.object(credit_watch, '_account_trend', return_value={'a': 100}):
+            alerts = self._snapshot_alerts(json.dumps(raw))
+        self.assertTrue(alerts['workbuddy_low_accounts'][0])
+        self.assertNotIn('workbuddy_credit_unreadable', alerts)
+
+    def test_incident_survives_reload_until_complete_and_recovers_once(self):
+        from server import notify, operational
+
+        conn = sqlite3.connect(':memory:')
+        self.addCleanup(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.execute('CREATE TABLE operational_alerts(name TEXT PRIMARY KEY, since INTEGER, detail TEXT)')
+        name = 'workbuddy_credit_unreadable'
+        ok = {'accounts': [{'uid': 'a', 'remain': 1500}], 'accounts_ok': 1,
+              'accounts_reported': 1, 'accounts_failed': [], 'low_accounts': []}
+
+        def poll(snapshot):
+            for key, (active, detail) in self._snapshot_alerts(json.dumps(snapshot)).items():
+                operational.transition(key, active, detail)
+
+        with mock.patch.object(operational, 'alerts', {}), \
+                mock.patch.object(operational, '_alerts_loaded', False), \
+                mock.patch.object(operational.db, 'transaction', return_value=conn), \
+                mock.patch.object(operational.db, 'query', side_effect=conn.execute), \
+                mock.patch.object(notify, 'dispatch') as dispatch:
+            poll(dict(ok, accounts_reported=2, accounts_failed=[{'error': 'HTTP 401'}]))
+            self.assertIn(name, operational.alerts)
+            operational.alerts.clear()
+            operational._alerts_loaded = False
+            poll(dict(ok, accounts_reported=2))
+            self.assertIn(name, operational.alerts)
+            poll(ok)
+            poll(ok)
+            self.assertNotIn(name, operational.alerts)
+            self.assertEqual(conn.execute('SELECT count(*) FROM operational_alerts').fetchone()[0], 0)
+            self.assertEqual([call.args[:2] for call in dispatch.call_args_list],
+                             [(name, True), (name, False)])
+
+    def test_unreadable_hint_is_aggregate_and_omits_raw_errors(self):
+        raw = {'accounts_failed': [{'error': 'HTTP 401: private-marker'},
+                                   {'error': 'HTTP 4010: unrelated'},
+                                   {'error': 'timeout'}], 'low_accounts': []}
+        alerts = self._snapshot_alerts(json.dumps(raw))
+        self.assertNotIn('workbuddy_low_accounts', alerts)
+        active, detail = alerts['workbuddy_credit_unreadable']
+        self.assertTrue(active)
+        self.assertIn('其中 1 个收到 HTTP 401', detail)
+        for fragment in ('private-marker', '4010', 'timeout'):
+            self.assertNotIn(fragment, detail)
+
+    def test_collector_retains_reported_count_when_rows_are_missing(self):
+        rows = [{'ok': True, 'uid': 'a', 'size': 2000, 'remain': 1500},
+                {'ok': True, 'uid': 'b', 'remain': None}]
+        result = mock.Mock(returncode=0, stdout=json.dumps({'accounts': rows}).encode())
+        with mock.patch.object(credit_watch, '_wb_container', return_value='synthetic'), \
+                mock.patch.object(credit_watch.subprocess, 'run', return_value=result):
+            snapshot = credit_watch._wb_pool_snapshot()
+        self.assertEqual(snapshot['accounts_reported'], 2)
+        self.assertEqual(snapshot['accounts_ok'], 1)
+        alerts = self._snapshot_alerts(json.dumps(snapshot))
+        self.assertNotIn('workbuddy_credit_unreadable', alerts)
 
     def test_trend_helper_reports_increases(self):
         row = _row([{'uid': 'a', 'remain': 800}, {'uid': 'b', 'remain': 900}],

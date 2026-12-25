@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -113,6 +114,10 @@ def _wb_container() -> str:
     return (os.environ.get('WB2API_CONTAINER') or '').strip()
 
 
+def _valid_balance(value) -> bool:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
 def _wb_pool_snapshot() -> dict | None:
     """一次取回 WorkBuddy **整池**余额。
 
@@ -161,7 +166,7 @@ def _wb_pool_snapshot() -> dict | None:
                            'error': str(item.get('error') or '')[:120]})
             continue
         size, rem, use = item.get('size'), item.get('remain'), item.get('used')
-        if not isinstance(rem, (int, float)):
+        if not _valid_balance(rem):
             continue
         total += float(size or 0)
         remain += float(rem)
@@ -169,7 +174,7 @@ def _wb_pool_snapshot() -> dict | None:
         row = {'uid': item.get('uid'), 'nickname': item.get('nickname'),
                'remain': rem, 'used': use, 'size': size}
         ok_rows.append(row)
-        if isinstance(rem, (int, float)) and rem < WB_LOW_ACCOUNT:
+        if rem < WB_LOW_ACCOUNT:
             lows.append(row)
     if not ok_rows:
         return None
@@ -181,6 +186,7 @@ def _wb_pool_snapshot() -> dict | None:
         'used': used or None,
         'remain': remain,
         'accounts_ok': len(ok_rows),
+        'accounts_reported': len(accounts),
         # 明细整份留在 raw 里：面板要按 uid 把真实余额贴回账号列表，
         # 而 wb2api 自己的 credits 字段滞后可达数小时（多数时候就是 0）。
         # 23 个账号约 2KB，一小时一条完全可接受。
@@ -1304,10 +1310,10 @@ def _account_trend(platform: str, hours: int = 24) -> dict:
         uid = account.get('uid')
         if not uid or uid not in was:
             continue
-        try:
-            trend[uid] = (account.get('remain') or 0) - (was[uid] or 0)
-        except TypeError:
+        current = account.get('remain')
+        if not _valid_balance(current) or not _valid_balance(was[uid]):
             continue
+        trend[uid] = current - was[uid]
     return trend
 
 
@@ -1372,13 +1378,23 @@ def workbuddy_alerts() -> list:
             # 不该只在快见底时才告诉他。active=False 表示不告警，文案照样有信息。
             lines.append(('account_credits_workbuddy', False, detail))
     # 单号余额：从 raw 里取最近一次采集的明细
-    lows = []
     try:
-        raw = json.loads(row.get('raw') or '{}') if row.get('raw') else {}
-        lows = raw.get('low_accounts') or []
-        failed = raw.get('accounts_failed') or []
+        raw = json.loads(row.get('raw') or '{}')
     except (ValueError, TypeError):
-        lows, failed = [], []
+        return lines
+    if not isinstance(raw, dict):
+        return lines
+    lows = raw.get('low_accounts')
+    failed = raw.get('accounts_failed')
+    # An absent or partial snapshot must not close a persisted incident.
+    reported = raw.get('accounts_reported')
+    rows = raw.get('accounts')
+    complete = (type(reported) is int and reported > 0 and failed == []
+                and type(raw.get('accounts_ok')) is int and isinstance(rows, list)
+                and len(rows) == reported == raw['accounts_ok']
+                and all(isinstance(a, dict) and _valid_balance(a.get('remain')) for a in rows))
+    if not isinstance(lows, list) or not all(isinstance(a, dict) for a in lows):
+        lows = None
     if lows:
         # 带上余额数字：只说「低于 1000」，看不出是 990 还是 90。
         names = '、'.join(
@@ -1403,9 +1419,9 @@ def workbuddy_alerts() -> list:
             detail += '；近 24 小时 %s' % '、'.join(moves)
         falling = [a for a in lows if (trend.get(a.get('uid')) or 0) < 0]
         rising = [a for a in lows if (trend.get(a.get('uid')) or 0) > 0]
-        if not falling and rising:
+        if complete and len(rising) == len(lows):
             # 全部在回升时不该占着告警位：这种状态会持续几十小时，而它不需要处理。
-            detail += '；都在回升（每日签到各 +100），不需要处理'
+            detail += '，低余额账号都在回升'
             lines.append(('workbuddy_low_accounts', False, detail))
         else:
             if falling:
@@ -1415,17 +1431,24 @@ def workbuddy_alerts() -> list:
                     detail += '；其中 %s 掉得最快，按这速度约 %.0f 天用完' % (
                         fastest.get('nickname') or '?',
                         (fastest.get('remain') or 0) / per_day)
+            elif len(rising) == len(lows):
+                detail += '，已读取的低余额账号在回升，本轮仍有余额未确认'
             else:
-                detail += '；每日签到各 +100，若日消耗低于 100 会自行回升'
+                detail += '，仍有账号持平或缺少可比较的历史余额'
             lines.append(('workbuddy_low_accounts', True, detail))
-    else:
+    elif complete and lows == [] and all(a['remain'] >= WB_LOW_ACCOUNT for a in rows):
         lines.append(('workbuddy_low_accounts', False,
-                      '所有 WorkBuddy 账号余额均高于 %d 分' % WB_LOW_ACCOUNT))
-    if failed:
+                      '所有 WorkBuddy 账号余额均不低于 %d 分' % WB_LOW_ACCOUNT))
+    if isinstance(failed, list) and failed and all(isinstance(a, dict) for a in failed):
+        # Only expose the error category and count, never the raw upstream message.
+        denied = sum(bool(re.search(r'\bHTTP\s+401\b', str(a.get('error') or ''), re.I))
+                     for a in failed)
+        hint = '，其中 %d 个收到 HTTP 401，请检查对应账号的授权状态' % denied if denied else ''
         lines.append(('workbuddy_credit_unreadable', True,
-                      '%d 个 WorkBuddy 账号余额读不到（上游拒绝）：%s'
-                      % (len(failed),
-                         '、'.join(str(a.get('nickname') or '?') for a in failed[:5]))))
+                      '%d 个 WorkBuddy 账号余额读不到（%s）%s'
+                      % (len(failed), '、'.join(str(a.get('nickname') or '?') for a in failed[:5]), hint)))
+    elif complete:
+        lines.append(('workbuddy_credit_unreadable', False, '本轮所有 WorkBuddy 账号余额均可读取'))
     return lines
 
 
