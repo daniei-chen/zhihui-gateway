@@ -79,7 +79,7 @@ class _Provider:
         if not re.fullmatch(r'[a-z0-9-]{1,80}', request_id) or type(long) is not bool:
             raise EvidenceError('invalid_synthetic_request')
         self.calls.append({'id': request_id, 'generation': self.generation,
-                           'accepted_ns': time.monotonic_ns()})
+                           'accepted_ns': time.perf_counter_ns()})
         await send({'type': 'http.response.start', 'status': 200,
                     'headers': [(b'content-type', b'text/event-stream'),
                                 (b'x-synthetic-generation', self.generation.encode())]})
@@ -181,14 +181,14 @@ async def _observe(client, url, request_id, generation, long, started=None):
                 sequences.append(frame['sequence'])
                 if len(sequences) > FRAMES:
                     raise EvidenceError('stream_frame_limit')
-                now = time.monotonic_ns()
+                now = time.perf_counter_ns()
                 record['first_ns'] = record['first_ns'] or now
                 record['last_ns'] = now
                 if started is not None:
                     started.set()
             if len(pending) > 4096:
                 raise EvidenceError('sse_frame_byte_limit')
-    record['end_ns'] = time.monotonic_ns()
+    record['end_ns'] = time.perf_counter_ns()
     record['frames'], record['sha256'] = len(sequences), digest.hexdigest()
     expected = _payload(request_id, record['generation'], FRAMES if long else 1)
     if pending or not record['terminal'] or record['sha256'] != hashlib.sha256(expected).hexdigest():
@@ -315,14 +315,14 @@ async def _exercise(report, directory, *, hold_seconds, timeout, fault):
                 await asyncio.wait_for(old_started.wait(), timeout)
                 atomic_json(route, {'epoch': 2, 'target': 'new'})
                 report['cutovers'].append({'target': 'new', 'epoch': 2,
-                    'at_ns': time.monotonic_ns(), 'active': relay.snapshot()['active']})
+                    'at_ns': time.perf_counter_ns(), 'active': relay.snapshot()['active']})
                 await probe('after-first', 'new')
                 tasks.append(asyncio.create_task(_observe(client, ingress,
                     nonce + '-new-stream', 'new', True, new_started)))
                 await asyncio.wait_for(new_started.wait(), timeout)
                 atomic_json(route, {'epoch': 3, 'target': 'old'})
                 report['cutovers'].append({'target': 'old', 'epoch': 3,
-                    'at_ns': time.monotonic_ns(), 'active': relay.snapshot()['active']})
+                    'at_ns': time.perf_counter_ns(), 'active': relay.snapshot()['active']})
                 await probe('after-second', 'old')
                 try:
                     await relay.close()
@@ -361,7 +361,7 @@ async def run_probe(*, hold_seconds=2.0, timeout=10.0, fault=''):
             or fault not in ('', 'truncate', 'missing-terminal', 'sequence', 'stall')):
         raise ValueError('invalid_probe_bounds')
     report = {'schema': 1, 'scope': SCOPE, 'transport': 'real-loopback-http1',
-        'created_at': int(time.time()), 'started_ns': time.monotonic_ns(),
+        'created_at': int(time.time()), 'started_ns': time.perf_counter_ns(),
         'source': _source_identity(), 'cutovers': [], 'streams': [], 'probes': [],
         'synthetic_cutover_verified': False, 'production_zero_downtime_verified': False,
         'close_refused_with_live_streams': False, 'result': 'failed'}
@@ -369,11 +369,11 @@ async def run_probe(*, hold_seconds=2.0, timeout=10.0, fault=''):
         with tempfile.TemporaryDirectory(prefix='zhihui-stream-proof-') as temporary:
             await asyncio.wait_for(_exercise(report, Path(temporary),
                 hold_seconds=hold_seconds, timeout=timeout, fault=fault), timeout + hold_seconds + 5)
-        report.update(ended_ns=time.monotonic_ns(), result='passed', synthetic_cutover_verified=True)
+        report.update(ended_ns=time.perf_counter_ns(), result='passed', synthetic_cutover_verified=True)
         if not validate_evidence(report):
             raise EvidenceError('incomplete_cutover_evidence')
     except Exception as error:
-        report.update(ended_ns=time.monotonic_ns(), error_type=type(error).__name__,
+        report.update(ended_ns=time.perf_counter_ns(), error_type=type(error).__name__,
                       result='failed', synthetic_cutover_verified=False)
     return report
 
