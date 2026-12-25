@@ -154,6 +154,31 @@ class LowAccountTrendTests(unittest.TestCase):
         self.assertTrue(alerts['workbuddy_low_accounts'][0])
         self.assertTrue(alerts['workbuddy_credit_unreadable'][0])
 
+    def test_duplicate_or_missing_identity_cannot_confirm_recovery(self):
+        one = {'uid': 'a', 'remain': 650}
+        for other in (one, {'remain': 650}, {'uid': '  ', 'remain': 650},
+                      {'uid': ['invalid'], 'remain': 650}):
+            with self.subTest(other=other):
+                raw = {'accounts': [one, other], 'accounts_ok': 2, 'accounts_reported': 2,
+                       'accounts_failed': [], 'low_accounts': [one]}
+                with mock.patch.object(credit_watch, '_account_trend', return_value={'a': 10}):
+                    alerts = self._snapshot_alerts(json.dumps(raw))
+                self.assertTrue(alerts['workbuddy_low_accounts'][0])
+                self.assertNotIn('workbuddy_credit_unreadable', alerts)
+
+    def test_low_summary_must_match_balances_regardless_of_order(self):
+        one, two = {'uid': 'a', 'remain': 650}, {'uid': 'b', 'remain': 700}
+        before = [{'uid': 'b', 'remain': 500}, {'uid': 'a', 'remain': 600}]
+        for lows in ([], None, [one], [one, one], [one, dict(two, remain=690)]):
+            with self.subTest(lows=lows):
+                self.assertTrue(self._alerts([one, two], lows, before)['workbuddy_low_accounts'][0])
+        self.assertFalse(self._alerts([one, two], [two, one], before)['workbuddy_low_accounts'][0])
+
+    def test_ambiguous_history_cannot_confirm_recovery(self):
+        now = [{'uid': 'a', 'remain': 650}]
+        old = [{'uid': 'a', 'remain': 700}, {'uid': 'a', 'remain': 600}]
+        self.assertTrue(self._alerts(now, now, old)['workbuddy_low_accounts'][0])
+
     def test_legacy_snapshot_does_not_clear_partial_rebound(self):
         visible = [{'uid': 'a', 'remain': 500}]
         raw = {'accounts': visible, 'accounts_ok': 1, 'accounts_failed': [], 'low_accounts': visible}

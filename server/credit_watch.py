@@ -1273,7 +1273,23 @@ def portal_account_consistency_alert() -> list:
              % (len(missing), '、'.join(missing[:5])))]
 
 
-def _account_trend(platform: str, hours: int = 24) -> dict:
+def _balance_index(rows):
+    """Return one balance per distinct account, or None for ambiguous data."""
+    if not isinstance(rows, list):
+        return None
+    balances = {}
+    for item in rows:
+        if not isinstance(item, dict) or not _valid_balance(item.get('remain')):
+            return None
+        uid = item.get('uid')
+        if not ((isinstance(uid, str) and uid.strip() == uid and uid)
+                or (type(uid) is int and uid > 0)) or uid in balances:
+            return None
+        balances[uid] = item['remain']
+    return balances
+
+
+def _account_trend(platform: str, hours: int = 24, *, snapshot=None) -> dict:
     """按 uid 对比 N 小时前后的单号余额，正数表示这期间**增加**。
 
     2026-11-26：`workbuddy_low_accounts` 连续响了 19.5 小时，指向的两个号余额
@@ -1282,15 +1298,16 @@ def _account_trend(platform: str, hours: int = 24) -> dict:
 
     没有 N 小时前的快照时返回空字典：宁可不判断，也不拿最近一条冒充历史。
     """
-    row = latest(platform, with_raw=True)
+    row = snapshot if snapshot is not None else latest(platform, with_raw=True)
     if not row:
         return {}
     row = dict(row)
     try:
-        accounts = (json.loads(row['raw'] or '{}')).get('accounts') or []
+        raw = json.loads(row.get('raw') or '{}')
     except (ValueError, TypeError):
         return {}
-    if not accounts:
+    balances = _balance_index(raw.get('accounts')) if isinstance(raw, dict) else None
+    if not balances:
         return {}
     before = db.query_one(
         'SELECT raw, captured_at FROM platform_credit_snapshots'
@@ -1300,21 +1317,13 @@ def _account_trend(platform: str, hours: int = 24) -> dict:
     if not before:
         return {}
     try:
-        old = json.loads(dict(before)['raw'] or '{}')
+        old = json.loads(dict(before).get('raw') or '{}')
     except (ValueError, TypeError):
         return {}
-    was = {a.get('uid'): a.get('remain') for a in (old.get('accounts') or [])
-           if a.get('uid')}
-    trend = {}
-    for account in accounts:
-        uid = account.get('uid')
-        if not uid or uid not in was:
-            continue
-        current = account.get('remain')
-        if not _valid_balance(current) or not _valid_balance(was[uid]):
-            continue
-        trend[uid] = current - was[uid]
-    return trend
+    was = _balance_index(old.get('accounts')) if isinstance(old, dict) else None
+    if not was:
+        return {}
+    return {uid: value - was[uid] for uid, value in balances.items() if uid in was}
 
 
 def workbuddy_alerts() -> list:
@@ -1389,11 +1398,20 @@ def workbuddy_alerts() -> list:
     # An absent or partial snapshot must not close a persisted incident.
     reported = raw.get('accounts_reported')
     rows = raw.get('accounts')
+    balances = _balance_index(rows)
     complete = (type(reported) is int and reported > 0 and failed == []
-                and type(raw.get('accounts_ok')) is int and isinstance(rows, list)
-                and len(rows) == reported == raw['accounts_ok']
-                and all(isinstance(a, dict) and _valid_balance(a.get('remain')) for a in rows))
-    if not isinstance(lows, list) or not all(isinstance(a, dict) for a in lows):
+                and type(raw.get('accounts_ok')) is int and balances is not None
+                and len(balances) == reported == raw['accounts_ok'])
+    low_balances = _balance_index(lows)
+    low_matches = complete and low_balances == {
+        uid: value for uid, value in balances.items() if value < WB_LOW_ACCOUNT}
+    if not low_balances and balances and any(value < WB_LOW_ACCOUNT for value in balances.values()):
+        # Details can prove a low balance even when the summary was omitted.
+        # Keep low_matches false until the two sources agree on recovery.
+        lows = [a for a in rows if a['remain'] < WB_LOW_ACCOUNT]
+    elif low_balances is None:
+        if isinstance(lows, list) and lows:
+            lines.append(('workbuddy_low_accounts', True, '低余额名单存在重复或无效账号，暂时无法确认恢复'))
         lows = None
     if lows:
         # 带上余额数字：只说「低于 1000」，看不出是 990 还是 90。
@@ -1405,7 +1423,7 @@ def workbuddy_alerts() -> list:
         # 2026-11-23 这里的注释写的是「日消耗约 24 分，净增长 +76/天」；到 11-26
         # 实测已经反过来（ì 831→801、慢点 993→905），而告警文案还停在旧结论上。
         # 所以改成每次都报近 24 小时的实际变化，而不是引用一句会过期的经验。
-        trend = _account_trend('workbuddy')
+        trend = _account_trend('workbuddy', snapshot=row)
         moves = []
         for account in lows[:5]:
             uid = account.get('uid')
@@ -1419,7 +1437,7 @@ def workbuddy_alerts() -> list:
             detail += '；近 24 小时 %s' % '、'.join(moves)
         falling = [a for a in lows if (trend.get(a.get('uid')) or 0) < 0]
         rising = [a for a in lows if (trend.get(a.get('uid')) or 0) > 0]
-        if complete and len(rising) == len(lows):
+        if low_matches and len(rising) == len(lows):
             # 全部在回升时不该占着告警位：这种状态会持续几十小时，而它不需要处理。
             detail += '，低余额账号都在回升'
             lines.append(('workbuddy_low_accounts', False, detail))
@@ -1436,7 +1454,7 @@ def workbuddy_alerts() -> list:
             else:
                 detail += '，仍有账号持平或缺少可比较的历史余额'
             lines.append(('workbuddy_low_accounts', True, detail))
-    elif complete and lows == [] and all(a['remain'] >= WB_LOW_ACCOUNT for a in rows):
+    elif low_matches and lows == []:
         lines.append(('workbuddy_low_accounts', False,
                       '所有 WorkBuddy 账号余额均不低于 %d 分' % WB_LOW_ACCOUNT))
     if isinstance(failed, list) and failed and all(isinstance(a, dict) for a in failed):
