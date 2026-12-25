@@ -1,5 +1,5 @@
 {
-  "base_commit": "126d4cd08f84c48b982517ce1f60b400d3a09433",
+  "base_commit": "c24e384b436a9909f6241e61a2e959cab2dfb727",
   "base_release": "v1.6.39",
   "candidate_only": true,
   "database_rollback": false,
@@ -56,7 +56,7 @@
     "deploy/web_preflight.py": "738c2a26f7c2f139f5c97d6e0a62e6853f60c39e9bf00592086cd86f335895e2",
     "deploy/workbuddy-web-helper.service": "038e198d112e8d236bbc0fa8895b1efd9b134a1dcbe97a60366f40008a93d128",
     "dev/upstream-patches/0020-live-runtime-and-windows-session-mirror.patch": "495b11c52be71be9645135a1f60eeeba0a3fb7272cd5dbd5371e6a6e3f1d2baf",
-    "dev/upstream-source.lock": "883cac104c35c5e382a9ff6a56fe5f155780acfc87b37fb769d41de10d824cef",
+    "dev/upstream-source.lock": "1ae51ec1a5684e536881231775360b04999d8259b993ff977069181656594159",
     "docker-compose.yml": "cd836e2ef709bc16d1681df1c7207fcfd440beeec43aba3dbe1dc0ec1f0d0174",
     "docs/ACCOUNT-POOL-BALANCE-2026-11-15.md": "a127346fdff8cfd7fbd0127f267a2fd7e95c406878499c241a0e7d94c8be61e2",
     "docs/ACCOUNT-SCHEDULER-FINDINGS-2026-11-15.md": "14f61974e842542ef33f8459ed112eb1c7a7f2368d2cb96cc4e9f07bbc0d750a",
