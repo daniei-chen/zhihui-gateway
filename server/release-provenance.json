@@ -1,5 +1,5 @@
 {
-  "base_commit": "660116be4c09a47d55707c005f53135610da79a7",
+  "base_commit": "6e98c5e672d9952ec7d760a25859ee79fc937bdc",
   "base_release": "v1.6.38",
   "candidate_only": true,
   "database_rollback": false,
@@ -342,8 +342,8 @@
     "windows/desktop/build.ps1": "8fa76b61c34ed732d07245d1f78a45ae0a9df091fd5f99c83eb92533a8caa4b6",
     "windows/desktop/check-console.cjs": "0ca58d3953571cc1b390f8f536218babe987aee90b55cbeac98b0d80e2a018e0",
     "windows/desktop/main.cjs": "c029f90da16ba5f7a43af6fa64f837f068693a706d35ebb90afbb0a0e9d158e6",
-    "windows/desktop/package-lock.json": "89d0deb782a28c40758b02eb9786d1e59b3c285e0a93748be0039ff2a4dbbd96",
-    "windows/desktop/package.json": "024ea196882fba0efb89c37825083ff68c555c4bb2202525229a6512ecff1791",
+    "windows/desktop/package-lock.json": "1d79cd5ec88e14caefb7a2d24b7f12f4f114f3a331deb2effb5f37a4b48090a2",
+    "windows/desktop/package.json": "bcf6765dd43573a4a186ae08e69695b28d7f6d9a8dd76d7da9b4ea00773cc115",
     "windows/launcher/build.ps1": "2580deb24d0567891bb52d7cd30db4dfadd6a4ea6e8d11f4f862c9eea2b468f2"
   },
   "schema": 1,
