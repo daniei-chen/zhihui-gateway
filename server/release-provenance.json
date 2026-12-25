@@ -264,7 +264,7 @@
     "server/writer-capabilities.json": "aa7cc97b09ba2353815031237f17383ece8830c527636ee95ae84ef7e1b17ed0",
     "tools/bump_version.py": "1070b53c82311cb0ac8b63f706726d978de1c7b3aeabbd2e18e9f91f5b680f59",
     "tools/ci_artifacts.py": "a1ab06c969835d3fd635e1591df5db3bc63c3d275d07189d07f7ec4fdb12de40",
-    "tools/ci_regression.py": "61c3111381cf6563c6611a84f9a1dccb5a7900c5ceb70eba24a1ddd8d0fdd8d9",
+    "tools/ci_regression.py": "7f332f1f9963f44442302c8c79c7aeb02ca90f6cabb04ce039a4a47beb422910",
     "tools/promote_images.py": "549907e811f45b6dde3dc168777cc44bb612f14fe7e5f38050ddb444dbbf4442",
     "tools/release_policy.py": "45dc7003328744a3d1e24ab4e10c83ffd5be96a34d1228d4783b99b31f5c7ca9",
     "tools/requirements-ci.txt": "1223c02de70f5b3461879223b78c17f5138025bfcdf6c40dbb45d584791ec5cd",
