@@ -553,6 +553,19 @@ class MemoryBudgetTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(memorybudget.json_allocation_bound(pieces),
                                         memorybudget.retained_json_bytes(json.loads(raw)))
 
+    async def test_long_string_budget_matches_small_frames_at_escape_boundaries(self):
+        for marker in (b'\\u0100', b'\\ud83d\\ude03', b'\\"', b'\\\\', '🙂'.encode(), '汉'.encode()):
+            prefix = b'{"text":"' + b'x' * 720
+            raw = prefix + marker + ('中' * 420).encode() + b'","n":[1,2,3]}'
+            expected = memorybudget.json_allocation_bound(
+                raw[i:i + 7] for i in range(0, len(raw), 7))
+            self.assertGreaterEqual(expected, memorybudget.retained_json_bytes(json.loads(raw)))
+            for offset in range(len(marker) + 1):
+                split = len(prefix) + offset
+                with self.subTest(marker=marker, offset=offset):
+                    self.assertEqual(memorybudget.json_allocation_bound(
+                        (raw[:split], b'', raw[split:])), expected)
+
     async def test_adapter_retains_source_and_transformed_graph_charges(self):
         source = {'parts': ['one' * 10000, 'two' * 10000]}
         adapted = {'model': 'm', 'text': ''.join(source['parts'])}

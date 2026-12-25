@@ -16,7 +16,7 @@ import stat
 import httpx
 
 from .services.asyncwork import joined_task
-from .requestbody import BodyReadTimeout, BodyReadWindow
+from .requestbody import BodyDisconnected, BodyReadTimeout, BodyReadWindow
 
 HOP = {b'connection', b'proxy-connection', b'keep-alive', b'transfer-encoding',
        b'te', b'trailer', b'upgrade', b'proxy-authenticate', b'proxy-authorization'}
@@ -234,7 +234,7 @@ class StreamingRelay:
         while True:
             event = await window.read(receive)
             if event['type'] == 'http.disconnect':
-                raise asyncio.CancelledError()
+                raise BodyDisconnected()
             if event['type'] != 'http.request':
                 continue
             chunk = event.get('body') or b''
@@ -373,6 +373,10 @@ class StreamingRelay:
         try:
             try:
                 payload = await self._buffer_body(receive, buffer)
+            except BodyDisconnected:
+                # The peer closed mid-upload. No response or upstream request
+                # is possible. Actual cancellation of the ASGI task propagates.
+                return
             except RouteError as error:
                 return await json_response(send, 413, str(error))
             except BodyCapacityExceeded:

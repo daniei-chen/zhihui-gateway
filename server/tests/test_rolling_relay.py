@@ -59,6 +59,20 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[0][1]['authorization'], 'Bearer synthetic')
         self.assertEqual(self.calls[0][1]['x-request-id'], 'fixture-correlation')
 
+    async def test_disconnect_during_upload_returns_without_response_or_forwarding(self):
+        receive = mock.AsyncMock(side_effect=[
+            {'type': 'http.request', 'body': b'partial', 'more_body': True},
+            {'type': 'http.disconnect'},
+        ])
+        send = mock.AsyncMock()
+        await self.relay({'type': 'http', 'path': '/v1/chat/completions', 'method': 'POST'}, receive, send)
+        send.assert_not_awaited()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.relay.accepted, 0)
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+        self.assertEqual(self.relay.snapshot()['active'], {'old': 0, 'new': 0})
+        self.assertEqual((await self.request()).status_code, 200)
+
     async def test_partial_upload_counts_toward_capacity_and_cancellation_releases_it(self):
         waiting = asyncio.Event()
 
@@ -80,7 +94,8 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.calls, [])
         finally:
             request.cancel()
-            await asyncio.gather(request, return_exceptions=True)
+            with self.assertRaises(asyncio.CancelledError):
+                await request
         self.assertEqual(self.relay.buffered_body_bytes, 0)
         self.assertEqual(self.relay.snapshot()['active'], {'old': 0, 'new': 0})
         self.assertEqual((await self.request()).status_code, 200)

@@ -117,6 +117,9 @@ class ProtocolErrorEndpointTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        from server import budgetowner
+        cls.client.close()
+        budgetowner.close()
         if db._conn is not None:
             db._conn.close()
         db._conn = None

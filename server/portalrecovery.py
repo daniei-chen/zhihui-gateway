@@ -1,7 +1,7 @@
-"""Offline-only paired-ledger/credential snapshots and quarantine restore.
+"""Paired-ledger and credential snapshots with quarantine-only restore.
 
 No production defaults, extraction, network calls, deployment, or in-place
-restore. Operators must stop ALL Manager/engine writers first. OS worker locks,
+restore. The offline entrypoint requires stopping ALL writers. OS worker locks,
 SQLite write locks and repeat file fingerprints add refusal checks; they cannot
 prove an unrelated engine/process has stopped. Snapshot directories contain
 secrets: keep them on protected storage, not Git or a public export.
@@ -12,6 +12,7 @@ import argparse
 from contextlib import ExitStack, closing
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,10 @@ MAX_TOTAL = 2 * 1024 * 1024 * 1024
 MAX_FILES = 20000
 FIXED = {'manager.db', 'user-portal.sqlite3', 'users.json'}
 PAIR_FORMAT = 'portal-paired-online-v2'
+_POOL_ACCOUNT = re.compile(r'auths/workbuddy[0-9A-Za-z_-]{0,80}\.json(?:\.disabled)?')
+_PORTAL_ACCOUNT = re.compile(r'user-portal-auths/[a-f0-9]{32}\.json')
+_MARKER = re.compile(r'auths/\.refresh-(?:dispatch|used-[a-f0-9]{64})')
+_MAX_REFRESH_BYTES = 4096
 
 
 def _regular(path):
@@ -67,7 +72,17 @@ def _write(path, content):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open('xb') as handle:
         os.chmod(path, 0o600)
-        handle.write(content)
+        if isinstance(content, bytes):
+            handle.write(content)
+        else:
+            # In particular, never materialize a full SQLite ledger during a
+            # quarantine drill. The resulting file is independently rehashed.
+            remaining = MAX_FILE
+            while block := content.read(1024 * 1024):
+                remaining -= len(block)
+                if remaining < 0:
+                    raise ValueError('文件超过恢复工具大小上限')
+                handle.write(block)
         handle.flush()
         os.fsync(handle.fileno())
 
@@ -76,24 +91,63 @@ def _allowed(name):
     if name in FIXED or name in ('.spool-used', '.spool-channel.json', '.spool-adoption.json',
                                 'spool/.spool-channel', 'spool/.spool-used', 'spool/dead/dispositions.jsonl'):
         return True
-    if _credential_lock(name):
+    if _credential_lock(name) or _refresh_metadata(name):
         return True
-    if re.fullmatch(r'auths/workbuddy[0-9A-Za-z_-]{0,80}\.json(?:\.disabled)?', name):
-        return True
-    if re.fullmatch(r'user-portal-auths/[a-f0-9]{32}\.json', name):
+    if _POOL_ACCOUNT.fullmatch(name) or _PORTAL_ACCOUNT.fullmatch(name):
         return True
     return bool(re.fullmatch(r'spool/(?:[A-Za-z0-9_-]{1,128}\.json|dead/(?:processed/)?[A-Za-z0-9_.-]{1,180}\.json)', name)) and '..' not in name
 
 
 def _credential_lock(name):
-    return bool(re.fullmatch(r'(?:auths/workbuddy[0-9A-Za-z_-]{0,80}\.json(?:\.disabled)?|user-portal-auths/[a-f0-9]{32}\.json)\.refresh\.lock',name))
+    if not name.endswith('.refresh.lock'):
+        return False
+    base = name.removesuffix('.refresh.lock')
+    return bool(_POOL_ACCOUNT.fullmatch(base) or _PORTAL_ACCOUNT.fullmatch(base) or _MARKER.fullmatch(base))
 
 
-def _check_lock_file(name,info):
+def _refresh_metadata(name):
+    # Both writers persist these alongside the shared pool account. Their
+    # presence, including a spent marker without a live account, is significant.
+    return bool(_MARKER.fullmatch(name) or (name.endswith('.refresh-state')
+                and _POOL_ACCOUNT.fullmatch(name.removesuffix('.refresh-state'))))
+
+
+def _timestamp(value):
+    return type(value) in (int, float) and 0 <= value < 1e12 and math.isfinite(value)
+
+
+def _check_refresh_file(name, path, info):
     # These are empty kernel-lock rendezvous files, not saved lock ownership.
     # Preserve their bytes; never restore an assertion that an old owner lives.
-    if _credential_lock(name) and (info.st_size!=0 or info.st_nlink!=1 or os.name!='nt' and info.st_mode&0o077):
+    private = info.st_nlink == 1 and (os.name == 'nt' or not info.st_mode & 0o077)
+    if _credential_lock(name) and (info.st_size != 0 or not private):
         raise ValueError('凭据锁文件不是受支持的空私有普通文件')
+    if not _refresh_metadata(name):
+        return
+    if not private or not 0 < info.st_size <= _MAX_REFRESH_BYTES:
+        raise ValueError('刷新状态文件权限、链接或大小异常')
+    with path.open('rb') as source:
+        raw = source.read(_MAX_REFRESH_BYTES + 1)
+    if len(raw) != info.st_size:
+        raise ValueError('刷新状态文件正在变化')
+    try:
+        value = json.loads(raw.decode('utf-8'))
+    except (ValueError, RecursionError):
+        raise ValueError('刷新状态文件格式异常') from None
+    if name.endswith('.refresh-state'):
+        valid = (isinstance(value, dict)
+                 and set(value) == {'generation', 'session_revoked', 'failures', 'retry_at'}
+                 and isinstance(value['generation'], str)
+                 and re.fullmatch('[a-f0-9]{64}', value['generation'])
+                 and type(value['session_revoked']) is bool
+                 and type(value['failures']) is int and 0 <= value['failures'] <= 7
+                 and _timestamp(value['retry_at']))
+    elif name.endswith('.refresh-dispatch'):
+        valid = _timestamp(value)
+    else:
+        valid = value is True
+    if not valid:
+        raise ValueError('刷新状态文件格式异常')
 
 
 def _inventory(root):
@@ -107,7 +161,7 @@ def _inventory(root):
             path = Path(current) / name
             relative = path.relative_to(root).as_posix()
             info = _regular(path)
-            _check_lock_file(relative,info)
+            _check_refresh_file(relative, path, info)
             total += info.st_size
             if total > MAX_TOTAL or len(found) >= MAX_FILES:
                 raise ValueError('快照文件数量或总体积超出上限')
@@ -203,7 +257,7 @@ def _check_pair(root):
                 raise ValueError('双库密钥归属不匹配，停止恢复并人工核对')
         for account in portal.execute('SELECT a.id,a.provider_uid,p.filename FROM portal_accounts a LEFT JOIN portal_pool_links p ON p.account_id=a.id WHERE p.account_id IS NULL'):
             name = 'user-portal-auths/' + account['id'] + '.json'
-            if not _allowed(name):
+            if not _PORTAL_ACCOUNT.fullmatch(name):
                 raise ValueError('独立账号凭据文件名无效')
             path = root / name; _regular(path)
             raw = json.loads(path.read_text(encoding='utf-8'))
@@ -211,7 +265,7 @@ def _check_pair(root):
                 raise ValueError('独立账号凭据与账号归属不一致')
         for link in portal.execute('SELECT p.filename,a.provider_uid FROM portal_pool_links p JOIN portal_accounts a ON a.id=p.account_id'):
             name = 'auths/' + link['filename']
-            if not _allowed(name):
+            if not _POOL_ACCOUNT.fullmatch(name):
                 raise ValueError('账号映射文件名无效')
             path = root / name
             _regular(path)
@@ -263,18 +317,21 @@ def _check_pair(root):
                     raise ValueError('供应商未知费用与用户释放证据不一致')
 
 
-def _copy_database(source, destination, *, verify=True):
-    # Use a separate reader: backup() on a BEGIN IMMEDIATE connection can wait
-    # forever. The caller's write lock prevents new commits while this copies.
-    with closing(_sqlite(source)) as reader:
-        with closing(sqlite3.connect(destination)) as target:
-            reader.backup(target)
-            target.execute('PRAGMA journal_mode=DELETE')
+def _copy_reader(reader, destination, *, verify=True):
+    with closing(sqlite3.connect(destination)) as target:
+        reader.backup(target)
+        target.execute('PRAGMA journal_mode=DELETE')
     os.chmod(destination, 0o600)
     if verify:
         _check_database(destination)
     with destination.open('r+b') as handle:
         os.fsync(handle.fileno())
+
+
+def _copy_database(source, destination, *, verify=True):
+    # backup() on a BEGIN IMMEDIATE connection can wait forever.
+    with closing(_sqlite(source)) as reader:
+        _copy_reader(reader, destination, verify=verify)
 
 
 def _no_live_workers(main_db):
@@ -317,8 +374,8 @@ def _source_files(users, auths, isolated, spool, *, data_root=None):
                 relative = prefix + '/' + path.relative_to(base).as_posix()
                 if not _allowed(relative):
                     raise ValueError('目录包含不支持或正在写入的文件，未创建一致性快照')
-                info=_regular(path)
-                _check_lock_file(relative,info)
+                info = _regular(path)
+                _check_refresh_file(relative, path, info)
                 total += info.st_size
                 if total > MAX_TOTAL or len(sources) >= MAX_FILES:
                     raise ValueError('源文件数量或总体积超出快照上限')
@@ -353,7 +410,8 @@ def create_snapshot(*, main_db, portal_db, users, auths, isolated, spool, destin
         _copy_database(main_db, destination / 'manager.db')
         _copy_database(portal_db, destination / 'user-portal.sqlite3')
         for name, path in sources.items():
-            _write(destination / name, path.read_bytes())
+            with path.open('rb') as source:
+                _write(destination / name, source)
         after_sources = _source_files(users, auths, isolated, spool, data_root=portal_db.parent)
         if used_marker.exists() or used_marker.is_symlink():
             after_sources['.spool-used'] = used_marker
@@ -383,24 +441,38 @@ def create_paired_snapshot(*, main_db, portal_db, users, auths, isolated, spool,
     if used_marker.exists() or used_marker.is_symlink():
         before_sources['.spool-used'] = used_marker
     before = {name: _digest(path) for name, path in before_sources.items()}
-    started = time.monotonic()
-    with ExitStack() as stack:
-        for path in (main_db, portal_db):
-            connection = stack.enter_context(closing(_sqlite(path, writable=True)))
-            connection.execute('PRAGMA busy_timeout=1000')
-            connection.execute('BEGIN IMMEDIATE')
-        destination.mkdir(mode=0o700)
-        _copy_database(main_db, destination / 'manager.db', verify=False)
-        _copy_database(portal_db, destination / 'user-portal.sqlite3', verify=False)
-        for name, path in before_sources.items():
-            _write(destination / name, path.read_bytes())
-        after_sources = _source_files(users, auths, isolated, spool, data_root=portal_db.parent)
-        if used_marker.exists() or used_marker.is_symlink():
-            after_sources['.spool-used'] = used_marker
-        after = {name: _digest(path) for name, path in after_sources.items()}
-        if before != after:
-            raise ValueError('配对快照期间凭据或回执变化，快照未完成')
-    locked_seconds = round(time.monotonic() - started, 3)
+    with closing(_sqlite(main_db)) as reader:
+        started = time.monotonic()
+        with ExitStack() as stack:
+            for path in (main_db, portal_db):
+                connection = stack.enter_context(closing(_sqlite(path, writable=True)))
+                connection.execute('PRAGMA busy_timeout=1000')
+                connection.execute('BEGIN IMMEDIATE')
+            destination.mkdir(mode=0o700)
+            # Pin the main ledger while BOTH writers are locked. BEGIN alone
+            # is deferred, so perform a real read before taking the portal copy.
+            reader.execute('BEGIN')
+            reader.execute('SELECT rootpage FROM sqlite_master LIMIT 1').fetchall()
+            wal = reader.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+            if not wal:
+                # A DELETE-mode reader would block other writers at COMMIT.
+                _copy_reader(reader, destination / 'manager.db', verify=False)
+                reader.rollback()
+            _copy_database(portal_db, destination / 'user-portal.sqlite3', verify=False)
+            for name, path in before_sources.items():
+                with path.open('rb') as source:
+                    _write(destination / name, source)
+            after_sources = _source_files(users, auths, isolated, spool, data_root=portal_db.parent)
+            if used_marker.exists() or used_marker.is_symlink():
+                after_sources['.spool-used'] = used_marker
+            after = {name: _digest(path) for name, path in after_sources.items()}
+            if before != after:
+                raise ValueError('配对快照期间凭据或回执变化，快照未完成')
+        locked_seconds = round(time.monotonic() - started, 3)
+        if wal:
+            if not reader.in_transaction:
+                raise ValueError('配对快照丢失主库读取事务')
+            _copy_reader(reader, destination / 'manager.db', verify=False)
     for name in ('manager.db', 'user-portal.sqlite3'):
         _check_database(destination / name)
     _check_pair(destination)
@@ -449,7 +521,8 @@ def restore_quarantine(source, destination, manifest_sha256):
         raise ValueError('只允许恢复到互不重叠、尚不存在的全新隔离目录')
     destination.mkdir(mode=0o700)
     for name in manifest['files']:
-        _write(destination / name, (source / name).read_bytes())
+        with (source / name).open('rb') as original:
+            _write(destination / name, original)
     # Verify byte copies before any recovery-state modifications.
     if _inventory(destination) != manifest['files']:
         raise ValueError('恢复副本校验失败，隔离目录不可启用')
