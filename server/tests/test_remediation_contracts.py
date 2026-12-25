@@ -1,4 +1,6 @@
 import json
+import sqlite3
+import unittest
 from pathlib import Path
 import tempfile
 import subprocess
@@ -11,6 +13,176 @@ import httpx
 from server import config, db, providerevents
 from server.routers import gateway
 from server.tests.test_rejection_retry_integration import RejectionRetryIntegrationTest
+
+
+class ProviderCoverageTests(unittest.TestCase):
+    """One in-memory evidence ledger per test, including alert persistence."""
+
+    def setUp(self):
+        from server import notify, operational
+        from server.services import accountlog
+
+        self.now = 1700000000
+        self.conn = sqlite3.connect(':memory:')
+        self.addCleanup(self.conn.close)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(providerevents.SCHEMA + '''
+            CREATE TABLE request_logs(id INTEGER PRIMARY KEY, ts INTEGER, request_id TEXT UNIQUE,
+                status INTEGER, terminal_state TEXT, actual_platform TEXT, protocol TEXT);
+            CREATE INDEX idx_logs_ts ON request_logs(ts);
+            CREATE TABLE operational_alerts(name TEXT PRIMARY KEY, since INTEGER, detail TEXT);
+        ''')
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(config, 'UPSTREAM_DIR', self.root))
+        self.enterContext(mock.patch.dict(providerevents._last_collection,
+                                          {'at': None, 'error': None}, clear=True))
+        self.clock = self.enterContext(mock.patch.object(providerevents, 'time', wraps=time))
+        self.clock.time.return_value = self.now
+        self.enterContext(mock.patch.object(db, 'query_one',
+                          side_effect=lambda sql, args=(): self.conn.execute(sql, args).fetchone()))
+        self.enterContext(mock.patch.object(db, 'transaction', return_value=self.conn))
+        self.enterContext(mock.patch.object(db, 'query', side_effect=self.conn.execute))
+        self.enterContext(mock.patch.object(operational, 'alerts', {}))
+        self.enterContext(mock.patch.object(operational, '_alerts_loaded', False))
+        self.enterContext(mock.patch.object(accountlog.wb2api, 'read_container_logs',
+                                            return_value=([], None)))
+        self.dispatch = self.enterContext(mock.patch.object(notify, 'dispatch'))
+        self.poll = accountlog._collect_once
+
+    def request(self, i, *, age=120, platform='workbuddy', protocol='anthropic',
+                status=200, terminal='completed', dispatched=True):
+        self.conn.execute('INSERT INTO request_logs VALUES(NULL,?,?,?,?,?,?)',
+                          (self.now - age, f'gap-{i}', status, terminal, platform, protocol))
+        if dispatched:
+            self.conn.execute('INSERT INTO provider_dispatches_v2 VALUES(?,?,?)',
+                              (f'dispatch-{i}', f'gap-{i}', self.now - age - 1))
+
+    def event(self, i, **changes):
+        value = dict(event='workbuddy_provider_attempt_v2', request_id=f'gap-{i}',
+                     dispatch_id=f'dispatch-{i}', rotation=1, provider_attempt=1,
+                     phase='headers', ts=self.now-120, account_uid='private-account',
+                     model='synthetic', realm='cn', path='/v2/chat/completions', status=200)
+        value.update(changes)
+        return value
+
+    def test_fresh_poll_without_events_must_not_mask_dispatch_gap(self):
+        for i in range(5):
+            self.request(i)
+        self.assertEqual(providerevents.collect(), 0)
+        health = providerevents.health()
+        self.assertTrue(health['fresh'])
+        self.assertTrue(health['collector_ok'])
+        self.assertEqual(health['conflicts'], 0)
+        self.assertFalse(health['ok'])
+        self.assertEqual(health['coverage']['sampled'], 5)
+        self.assertEqual(health['coverage']['matched'], 0)
+        self.assertEqual(health['coverage']['state'], 'missing')
+
+    def test_idle_grace_and_ineligible_requests(self):
+        for i, options in enumerate((dict(age=89), dict(age=901), dict(platform='trae'),
+                                     dict(protocol='http'), dict(status=503),
+                                     dict(terminal='client_cancelled'), dict(dispatched=False))):
+            self.request(i, **options)
+        self.poll()
+        self.assertEqual(providerevents.health()['coverage']['state'], 'idle')
+        self.request(10, age=90, protocol='responses')
+        self.request(11, age=900, protocol='openai')
+        self.poll()
+        health = providerevents.health()
+        self.assertTrue(health['ok'])
+        self.assertEqual(health['coverage']['state'], 'insufficient')
+        self.assertEqual(health['coverage']['sampled'], 2)
+        self.dispatch.assert_not_called()
+
+    def test_retries_rotations_and_mismatched_ids(self):
+        from server import operational
+        for i in range(5):
+            self.request(i)
+        self.conn.execute('INSERT INTO provider_dispatches_v2 VALUES(?,?,?)',
+                          ('retry', 'gap-0', self.now-110))
+        for event in (self.event(0), self.event(0, dispatch_id='retry'),
+                      self.event(0, provider_attempt=2), self.event(0, rotation=2),
+                      self.event(1, dispatch_id='dispatch-2'), self.event(3, request_id='foreign')):
+            self.assertTrue(providerevents.record(event))
+        self.poll()
+        coverage = providerevents.health()['coverage']
+        self.assertEqual((coverage['sampled'], coverage['matched'], coverage['state']),
+                         (5, 1, 'partial'))
+        self.assertNotIn('private-account', json.dumps(coverage))
+        self.assertFalse(providerevents.health()['ok'])
+        self.assertIn('1/5', operational.alerts['provider_evidence_missing']['detail'])
+        self.dispatch.assert_called_once()
+        self.assertEqual(self.dispatch.call_args.args[:2], ('provider_evidence_missing', True))
+
+    def test_limit_applies_to_latest_dispatched_requests_only(self):
+        for i in range(129):
+            self.request(i)
+        # The oldest id at this timestamp has evidence, the next 128 do not.
+        self.assertTrue(providerevents.record(self.event(0)))
+        for i in range(129, 260):
+            self.request(i, age=100, dispatched=False)
+        self.poll()
+        coverage = providerevents.health()['coverage']
+        self.assertEqual((coverage['sampled'], coverage['matched'], coverage['state']),
+                         (128, 0, 'missing'))
+        self.assertTrue(providerevents.record(self.event(128)))
+        self.assertEqual(providerevents.health()['coverage']['matched'], 1)
+
+    def test_query_error_never_recovers_a_missing_event_incident(self):
+        from server import operational
+        for i in range(5):
+            self.request(i)
+        self.poll()
+        with mock.patch.object(providerevents, '_request_coverage',
+                               side_effect=sqlite3.OperationalError('private-query-text')):
+            self.poll()
+            health = providerevents.health()
+        self.assertFalse(health['ok'])
+        self.assertIsNone(health['coverage'])
+        self.assertTrue(health['fresh'])
+        self.assertTrue(health['collector_ok'])
+        self.assertIn('覆盖率暂时无法查询', operational.alerts['provider_evidence']['detail'])
+        self.assertNotIn('Nones', str(self.dispatch.call_args_list))
+        self.assertIn('provider_evidence_missing', operational.alerts)
+        self.assertNotIn('private-query-text', json.dumps(health))
+        self.assertNotIn('private-query-text', str(self.dispatch.call_args_list))
+        self.assertNotIn(('provider_evidence_missing', False),
+                         [call.args[:2] for call in self.dispatch.call_args_list])
+
+    def test_gap_survives_idle_and_partial_then_late_files_recover_once(self):
+        from server import operational
+        for i in range(5):
+            self.request(i)
+        self.poll()
+        self.poll()
+        name = 'provider_evidence_missing'
+        self.assertIn(name, operational.alerts)
+        operational.alerts.clear()
+        operational._alerts_loaded = False
+        self.clock.time.return_value = self.now + 901
+        self.poll()
+        self.assertIn(name, operational.alerts)
+        events = self.root / 'data/provider-events-v2'
+        events.mkdir(parents=True, mode=0o700)
+        for i in range(5, 10):
+            self.request(i, age=120-901)
+            (events / f'dispatch-{i}-01-01-headers.json').write_text(
+                json.dumps(self.event(i, ts=self.now+781)), encoding='utf8')
+            if i == 5:
+                for j in range(10, 14):
+                    self.request(j, age=120-901)
+                self.assertEqual(self.poll(), 1)
+                self.assertIn(name, operational.alerts)
+        for i in range(10, 14):
+            (events / f'dispatch-{i}-01-01-headers.json').write_text(
+                json.dumps(self.event(i, ts=self.now+781)), encoding='utf8')
+        self.assertEqual(self.poll(), 8)
+        self.poll()
+        self.assertNotIn(name, operational.alerts)
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM operational_alerts').fetchone()[0], 0)
+        self.assertEqual([call.args[:2] for call in self.dispatch.call_args_list],
+                         [(name, True), (name, False)])
+        self.assertNotIn('private-account', str(self.dispatch.call_args_list))
 
 
 class RemediationContracts(RejectionRetryIntegrationTest):

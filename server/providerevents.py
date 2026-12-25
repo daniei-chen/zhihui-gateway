@@ -37,6 +37,10 @@ IDENTITY = re.compile(r'[A-Za-z0-9_.:-]{1,128}\Z')
 PHASES = ('sending', 'headers', 'transport_unknown')
 FILENAME = re.compile(r'[A-Za-z0-9_.:-]{1,128}-[0-9]{2}-[0-9]{2}-(?:sending|headers|transport_unknown)\.json\Z')
 COLLECTION_STALE_SECONDS = 90
+COVERAGE_WINDOW_SECONDS = 900
+COVERAGE_GRACE_SECONDS = 90
+COVERAGE_MIN_REQUESTS = 5
+COVERAGE_LIMIT = 128
 _last_collection = {'at': None, 'error': None}
 
 
@@ -171,6 +175,38 @@ def collect(limit=1000):
     return result
 
 
+def _request_coverage(now):
+    """Sample completed WorkBuddy requests once, regardless of retries or rotations."""
+    from . import db
+    row = db.query_one('''
+        WITH recent AS (
+            SELECT l.request_id FROM request_logs l
+            WHERE ts BETWEEN ? AND ? AND actual_platform='workbuddy'
+              AND status=200 AND terminal_state='completed' AND request_id<>''
+              AND protocol IN ('openai', 'anthropic', 'responses')
+              AND EXISTS (SELECT 1 FROM provider_dispatches_v2 d
+                          WHERE d.request_id=l.request_id)
+            ORDER BY ts DESC, id DESC LIMIT ?
+        )
+        SELECT COUNT(*) AS sampled, COUNT(*) FILTER (WHERE EXISTS (
+            SELECT 1 FROM provider_dispatches_v2 d JOIN provider_attempt_events_v2 e
+              ON e.request_id=d.request_id AND e.dispatch_id=d.dispatch_id
+            WHERE d.request_id=r.request_id
+        )) AS matched
+        FROM recent r
+    ''', (now - COVERAGE_WINDOW_SECONDS, now - COVERAGE_GRACE_SECONDS, COVERAGE_LIMIT))
+    sampled, matched = row['sampled'], row['matched']
+    if sampled < COVERAGE_MIN_REQUESTS:
+        state = 'insufficient' if sampled else 'idle'
+    elif matched == 0:
+        state = 'missing'
+    else:
+        state = 'covered' if matched == sampled else 'partial'
+    return {'state': state, 'sampled': sampled, 'matched': matched,
+            'window_seconds': COVERAGE_WINDOW_SECONDS, 'grace_seconds': COVERAGE_GRACE_SECONDS,
+            'minimum_requests': COVERAGE_MIN_REQUESTS, 'limit': COVERAGE_LIMIT}
+
+
 def health():
     from . import config, db
     pending, oldest = 0, None
@@ -194,15 +230,24 @@ def health():
                           if isinstance(sampled_at, int) else None)
         fresh = (collection_age is not None
                  and collection_age <= COLLECTION_STALE_SECONDS)
-        return {'ok': (fresh and not _last_collection['error']
-                       and not conflicts and age < 90 and pending <= 1000),
+        collector_ok = (fresh and not _last_collection['error']
+                        and not conflicts and age < 90 and pending <= 1000)
+        # A failed coverage query says nothing about the last collection run.
+        try:
+            coverage = _request_coverage(int(time.time()))
+        except Exception:
+            coverage = None
+        return {'ok': (collector_ok and coverage is not None
+                       and coverage['state'] not in ('missing', 'partial')),
+                'collector_ok': collector_ok, 'coverage': coverage,
                 'fresh': fresh,
                 'collection_age_seconds': collection_age,
                 'stale_after_seconds': COLLECTION_STALE_SECONDS,
                 'pending': pending, 'pending_count_capped': pending > 1000, 'oldest_seconds': age,
                 'conflicts': conflicts, 'collection': dict(_last_collection)}
     except Exception:
-        return {'ok': False, 'fresh': False, 'pending': None, 'conflicts': None,
+        return {'ok': False, 'collector_ok': False, 'coverage': None,
+                'fresh': False, 'pending': None, 'conflicts': None,
                 'collection_age_seconds': None,
                 'stale_after_seconds': COLLECTION_STALE_SECONDS,
                 'collection': dict(_last_collection)}

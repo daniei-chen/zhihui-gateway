@@ -212,11 +212,22 @@ def _collect_once() -> int:
     imported = providerevents.collect()
     from .. import operational
     health = providerevents.health()
-    operational.transition(
-        'provider_evidence', not health['ok'],
-        'provider evidence pending=%s oldest=%ss conflicts=%s fresh=%s'
-        % (health.get('pending'), health.get('oldest_seconds'),
-           health.get('conflicts'), health.get('fresh')))
+    coverage = health.get('coverage')
+    if health.get('pending') is None:
+        detail = 'WorkBuddy 执行事件采集状态暂时无法读取'
+    elif health['collector_ok'] and coverage is None:
+        detail = 'WorkBuddy 执行事件覆盖率暂时无法查询'
+    else:
+        detail = ('provider evidence pending=%s oldest=%ss conflicts=%s fresh=%s'
+                  % (health['pending'], health['oldest_seconds'],
+                     health['conflicts'], health['fresh']))
+    operational.transition('provider_evidence', not health['collector_ok'] or coverage is None, detail)
+    # Silence and partial recovery cannot clear a persisted loss-of-evidence alert.
+    if health['collector_ok'] and coverage and coverage['state'] in ('missing', 'partial', 'covered'):
+        operational.transition(
+            'provider_evidence_missing', not health['ok'],
+            'WorkBuddy 执行事件匹配 %d/%d，采样已完成且超过 %d 秒的调度请求'
+            % (coverage['matched'], coverage['sampled'], coverage['grace_seconds']))
     lines, mtime = wb2api.read_container_logs(_TAIL, timestamps=True, with_mtime=True)
     if not lines:
         return imported
