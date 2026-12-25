@@ -1,0 +1,798 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index e3959e7..1408fa0 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -244,7 +244,12 @@ func main() {
+ 		log.Printf("夜猫子任务已启用：%v 点（task_runner.py ALL --yes --only black_cat）", cfg.Schedule.CatHours)
+ 	}
+ 
++	var receipts *upstream.ReceiptWriter
++	if cfg.StateFile != "" {
++		receipts = upstream.NewReceiptWriter(filepath.Join(filepath.Dir(cfg.StateFile), "provider-events-v2"))
++	}
+ 	h := server.NewHandler(server.Config{
++		Receipts: receipts,
+ 		Pool:         p,
+ 		Upstream:     up,
+ 		APIKey:       cfg.APIKey,
+@@ -278,7 +283,9 @@ func main() {
+ 		// （长流式生成合法时长可达数分钟，全局 WriteTimeout 会误杀在途 SSE）。
+ 		IdleTimeout: 120 * time.Second,
+ 	}
++	shutdownDone := make(chan struct{})
+ 	go func() {
++		defer close(shutdownDone)
+ 		<-ctx.Done()
+ 		p.Flush() // 信号触发：先落盘再做优雅停机
+ 		// Flush 已把最后一笔状态快照提交给 Redis（fire-and-forget）；store.Close
+@@ -289,7 +296,9 @@ func main() {
+ 		}
+ 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+ 		defer cancel()
+-		_ = srv.Shutdown(shutdownCtx)
++		if err := srv.Shutdown(shutdownCtx); err != nil {
++			log.Printf("WARN: [server] HTTP shutdown incomplete")
++		}
+ 	}()
+ 
+ 	if cfg.Global.Enabled {
+@@ -302,5 +311,14 @@ func main() {
+ 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+ 		log.Fatalf("http: %v", err)
+ 	}
++	// ListenAndServe returns as soon as the listener closes. Let pending
++	// handlers finish before closing the local receipt queue.
++	stop()
++	<-shutdownDone
++	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancelDrain()
++	if !receipts.Drain(drainCtx) {
++		log.Printf("WARN: [server] provider receipt drain timed out")
++	}
+ 	log.Printf("bye")
+ }
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 75d8fdb..63cdd3a 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -25,6 +25,7 @@ import (
+ 
+ // Config handler 依赖。
+ type Config struct {
++	Receipts *upstream.ReceiptWriter // nil disables Manager attempt receipts.
+ 	Pool      *pool.Pool
+ 	Upstream  *upstream.Client
+ 	APIKey    string // 空 = 不鉴权
+@@ -681,6 +682,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		chatMeta.ConversationRequestID = session.TurnRequestID("")
+ 	}
+ 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
++	receipts := h.cfg.Receipts.Request(r.Header, bareModel)
+ 
+ 	for i := 0; i < h.cfg.MaxRotate; i++ {
+ 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+@@ -754,6 +756,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		// 传 r.Context()：客户端断连/请求取消立即中断在途上游调用并释放租约，
+ 		// 不再让"幽灵请求"占满账号在途名额直到 IdleTimeout。
++		chatMeta.Receipts = receipts.ForRotation(i + 1)
+ 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+ 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
+ 		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
+diff --git a/internal/server/provider_receipts_test.go b/internal/server/provider_receipts_test.go
+new file mode 100644
+index 0000000..fc68841
+--- /dev/null
++++ b/internal/server/provider_receipts_test.go
+@@ -0,0 +1,118 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestProviderReceiptsMatchDispatch(t *testing.T) {
++	for _, mode := range []string{"success", "rotation", "transport", "no-manager", "bad-directory"} {
++		t.Run(mode, func(t *testing.T) {
++			root := t.TempDir()
++			dir := filepath.Join(root, "provider-events-v2")
++			if mode == "bad-directory" {
++				if err := os.WriteFile(dir, []byte("unchanged"), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			w := upstream.NewReceiptWriter(dir)
++			request, dispatch := strings.Repeat("1", 32), strings.Repeat("2", 32)
++			var deliveries []string
++			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
++				if r.Header.Get("X-Manager-Request-ID") != "" || r.Header.Get("X-Manager-Dispatch-ID") != "" {
++					t.Fatal("manager identifiers forwarded")
++				}
++				deliveries = append(deliveries, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer fixture-"))
++				if len(deliveries) == 1 && mode == "transport" {
++					return nil, errors.New("simulated write interruption")
++				}
++				status, ct, body := 200, "text/event-stream", sseOK
++				if len(deliveries) == 1 && mode == "rotation" {
++					status, ct, body = 402, "application/json", `{"code":1,"msg":"余额不足"}`
++				}
++				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{ct}}, Body: io.NopCloser(strings.NewReader(body))}, nil
++			})
++			client := &http.Client{Transport: rt}
++			up := &upstream.Client{HTTP: client, ChatHTTP: client, ChatBaseCN: "https://fake.example", BillingBaseCN: "https://fake.example"}
++			p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "fixture-a", ExpiresAt: 9999999999}, &auth.Auth{UID: "b", AccessToken: "fixture-b", ExpiresAt: 9999999999})
++			h := NewHandler(Config{Pool: p, Upstream: up, Receipts: w})
++			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"private-synthetic-text"}]}`))
++			req.Header.Set("X-Request-ID", "caller-only-correlation")
++			if mode != "no-manager" {
++				req.Header.Set("X-Manager-Request-ID", request)
++				req.Header.Set("X-Manager-Dispatch-ID", dispatch)
++			}
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, req)
++			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
++			defer cancel()
++			if !w.Drain(ctx) {
++				t.Fatal("drain timed out")
++			}
++			count := 1
++			if mode == "rotation" || mode == "transport" {
++				count = 2
++			}
++			if rec.Code != 200 || len(deliveries) != count {
++				t.Fatalf("HTTP %d sends %d want 200/%d", rec.Code, len(deliveries), count)
++			}
++			if mode == "bad-directory" {
++				if b, err := os.ReadFile(dir); err != nil || string(b) != "unchanged" {
++					t.Fatal("replaced file")
++				}
++				return
++			}
++			if mode == "no-manager" {
++				if _, err := os.Lstat(dir); !os.IsNotExist(err) {
++					t.Fatal("unexpected event")
++				}
++				return
++			}
++			files, err := os.ReadDir(dir)
++			if err != nil || len(files) != count*2 {
++				t.Fatalf("files=%d err=%v", len(files), err)
++			}
++			for index, uid := range deliveries {
++				end, status := "headers", 200
++				if index == 0 && mode == "rotation" {
++					status = 402
++				}
++				if index == 0 && mode == "transport" {
++					end, status = "transport_unknown", 0
++				}
++				for phase, code := range map[string]int{"sending": 0, end: status} {
++					file := fmt.Sprintf("%s-%02d-01-%s.json", dispatch, index+1, phase)
++					raw, err := os.ReadFile(filepath.Join(dir, file))
++					if err != nil {
++						t.Fatal(err)
++					}
++					var e map[string]any
++					if err := json.Unmarshal(raw, &e); err != nil {
++						t.Fatal(err)
++					}
++					for _, secret := range []string{"private-synthetic-text", "caller-only-correlation", "fixture-"} {
++						if strings.Contains(string(raw), secret) {
++							t.Fatal("unexpected payload in receipt")
++						}
++					}
++					if len(e) != 12 || e["request_id"] != request || e["dispatch_id"] != dispatch || e["account_uid"] != uid || e["model"] != "glm-5.2" || e["phase"] != phase || e["status"] != float64(code) || e["rotation"] != float64(index+1) || e["provider_attempt"] != float64(1) {
++						t.Fatal("receipt mismatch", file)
++					}
++				}
++			}
++		})
++	}
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index dd06d9f..0dae3b8 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1340,6 +1340,8 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 		// 切掉，让 MaxRotate 真正轮换得动（此前写请求阶段无任何超时，单次尝试
+ 		// 可挂满外层 120s，轮换名存实亡）。timer 与 Do 同生命周期：成功分支
+ 		// Stop() 解除（流式阶段零影响，仍由 IdleTimeout/外层 ctx 管）。
++		attempt := meta.Receipts.attempt(i+1, a, path)
++		attempt.emit("sending", 0)
+ 		attemptTimeout := c.attemptTimeout()
+ 		var watchdog *time.Timer
+ 		if attemptTimeout > 0 {
+@@ -1350,6 +1352,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 		if err != nil {
+ 			fired := watchdog != nil && !watchdog.Stop()
+ 			cancel()
++			attempt.emit("transport_unknown", 0)
+ 			// 看门狗触发且父 ctx 仍活 = 本次尝试超时（区别于客户端/网关取消），
+ 			// 单独记 WARN 供运维区分「上游晾着不回」与「外层先撤」。
+ 			if fired && ctx.Err() == nil {
+@@ -1366,7 +1369,9 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 		}
+ 		// 响应头已到，看门狗完成使命。Stop()==false = 定时器与响应头同刻竞态触发：
+ 		// body 可能已被 cancel 波及，确定性判失败轮换，不交出可疑流。
+-		if watchdog != nil && !watchdog.Stop() {
++		raced := watchdog != nil && !watchdog.Stop()
++		attempt.emit("headers", resp.StatusCode)
++		if raced {
+ 			resp.Body.Close()
+ 			cancel()
+ 			log.Printf("WARN: [upstream] chat_stream acct=%s: attempt watchdog raced headers after %s (rotating)",
+diff --git a/internal/upstream/headers.go b/internal/upstream/headers.go
+index 1fee48b..b52f2ca 100644
+--- a/internal/upstream/headers.go
++++ b/internal/upstream/headers.go
+@@ -207,6 +207,7 @@ func (c *Client) injectGlobalChatHeaders(req *http.Request, a *auth.Auth) {
+ // 复用同值；TraceID 透传入站值（空 = 回落 conversationRequestID）。
+ // messageID（消息级，每条独立）由 ChatHeaders 内部生成，无需外部可见。
+ type ChatMeta struct {
++	Receipts *ProviderReceipts // local observation only, never sent to the provider
+ 	ConversationID        string // X-Conversation-ID：body 提取的入站值，空则不发（透传优先，不伪造）
+ 	ConversationRequestID string // X-Conversation-Request-ID / X-Root-Request-ID：聚合主键，必发
+ 	TraceID               string // X-Trace-ID：入站透传值，空则回落 conversationRequestID
+diff --git a/internal/upstream/provider_receipts.go b/internal/upstream/provider_receipts.go
+new file mode 100644
+index 0000000..f3efe13
+--- /dev/null
++++ b/internal/upstream/provider_receipts.go
+@@ -0,0 +1,242 @@
++package upstream
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"log"
++	"net/http"
++	"os"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++	"unicode/utf8"
++
++	"workbuddy2api/internal/auth"
++)
++
++// ReceiptWriter serializes immutable, bounded observations off the forwarding
++// path. A receipt can be lost on abrupt exit. Missing evidence stays unknown.
++type ReceiptWriter struct {
++	mu      sync.Mutex
++	closed  bool
++	queue   chan receiptEvent
++	done    chan struct{}
++	dropped atomic.Uint64
++	failed  atomic.Uint64
++	written atomic.Uint64
++}
++
++func NewReceiptWriter(dir string) *ReceiptWriter {
++	if dir == "" {
++		return nil
++	}
++	return startReceiptWriter(512, receiptPublisher(dir, receiptSpaceAvailable))
++}
++
++// The single background worker probes the event volume on each publication.
++// Failed or suppressed observations are counted and never replayed as traffic.
++func receiptPublisher(dir string, available func(string) bool) func(receiptEvent) error {
++	return func(e receiptEvent) error {
++		return e.publishChecked(dir, available)
++	}
++}
++
++// Keep the Manager's 5 GiB warning margin and a reserve of free inodes. Some
++// filesystems have no fixed inode pool and report both inode values as zero.
++func receiptCapacityOK(blocks, blockSize, files, freeFiles uint64) bool {
++	const reserve = 5 << 30
++	return blockSize > 0 && blocks > reserve/blockSize &&
++		((files == 0 && freeFiles == 0) || freeFiles > 65536)
++}
++
++func startReceiptWriter(capacity int, publish func(receiptEvent) error) *ReceiptWriter {
++	w := &ReceiptWriter{queue: make(chan receiptEvent, capacity), done: make(chan struct{})}
++	go func() {
++		defer close(w.done)
++		ticker := time.NewTicker(time.Minute)
++		defer ticker.Stop()
++		var failures, drops uint64
++		report := func() {
++			f, d := w.failed.Load(), w.dropped.Load()
++			if f != failures || d != drops {
++				log.Printf("WARN: provider receipts written=%d failed=%d dropped=%d", w.written.Load(), f, d)
++				failures, drops = f, d
++			}
++		}
++		defer report()
++		for {
++			select {
++			case e, ok := <-w.queue:
++				if !ok {
++					return
++				}
++				if publish(e) != nil {
++					w.failed.Add(1)
++				} else {
++					w.written.Add(1)
++				}
++			case <-ticker.C:
++				report()
++			}
++		}
++	}()
++	return w
++}
++
++// Drain closes admission and waits only as long as the server shutdown allows.
++func (w *ReceiptWriter) Drain(ctx context.Context) bool {
++	if w == nil {
++		return true
++	}
++	w.mu.Lock()
++	if !w.closed {
++		w.closed = true
++		close(w.queue)
++	}
++	w.mu.Unlock()
++	select {
++	case <-w.done:
++		return true
++	case <-ctx.Done():
++		return false
++	}
++}
++
++var managerReceiptID = regexp.MustCompile("^[0-9a-f]{32}$")
++
++// ProviderReceipts is local state, never added to outgoing HTTP headers.
++type ProviderReceipts struct {
++	writer                   *ReceiptWriter
++	request, dispatch, model string
++	rotation                 int
++}
++
++func receiptLabel(s string) bool {
++	return len(s) <= 512 && utf8.ValidString(s) && utf8.RuneCountInString(s) <= 128 && strings.IndexFunc(s, func(r rune) bool { return r < 32 }) < 0
++}
++
++func (w *ReceiptWriter) Request(h http.Header, model string) *ProviderReceipts {
++	if w == nil {
++		return nil
++	}
++	rq, ds := h.Values("X-Manager-Request-ID"), h.Values("X-Manager-Dispatch-ID")
++	if len(rq) != 1 || len(ds) != 1 || !managerReceiptID.MatchString(rq[0]) || !managerReceiptID.MatchString(ds[0]) {
++		return nil
++	}
++	if !receiptLabel(model) {
++		model = ""
++	}
++	return &ProviderReceipts{writer: w, request: rq[0], dispatch: ds[0], model: strings.Clone(model)}
++}
++
++func (r *ProviderReceipts) ForRotation(n int) *ProviderReceipts {
++	if r == nil || n < 1 || n > 64 {
++		return nil
++	}
++	copy := *r
++	copy.rotation = n
++	return &copy
++}
++
++type receiptEvent struct {
++	Event     string `json:"event"`
++	Request   string `json:"request_id"`
++	Dispatch  string `json:"dispatch_id"`
++	Rotation  int    `json:"rotation"`
++	Attempt   int    `json:"provider_attempt"`
++	Phase     string `json:"phase"`
++	Timestamp int64  `json:"ts"`
++	Account   string `json:"account_uid"`
++	Model     string `json:"model"`
++	Realm     string `json:"realm"`
++	Path      string `json:"path"`
++	Status    int    `json:"status"`
++}
++
++type providerAttempt struct {
++	writer *ReceiptWriter
++	event  receiptEvent
++}
++
++func (r *ProviderReceipts) attempt(n int, a *auth.Auth, path string) *providerAttempt {
++	if r == nil || r.rotation < 1 || n < 1 || n > 64 || a == nil || a.UID == "" || !receiptLabel(a.UID) || (path != chatCompletionsPath && path != chatConsolePath) {
++		return nil
++	}
++	return &providerAttempt{r.writer, receiptEvent{Event: "workbuddy_provider_attempt_v2", Request: r.request, Dispatch: r.dispatch, Rotation: r.rotation, Attempt: n, Account: a.UID, Model: r.model, Realm: a.Realm(), Path: path}}
++}
++
++func (a *providerAttempt) emit(phase string, status int) {
++	if a == nil {
++		return
++	}
++	w := a.writer
++	e := a.event
++	e.Timestamp, e.Phase, e.Status = time.Now().Unix(), phase, status
++	if !((phase == "headers" && status >= 100 && status <= 599) || ((phase == "sending" || phase == "transport_unknown") && status == 0)) {
++		w.dropped.Add(1)
++		return
++	}
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if !w.closed {
++		select {
++		case w.queue <- e:
++			return
++		default:
++		}
++	}
++	w.dropped.Add(1)
++}
++
++// Only publish complete files. Hard-link creation refuses to replace a pending
++// event. The collector accepts one or two links while the temp name is removed.
++func (e receiptEvent) publish(dir string) error {
++	return e.publishChecked(dir, receiptSpaceAvailable)
++}
++
++func (e receiptEvent) publishChecked(dir string, available func(string) bool) error {
++	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
++		return err
++	}
++	info, err := os.Lstat(dir)
++	if err != nil {
++		return err
++	}
++	if !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
++		return os.ErrPermission
++	}
++	// Check the directory itself. It can be a distinct mount from its parent.
++	if !available(dir) {
++		return os.ErrPermission
++	}
++	data, err := json.Marshal(e)
++	if err != nil {
++		return err
++	}
++	if len(data) > 8192 {
++		return os.ErrInvalid
++	}
++	f, err := os.CreateTemp(dir, ".pending-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	_, err = f.Write(data)
++	if err == nil {
++		err = f.Sync()
++	}
++	closeErr := f.Close()
++	if err != nil {
++		return err
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	name := fmt.Sprintf("%s-%02d-%02d-%s.json", e.Dispatch, e.Rotation, e.Attempt, e.Phase)
++	return os.Link(f.Name(), filepath.Join(dir, name))
++}
+diff --git a/internal/upstream/provider_receipts_test.go b/internal/upstream/provider_receipts_test.go
+new file mode 100644
+index 0000000..e673480
+--- /dev/null
++++ b/internal/upstream/provider_receipts_test.go
+@@ -0,0 +1,60 @@
++package upstream
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func receiptTestHeaders() http.Header {
++	h := make(http.Header)
++	h.Set("X-Manager-Request-ID", strings.Repeat("a", 32))
++	h.Set("X-Manager-Dispatch-ID", strings.Repeat("b", 32))
++	h.Set("X-Request-ID", "untrusted-client-correlation")
++	return h
++}
++
++func TestReceiptQueuePressureAndDrain(t *testing.T) {
++	started, release := make(chan struct{}), make(chan struct{})
++	var once sync.Once
++	defer once.Do(func() { close(release) })
++	w := startReceiptWriter(1, func(e receiptEvent) error {
++		if e.Phase == "sending" {
++			close(started)
++			<-release
++			return nil
++		}
++		return errors.New("simulated disk failure")
++	})
++	attempt := w.Request(receiptTestHeaders(), "synthetic").ForRotation(1).attempt(1, &auth.Auth{UID: "synthetic"}, chatCompletionsPath)
++	attempt.emit("sending", 0)
++	select {
++	case <-started:
++	case <-time.After(2 * time.Second):
++		t.Fatal("publisher not entered")
++	}
++	// There is no disk progress until this thread releases the publisher.
++	attempt.emit("headers", 200)
++	attempt.emit("transport_unknown", 0)
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
++	defer cancel()
++	if w.Drain(ctx) {
++		t.Fatal("blocked writer reported drained")
++	}
++	attempt.emit("headers", 200)
++	once.Do(func() { close(release) })
++	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel2()
++	if !w.Drain(ctx2) || !w.Drain(ctx2) {
++		t.Fatal("drain failed")
++	}
++	if w.written.Load() != 1 || w.failed.Load() != 1 || w.dropped.Load() != 2 {
++		t.Fatalf("written %d failed %d dropped %d", w.written.Load(), w.failed.Load(), w.dropped.Load())
++	}
++}
+diff --git a/internal/upstream/receipt_bench_test.go b/internal/upstream/receipt_bench_test.go
+new file mode 100644
+index 0000000..bfdd327
+--- /dev/null
++++ b/internal/upstream/receipt_bench_test.go
+@@ -0,0 +1,27 @@
++package upstream
++
++import (
++	"testing"
++	"workbuddy2api/internal/auth"
++)
++
++// Measure one request with both events admitted. Exclude disk I/O and avoid
++// timing the queue-full branch by consuming the pair on the same goroutine.
++func BenchmarkReceiptEnqueuePair(b *testing.B) {
++	w := &ReceiptWriter{queue: make(chan receiptEvent, 2)}
++	h := receiptTestHeaders()
++	acct := &auth.Auth{UID: "synthetic"}
++	b.ReportAllocs()
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		a := w.Request(h, "synthetic").ForRotation(1).attempt(1, acct, chatCompletionsPath)
++		a.emit("sending", 0)
++		a.emit("headers", 200)
++		<-w.queue
++		<-w.queue
++	}
++	b.StopTimer()
++	if w.dropped.Load() != 0 {
++		b.Fatal("unexpected loss")
++	}
++}
+diff --git a/internal/upstream/receipt_space_linux.go b/internal/upstream/receipt_space_linux.go
+new file mode 100644
+index 0000000..6021705
+--- /dev/null
++++ b/internal/upstream/receipt_space_linux.go
+@@ -0,0 +1,11 @@
++package upstream
++
++import "syscall"
++
++func receiptSpaceAvailable(path string) bool {
++	var s syscall.Statfs_t
++	if syscall.Statfs(path, &s) != nil || s.Bsize <= 0 {
++		return false
++	}
++	return receiptCapacityOK(s.Bavail, uint64(s.Bsize), s.Files, s.Ffree)
++}
+diff --git a/internal/upstream/receipt_space_other.go b/internal/upstream/receipt_space_other.go
+new file mode 100644
+index 0000000..f814da7
+--- /dev/null
++++ b/internal/upstream/receipt_space_other.go
+@@ -0,0 +1,6 @@
++//go:build !linux
++
++package upstream
++
++// Statfs and its inode accounting are specific to the Linux deployment.
++func receiptSpaceAvailable(_ string) bool { return true }
+diff --git a/internal/upstream/receipt_verification_test.go b/internal/upstream/receipt_verification_test.go
+new file mode 100644
+index 0000000..e25f275
+--- /dev/null
++++ b/internal/upstream/receipt_verification_test.go
+@@ -0,0 +1,167 @@
++package upstream
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++	"testing"
++	"time"
++	"workbuddy2api/internal/auth"
++)
++
++func TestReceiptTwoProviderCallsInOneRotation(t *testing.T) {
++	var got []receiptEvent
++	w := startReceiptWriter(16, func(e receiptEvent) error { got = append(got, e); return nil })
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == chatCompletionsPath {
++			w.WriteHeader(http.StatusBadRequest)
++			_, _ = w.Write([]byte(channelBody))
++			return
++		}
++		if r.URL.Path != chatConsolePath {
++			t.Errorf("unexpected path")
++			w.WriteHeader(404)
++			return
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = w.Write([]byte("data: [DONE]\n\n"))
++	}))
++	defer srv.Close()
++	c := New()
++	c.ChatBaseCN = srv.URL
++	meta := ChatMeta{Receipts: w.Request(receiptTestHeaders(), "synthetic").ForRotation(3)}
++	rc, status, _, err := c.ChatStream(&auth.Auth{UID: "account", ExpiresAt: 9999999999}, []byte("{\"model\":\"synthetic\"}"), "", meta)
++	if rc != nil {
++		rc.Close()
++	}
++	if err != nil || status != 200 {
++		t.Fatalf("test transport returned %d (%v)", status, err)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	if !w.Drain(ctx) || len(got) != 4 {
++		t.Fatal("expected four receipts")
++	}
++	for i, e := range got {
++		if e.Rotation != 3 || e.Attempt != 1+i/2 || e.Phase != []string{"sending", "headers"}[i%2] || e.Status != []int{0, 400, 0, 200}[i] || e.Path != []string{chatCompletionsPath, chatConsolePath}[i/2] || e.Account != "account" {
++			t.Fatalf("incorrect event %d", i)
++		}
++	}
++}
++
++func TestReceiptPublishNoOverwrite(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "provider-events-v2")
++	w := NewReceiptWriter(dir)
++	a := w.Request(receiptTestHeaders(), "synthetic").ForRotation(1).attempt(1, &auth.Auth{UID: "a"}, chatCompletionsPath)
++	a.emit("headers", 200)
++	a.emit("headers", 502)
++	if !w.Drain(context.Background()) || w.written.Load() != 1 || w.failed.Load() != 1 {
++		t.Fatal("unexpected publish counts")
++	}
++	entries, err := os.ReadDir(dir)
++	if err != nil || len(entries) != 1 {
++		t.Fatal("partial publication")
++	}
++	data, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
++	if err != nil || !strings.Contains(string(data), "\"status\":200") {
++		t.Fatal("receipt replaced")
++	}
++}
++
++func TestReceiptSpaceLimits(t *testing.T) {
++	const blocks = (5 << 30) / 4096
++	for _, tc := range []struct {
++		name                     string
++		avail, size, total, free uint64
++		want                     bool
++	}{
++		{"zero-block-size", blocks + 1, 0, 80000, 70000, false},
++		{"below-reserve", blocks - 1, 4096, 80000, 70000, false},
++		{"reserve", blocks, 4096, 80000, 70000, false},
++		{"inode-reserve", blocks + 1, 4096, 80000, 65536, false},
++		{"no-free-inodes", blocks + 1, 4096, 80000, 0, false},
++		{"no-fixed-inodes", blocks + 1, 4096, 0, 0, true},
++		{"enough", blocks + 1, 4096, 80000, 65537, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := receiptCapacityOK(tc.avail, tc.size, tc.total, tc.free); got != tc.want {
++				t.Fatalf("capacity=%t, want %t", got, tc.want)
++			}
++		})
++	}
++}
++
++func TestReceiptSpaceRecovery(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "provider-events-v2")
++	probes := 0
++	publish := receiptPublisher(dir, func(path string) bool {
++		if path != dir {
++			t.Errorf("probe path %q, want receipt volume", path)
++		}
++		probes++
++		return probes == 1 || probes == 4
++	})
++	w := startReceiptWriter(8, publish)
++	a := w.Request(receiptTestHeaders(), "synthetic").ForRotation(1)
++	account := &auth.Auth{UID: "synthetic"}
++	for i := 1; i <= 4; i++ {
++		a.attempt(i, account, chatCompletionsPath).emit("headers", 200)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	if !w.Drain(ctx) {
++		t.Fatal("drain timed out")
++	}
++	if probes != 4 || w.failed.Load() != 2 || w.written.Load() != 2 || w.dropped.Load() != 0 {
++		t.Fatal("unexpected receipt counters")
++	}
++	files, err := os.ReadDir(dir)
++	if err != nil || len(files) != 2 {
++		t.Fatalf("unexpected directory entries %d error %v", len(files), err)
++	}
++	for i, n := range []int{1, 4} {
++		name := fmt.Sprintf("%s-01-%02d-headers.json", strings.Repeat("b", 32), n)
++		if files[i].Name() != name {
++			t.Fatal("existing receipt lost or suppressed receipt replayed")
++		}
++	}
++}
++
++func TestReceiptTimedBatch(t *testing.T) {
++	if os.Getenv("WB_SYNTHETIC_TIMING") != "1" {
++		return
++	}
++	const n = 200
++	dir := filepath.Join(t.TempDir(), "provider-events-v2")
++	var syncNS, enqueueNS []int64
++	w := startReceiptWriter(512, func(e receiptEvent) error {
++		start := time.Now()
++		err := e.publish(dir)
++		syncNS = append(syncNS, time.Since(start).Nanoseconds())
++		return err
++	})
++	headers := receiptTestHeaders()
++	acct := &auth.Auth{UID: "synthetic"}
++	for i := 0; i < n; i++ {
++		headers.Set("X-Manager-Dispatch-ID", fmt.Sprintf("%032x", i+1))
++		start := time.Now()
++		a := w.Request(headers, "synthetic").ForRotation(1).attempt(1, acct, chatCompletionsPath)
++		a.emit("sending", 0)
++		a.emit("headers", 200)
++		enqueueNS = append(enqueueNS, time.Since(start).Nanoseconds())
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	if !w.Drain(ctx) || w.written.Load() != 2*n || w.dropped.Load() != 0 || w.failed.Load() != 0 {
++		t.Fatal("incomplete measurements")
++	}
++	for label, v := range map[string][]int64{"request_enqueue_ns": enqueueNS, "event_publish_ns": syncNS} {
++		sort.Slice(v, func(i, j int) bool { return v[i] < v[j] })
++		t.Logf("%s n=%d p50=%d p95=%d max=%d", label, len(v), v[len(v)/2-1], v[len(v)*95/100-1], v[len(v)-1])
++	}
++}
