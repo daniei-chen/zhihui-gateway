@@ -176,7 +176,11 @@ def collect(limit=1000):
 
 
 def _request_coverage(now):
-    """Sample completed WorkBuddy requests once, regardless of retries or rotations."""
+    """Match a successful response to each completed request, once across retries.
+
+    A send, a transport error, or a failed attempt alone cannot account for a
+    completed request. Response headers do not prove stream completion or cost.
+    """
     from . import db
     row = db.query_one('''
         WITH recent AS (
@@ -191,7 +195,8 @@ def _request_coverage(now):
         SELECT COUNT(*) AS sampled, COUNT(*) FILTER (WHERE EXISTS (
             SELECT 1 FROM provider_dispatches_v2 d JOIN provider_attempt_events_v2 e
               ON e.request_id=d.request_id AND e.dispatch_id=d.dispatch_id
-            WHERE d.request_id=r.request_id
+            WHERE d.request_id=r.request_id AND e.phase='headers'
+              AND e.status BETWEEN 200 AND 299
         )) AS matched
         FROM recent r
     ''', (now - COVERAGE_WINDOW_SECONDS, now - COVERAGE_GRACE_SECONDS, COVERAGE_LIMIT))
