@@ -1,0 +1,162 @@
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index 1c81a6d..12c1939 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -301,6 +301,9 @@ func (p *Pool) saveLocked() {
+ // 恢复成功的日志由 saveLocked 在成功路径统一打。与 redisstore 三处异步写的
+ // "失败仅打日志、不向上抛"范式对齐，但落盘失败对运维是盲区，故多一层节流（notification）。
+ func (p *Pool) notePersistFail(err error) {
++	// Both flush paths consume the dirty flag before writing. Keep the latest
++	// in-memory state eligible for the next tick, Flush, or Close on failure.
++	p.dirty.Store(true)
+ 	if p.persistFails == 0 {
+ 		log.Printf("WARN: [pool] state.json 落盘失败（首次详报）: path=%s err=%v %s",
+ 			p.stateFp, err, persistFailDiag(p.stateFp))
+diff --git a/internal/pool/persist_periodic_test.go b/internal/pool/persist_periodic_test.go
+new file mode 100644
+index 0000000..2cedbb9
+--- /dev/null
++++ b/internal/pool/persist_periodic_test.go
+@@ -0,0 +1,73 @@
++package pool
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// Keep the previous snapshot intact while the periodic writer is blocked,
++// then recover without any new mutation or explicit Flush.
++func TestPeriodicRecoveryAfterWriteFailures(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	p := New("")
++	p.stateFp = path
++	p.Add(&auth.Auth{UID: "seed"})
++	p.dirty.Store(true)
++	p.Flush()
++	original, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Mkdir(path+".tmp", 0700); err != nil {
++		t.Fatal(err)
++	}
++	p.Add(&auth.Auth{UID: "pending"})
++	p.dirty.Store(true)
++	old := flushInterval
++	flushInterval = 20 * time.Millisecond
++	p.startFlusher()
++	flushInterval = old
++	defer p.Close()
++	wait := func(label string, ready func() bool) {
++		t.Helper()
++		deadline := time.Now().Add(3 * time.Second)
++		for {
++			p.mu.Lock()
++			ok := ready()
++			p.mu.Unlock()
++			if ok {
++				return
++			}
++			if time.Now().After(deadline) {
++				t.Fatalf("timeout waiting for %s", label)
++			}
++			time.Sleep(5 * time.Millisecond)
++		}
++	}
++	wait("repeated failures", func() bool { return p.persistFails >= 2 && p.dirty.Load() })
++	if raw, err := os.ReadFile(path); err != nil || string(raw) != string(original) {
++		t.Fatal("previous snapshot changed during failed writes")
++	}
++	if err := os.Remove(path + ".tmp"); err != nil {
++		t.Fatal(err)
++	}
++	wait("recovery", func() bool { return p.persistFails == 0 && !p.dirty.Load() })
++	data, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var saved stateFile
++	if err := json.Unmarshal(data, &saved); err != nil {
++		t.Fatal(err)
++	}
++	for _, uid := range []string{"seed", "pending"} {
++		if _, ok := saved.Accounts[uid]; !ok {
++			t.Fatal("missing account in recovered snapshot")
++		}
++	}
++}
+diff --git a/internal/pool/persist_retry_test.go b/internal/pool/persist_retry_test.go
+new file mode 100644
+index 0000000..f3a9924
+--- /dev/null
++++ b/internal/pool/persist_retry_test.go
+@@ -0,0 +1,63 @@
++package pool
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"workbuddy2api/internal/auth"
++)
++
++func TestRetryAfterTemporaryWriteFailure(t *testing.T) {
++	for _, method := range []string{"flush", "close"} {
++		t.Run(method, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "state.json")
++			p := New("") // deterministic: no background flush
++			p.stateFp = path
++			p.Add(&auth.Auth{UID: "seed"})
++			p.dirty.Store(true)
++			p.Flush()
++			check := func(want int) {
++				t.Helper()
++				raw, err := os.ReadFile(path)
++				if err != nil {
++					t.Fatal(err)
++				}
++				var state stateFile
++				if err := json.Unmarshal(raw, &state); err != nil {
++					t.Fatal(err)
++				}
++				if _, ok := state.Accounts["seed"]; !ok {
++					t.Fatal("previous state lost")
++				}
++				if len(state.Accounts) != want {
++					t.Fatalf("persisted entries=%d, want %d, dirty=%t, write failures=%d", len(state.Accounts), want, p.dirty.Load(), p.persistFails)
++				}
++			}
++			check(1)
++			if err := os.Mkdir(path+".tmp", 0700); err != nil {
++				t.Fatal(err)
++			}
++			p.Add(&auth.Auth{UID: "pending"})
++			p.dirty.Store(true)
++			p.Flush()
++			if p.persistFails != 1 {
++				t.Fatal("expected a real temporary write failure")
++			}
++			check(1)
++			if err := os.Remove(path + ".tmp"); err != nil {
++				t.Fatal(err)
++			}
++			if method == "flush" {
++				p.Flush()
++			} else {
++				p.Close()
++			}
++			check(2)
++			if p.dirty.Load() || p.persistFails != 0 {
++				t.Fatal("expected clean snapshot after recovery")
++			}
++			p.Close()
++		})
++	}
++}
