@@ -114,6 +114,32 @@ class ProviderCoverageTests(unittest.TestCase):
         self.dispatch.assert_called_once()
         self.assertEqual(self.dispatch.call_args.args[:2], ('provider_evidence_missing', True))
 
+    def test_only_success_headers_for_the_same_dispatch_can_recover_coverage(self):
+        from server import operational
+        name = 'provider_evidence_missing'
+        for i in range(5):
+            self.request(i)
+        self.poll()
+        for i in range(5):
+            for phase, status, attempt in [('sending', 0, 1), ('transport_unknown', 0, 1),
+                                           ('headers', 503, 2), ('headers', 302, 3),
+                                           ('headers', 199, 4)]:
+                self.assertTrue(providerevents.record(self.event(
+                    i, phase=phase, status=status, provider_attempt=attempt)))
+            self.assertTrue(providerevents.record(self.event(i, dispatch_id=f'other-{i}')))
+        self.poll()
+        self.assertIn(name, operational.alerts)
+        self.assertEqual(providerevents.health()['coverage']['matched'], 0)
+        for i in range(5):
+            event = self.event(i, rotation=2, status=299 if i == 4 else 200)
+            self.assertTrue(providerevents.record(event))
+            self.assertTrue(providerevents.record(event))
+            self.poll()
+            self.assertEqual(providerevents.health()['coverage']['matched'], i + 1)
+            self.assertEqual(name in operational.alerts, i < 4)
+        self.assertEqual([call.args[:2] for call in self.dispatch.call_args_list],
+                         [(name, True), (name, False)])
+
     def test_limit_applies_to_latest_dispatched_requests_only(self):
         for i in range(129):
             self.request(i)

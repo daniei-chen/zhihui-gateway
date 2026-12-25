@@ -226,7 +226,7 @@ def _collect_once() -> int:
     if health['collector_ok'] and coverage and coverage['state'] in ('missing', 'partial', 'covered'):
         operational.transition(
             'provider_evidence_missing', not health['ok'],
-            'WorkBuddy 执行事件匹配 %d/%d，采样已完成且超过 %d 秒的调度请求'
+            'WorkBuddy 上游 2xx 响应头匹配 %d/%d，采样已完成且超过 %d 秒的调度请求'
             % (coverage['matched'], coverage['sampled'], coverage['grace_seconds']))
     lines, mtime = wb2api.read_container_logs(_TAIL, timestamps=True, with_mtime=True)
     if not lines:
