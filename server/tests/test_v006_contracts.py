@@ -215,6 +215,140 @@ class StatusDisplay(unittest.TestCase):
 
 
 class OwnedHeartbeat(unittest.IsolatedAsyncioTestCase):
+    async def test_loopback_preserves_split_utf8_and_done_between_heartbeats(self):
+        import httpx
+        from deploy.verify_rolling_streams import _http_server
+        from server.observability import ManagedStreamingResponse
+
+        first = 'data: 中文\r\n\r\n'.encode()
+        done = b'data: [DONE]\n\n'
+        comment = b': keepalive\n\n'
+        initial_heartbeat = asyncio.Event()
+        between_events = asyncio.Event()
+        closed = []
+
+        async def upstream():
+            try:
+                await initial_heartbeat.wait()
+                yield first[:7]  # The first byte of a three-byte UTF-8 character.
+                await asyncio.sleep(.06)
+                yield first[7:]
+                await between_events.wait()
+                yield done[:9]
+                await asyncio.sleep(.06)
+                yield done[9:]
+            finally:
+                closed.append('upstream')
+
+        async def app(scope, receive, send):
+            response = ManagedStreamingResponse(upstream(), media_type='text/event-stream')
+            await response(scope, receive, send)
+
+        self.enterContext(mock.patch.object(sseheartbeat, 'interval_seconds', return_value=.01))
+        url = await self.enterAsyncContext(_http_server(app))
+        client = await self.enterAsyncContext(httpx.AsyncClient(trust_env=False, timeout=5))
+        wire = bytearray()
+        async with asyncio.timeout(10), client.stream('GET', url) as response:
+            self.assertEqual(response.status_code, 200)
+            async for chunk in response.aiter_raw():
+                wire.extend(chunk)
+                if wire.startswith(comment):
+                    initial_heartbeat.set()
+                if b'\r\n\r\n' + comment in wire:
+                    between_events.set()
+        self.assertTrue(initial_heartbeat.is_set())
+        self.assertTrue(between_events.is_set())
+        self.assertIn(first + comment, wire)
+        self.assertIn(done, wire)
+        self.assertEqual(wire.replace(comment, b''), first + done)
+        self.assertEqual(closed, ['upstream'])
+
+    async def _with_idle_gaps(self, parts):
+        # Expire one timer after each chunk, including before EOF. Untimed
+        # waits and repeated waits for the same read run the real task.
+        real_wait = asyncio.wait
+        idle = False
+
+        async def upstream():
+            nonlocal idle
+            for part in parts:
+                idle = True
+                yield part
+
+        async def wait(tasks, *, timeout=None):
+            nonlocal idle
+            if idle and timeout is not None:
+                idle = False
+                return set(), tasks
+            return await real_wait(tasks)
+
+        with mock.patch.object(sseheartbeat.asyncio, 'wait', wait):
+            return [part async for part in sseheartbeat.comments(upstream(), interval=15)]
+
+    async def test_bytewise_utf8_event_fields_and_done_stay_intact(self):
+        first = 'event: delta\ndata: {"text":"你好🌙"}\n\n'.encode()
+        done = b'data: [DONE]\n\n'
+        comment = b': keepalive\n\n'
+        stream = first + done
+        parts = [bytes([byte]) for byte in stream]
+        chunks = await self._with_idle_gaps(parts)
+        self.assertEqual(b''.join(chunks), first + comment + done + comment)
+
+    async def test_split_crlf_and_empty_chunks_preserve_event_boundaries(self):
+        comment = b': keepalive\n\n'
+        for ending in (b'\r\n\r\n', b'\n\r\n', b'\r\r\n', b'\r\n\n'):
+            with self.subTest(ending=ending):
+                parts = [b'event: delta\r', b'\n', b'', b'data: x']
+                for byte in ending:
+                    parts.extend((b'', bytes([byte])))
+                parts.extend((b'', b'data: [DO', b'', b'NE]\r', b'\n\r', b'\n'))
+                chunks = await self._with_idle_gaps(parts)
+                # The empty chunk after the first event leaves another safe gap.
+                self.assertEqual(b''.join(chunks), b'event: delta\r\ndata: x' + ending
+                                 + comment * 2 + b'data: [DONE]\r\n\r\n' + comment)
+                self.assertEqual([part for part in chunks if part != comment], parts)
+
+    async def test_mixed_chunks_pass_through_even_after_a_complete_event(self):
+        parts = [memoryview(b'data: one\n\nevent: delta\n'), 'data: 二\r', '\n\r\n']
+        chunks = await self._with_idle_gaps(parts)
+        self.assertEqual(chunks, [*parts, b': keepalive\n\n'])
+        for original, forwarded in zip(parts, chunks):
+            self.assertIs(forwarded, original)
+
+    async def test_cancel_mid_event_joins_read_then_closes_source_once(self):
+        started = asyncio.Event()
+        actions = []
+
+        class Source:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not actions:
+                    actions.append('partial')
+                    return b'data: [DO'
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0)
+                    actions.append('cancelled')
+                    raise
+
+            async def aclose(self):
+                actions.append('closed')
+
+        iterator = sseheartbeat.comments(Source(), interval=15)
+        async with asyncio.timeout(5):
+            self.assertEqual(await anext(iterator), b'data: [DO')
+            pending = asyncio.create_task(anext(iterator))
+            await started.wait()
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+            await iterator.aclose()
+        self.assertEqual(actions, ['partial', 'cancelled', 'closed'])
+
     async def test_blocked_read_has_heartbeats_and_data_remains_exact(self):
         close = asyncio.Event()
         first, done = asyncio.Event(), asyncio.Event()
