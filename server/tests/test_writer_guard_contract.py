@@ -1,6 +1,7 @@
 """The fixed host writer profile must actually expose the drain contract."""
 from pathlib import Path
 import hashlib
+import runpy
 import re
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -19,6 +20,106 @@ import migration  # noqa: E402
 import service_gate  # noqa: E402
 import systemd_adapter  # noqa: E402
 from launch_guard import writer_command, writer_environment  # noqa: E402
+
+
+class HelperDrainTests(unittest.TestCase):
+    def setUp(self):
+        self.host = host_adapter.Host.__new__(host_adapter.Host)
+        self.host._bound = mock.Mock()
+        self.host.owned = mock.Mock()
+        self.host._resume_ready = mock.Mock(return_value={'pid': 41})
+        self.host._retry_ready = mock.Mock(return_value={'pid': 41})
+        self.host.identity = mock.Mock()
+        self.host.identity.verify.return_value = {'pid': 42, 'start': 7}
+        self.host.http = mock.Mock()
+        self.host.systemd = mock.Mock()
+        self.running = {'MainPID': '42', 'ActiveState': 'active', 'SubState': 'running',
+                        'ControlGroup': '/system.slice/' + host_adapter.HELPER}
+        self.stopped = {'MainPID': '0', 'ActiveState': 'inactive'}
+        self.host.systemd.show.side_effect = lambda _: (
+            self.stopped if self.host.systemd.command.called else self.running)
+        self.route = self.enterContext(mock.patch.object(
+            host_adapter, '_read_route', return_value={'epoch': 9, 'target': 'old'}))
+        self.sleep = self.enterContext(mock.patch.object(host_adapter.time, 'sleep'))
+        self.busy = {'draining': True, 'total_in_flight': 1}
+        self.idle = {'draining': True, 'total_in_flight': 0}
+        self.live = {'draining': False, 'total_in_flight': 1}
+
+    def test_finishes_admitted_stream_before_stop(self):
+        self.host.http.drain.side_effect = [self.live, self.busy, self.busy, self.idle, self.idle]
+        self.sleep.side_effect = lambda _: self.host.systemd.command.assert_not_called()
+        self.host.stop_helper('record', 'candidate')
+        self.sleep.assert_called_once()
+        get = mock.call(port=7865)
+        self.assertEqual(self.host.http.drain.call_args_list,
+                         [get, mock.call('begin', port=7865), get, get, get])
+        self.host._retry_ready.assert_called_once_with('record', 'candidate', 'helper-stop',
+                                                       expected={'pid': 41})
+        self.host.identity.verify.assert_called_with(42, 'candidate', helper=True,
+                                                     expected={'pid': 42, 'start': 7})
+        self.host.systemd.command.assert_called_once_with(['stop', host_adapter.HELPER])
+
+    def test_resume_after_stop_is_idempotent(self):
+        self.host.systemd.show.side_effect = [self.stopped]
+        self.host.stop_helper('record', 'candidate')
+        self.host.http.drain.assert_not_called()
+        self.host.systemd.command.assert_not_called()
+
+    def test_timeout_never_forces_an_active_stream_to_stop(self):
+        self.host.http.drain.return_value = self.busy
+        with mock.patch.object(host_adapter.time, 'monotonic', side_effect=[0, 121]):
+            with self.assertRaisesRegex(host_adapter.Rejected, 'never force-stop'):
+                self.host.stop_helper('record', 'candidate')
+        self.host.systemd.command.assert_not_called()
+
+    def test_refuses_lost_drain_or_new_activity(self):
+        for snapshots in ([self.live, self.live], [self.busy, self.live],
+                          [self.idle, self.idle, self.busy], [self.idle, self.idle, self.live]):
+            with self.subTest(snapshots=snapshots):
+                self.host.http.drain.side_effect = snapshots
+                with self.assertRaises(host_adapter.Rejected):
+                    self.host.stop_helper('record', 'candidate')
+                self.host.systemd.command.assert_not_called()
+
+    def test_route_round_trip_during_drain_blocks_stop(self):
+        self.host.http.drain.return_value = self.idle
+        self.route.side_effect = [self.route.return_value] * 4 + [{'epoch': 11, 'target': 'old'}]
+        with self.assertRaisesRegex(host_adapter.Rejected, 'route changed'):
+            self.host.stop_helper('record', 'candidate')
+        self.host.systemd.command.assert_not_called()
+
+    def test_replaced_helper_blocks_stop(self):
+        self.host.http.drain.return_value = self.busy
+        self.host.identity.verify.side_effect = [{'pid': 42, 'start': 7},
+                                                  host_adapter.Rejected('writer PID generation mismatch')]
+        with self.assertRaisesRegex(host_adapter.Rejected, 'generation mismatch'):
+            self.host.stop_helper('record', 'candidate')
+        self.host.systemd.command.assert_not_called()
+
+    def test_unhealthy_primary_blocks_stop_even_after_zero_count(self):
+        self.host.http.drain.return_value = self.idle
+        self.host._retry_ready.side_effect = host_adapter.Rejected('primary unavailable')
+        with self.assertRaisesRegex(host_adapter.Rejected, 'primary unavailable'):
+            self.host.stop_helper('record', 'candidate')
+        self.host.systemd.command.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux maintenance adapter')
+    def test_drain_client_restricts_ports_and_checks_totals(self):
+        module = runpy.run_path(str(OPS.parent / 'container-maintenance' / 'maintenance.py'))
+        client = module['Host'].__new__(module['Host'])
+        client.http = mock.Mock(return_value=(200, b'{"draining":true,"total_in_flight":0,"in_flight":{}}'))
+        for port in (7867, 7863, 7865.0, '7865'):
+            with self.assertRaises(module['Failure']):
+                client.drain(port=port)
+        client.http.assert_not_called()
+        client.drain()
+        client.http.assert_called_once_with(7866, '/api/system/drain', 'GET', None, authenticated=True)
+        client.drain('begin', port=7865)
+        client.http.assert_called_with(7865, '/api/system/drain', 'POST', {'action': 'begin'},
+                                       authenticated=True)
+        client.http.return_value = (200, b'{"draining":true,"total_in_flight":0,"in_flight":{"read":1}}')
+        with self.assertRaises(module['Failure']):
+            client.drain(port=7865)
 
 
 class WriterGuardContractTests(unittest.TestCase):

@@ -495,10 +495,53 @@ class Host:
         self.retirement.retire(self.permit)
         self.retirement.verify(self.permit)
 
+    def _retiring_helper(self, candidate, route, expected=None):
+        self.owned()
+        if _read_route() != route:
+            raise Rejected('relay route changed during helper drain')
+        state = self.systemd.show(HELPER)
+        if (state['MainPID'] == '0' and state['ActiveState'] in ('inactive', 'failed')
+                and expected is None):
+            return None  # The stop completed before its journal update.
+        if (state['ActiveState'] != 'active' or state['SubState'] != 'running'
+                or state['ControlGroup'] != '/system.slice/' + HELPER):
+            raise Rejected('rolling helper is not running in its bound service')
+        identity = self.identity.verify(int(state['MainPID']), candidate, helper=True,
+                                        expected=expected)
+        self.http.listeners(identity, allow_helper=True, expected_port=7865)
+        return identity
+
     def stop_helper(self, record, candidate):
+        """Retire the temporary writer only after its admitted streams finish."""
         self._bound(record, candidate)
-        if _read_route()['target'] != 'old':
+        route = _read_route()
+        if route['target'] != 'old':
             raise Rejected('cannot stop helper before main route is active')
+        primary = self._resume_ready(record, candidate)
+        identity = self._retiring_helper(candidate, route)
+        if identity is None:
+            return
+        deadline = time.monotonic() + 120
+        if not self.http.drain(port=7865)['draining']:
+            self._retiring_helper(candidate, route, identity)
+            if not self.http.drain('begin', port=7865)['draining']:
+                raise Rejected('rolling helper did not enter drain')
+        while True:
+            self._retiring_helper(candidate, route, identity)
+            current = self.http.drain(port=7865)
+            if not current['draining']:
+                raise Rejected('rolling helper drain state was lost')
+            if current['total_in_flight'] == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise Rejected('rolling helper operations did not drain; never force-stop')
+            time.sleep(.25)
+        self._retry_ready(record, candidate, 'helper-stop', expected=primary)
+        self._retiring_helper(candidate, route, identity)
+        final = self.http.drain(port=7865)
+        if not final['draining'] or final['total_in_flight']:
+            raise Rejected('rolling helper is no longer drained')
+        self._retiring_helper(candidate, route, identity)
         self.systemd.command(['stop', HELPER])
         deadline = time.monotonic() + 90
         while True:

@@ -385,7 +385,7 @@ class Host:
             raw = json.dumps(body).encode(); headers['Content-Type'] = 'application/json'
         if authenticated:
             headers['Cookie'] = 'wb_session=' + self.cookie()
-            headers['Origin'] = 'http://127.0.0.1:7866'
+            headers['Origin'] = f'http://127.0.0.1:{port}'
         connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
         try:
             connection.request(method, path, body=raw, headers=headers)
@@ -396,8 +396,10 @@ class Host:
         finally:
             connection.close()
 
-    def drain(self, action=None):
-        code, raw = self.http(7866, '/api/system/drain', 'POST' if action else 'GET',
+    def drain(self, action=None, *, port=7866):
+        if type(port) is not int or port not in (7865, 7866):
+            raise Failure('invalid_manager_drain_port')
+        code, raw = self.http(port, '/api/system/drain', 'POST' if action else 'GET',
                               {'action': action} if action else None, authenticated=True)
         if code != 200:
             raise Failure('manager_drain_http_failed')
