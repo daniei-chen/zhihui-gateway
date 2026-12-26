@@ -42,9 +42,19 @@ class LegacyAdoptionTests(unittest.TestCase):
             record = journal.save(self.permit, record, phase)
         return journal, record
 
-    def legacy(self, phase='complete', *, first=False):
-        journal, record = self.publish(phase=phase, first=first)
-        journal.current_path.unlink()
+    def legacy(self, phase='complete', *, first=False, transaction='previous'):
+        # Pre-pointer hosts only wrote a transaction-local initialization witness
+        # and active journal. Do not simulate them by deleting a modern pointer.
+        journal = Journal(self.paths, self.authority, None if first else transaction)
+        journal.root.mkdir(mode=0o700, parents=True)
+        record = {'schema': 'zhihui.writer-migration', 'version': 2, 'transaction': transaction,
+                  'mode': 'fenced' if first else 'rolling', 'epoch': 2, 'phase': phase,
+                  'candidate': 'one', 'candidate_sha256': 'a' * 64,
+                  'predecessor': 'one', 'predecessor_sha256': 'a' * 64,
+                  'failure': None, 'compensation_confirmed': False}
+        journal._atomic(journal.root / 'initialized.json', canonical({
+            'schema': 'zhihui.migration-initialized', 'transaction': transaction}))
+        journal._atomic(journal.path, canonical(record))
         return journal, record
 
     def reject_preparation(self):
@@ -68,6 +78,40 @@ class LegacyAdoptionTests(unittest.TestCase):
         prepared = self.controller(self.new).prepare(self.permit, 'next', self.release.root)
         self.assertEqual(prepared['phase'], 'prepared')
         self.new.require_current(self.permit, prepared)
+
+    def test_missing_pointer_after_adoption_cannot_rebind_an_old_release(self):
+        old, record = self.legacy()
+        self.controller(old).adopt_complete(self.permit)
+        old.current_path.unlink()
+        self.host.reset_mock()
+        self.reject_adoption(old)
+        self.reject_preparation()
+        self.host.verify_complete.assert_not_called()
+        self.assertEqual(old.load(self.permit), record)
+
+    def test_losing_pointer_after_failed_successor_does_not_revive_previous_release(self):
+        old, _ = self.publish()
+        current, record = self.publish('failed-successor', 'prepared')
+        current.save(self.permit, record, 'failed', failure='effect-or-persistence-unconfirmed',
+                     compensation_confirmed=True)
+        old.current_path.unlink()
+        self.reject_adoption(old)
+        self.host.verify_complete.assert_not_called()
+
+    def test_adoption_crash_before_pointer_write_requires_inspection(self):
+        old, record = self.legacy()
+        write = old._atomic
+
+        def fail_pointer(path, raw, **kwargs):
+            if path == old.current_path:
+                raise OSError('publish interrupted')
+            return write(path, raw, **kwargs)
+
+        with mock.patch.object(old, '_atomic', side_effect=fail_pointer), self.assertRaises(OSError):
+            self.controller(old).adopt_complete(self.permit)
+        self.reject_adoption(old)
+        self.assertEqual(old.load(self.permit), record)
+        self.host.verify_complete.assert_called_once()
 
     def test_legacy_prepared_blocks_preparation_and_adoption(self):
         old, record = self.legacy('prepared')
@@ -114,9 +158,8 @@ class LegacyAdoptionTests(unittest.TestCase):
         self.assertTrue(old.path.is_file())
 
     def test_adoption_verifies_and_binds_only_the_selected_named_completion(self):
-        selected, record = self.publish('selected')
-        other, other_record = self.publish('other')
-        selected.current_path.unlink()
+        selected, record = self.legacy(transaction='selected')
+        other, other_record = self.legacy(transaction='other')
         self.assertEqual(self.controller(selected).adopt_complete(self.permit), record)
         self.host.verify_complete.assert_called_once_with(record, self.release)
         selected.require_current(self.permit, record)
@@ -128,12 +171,11 @@ class LegacyAdoptionTests(unittest.TestCase):
         self.new.require_current(self.permit, prepared)
 
     def test_adopting_mixed_history_leaves_all_prior_journals_intact(self):
-        completed = [self.publish('release-%02d' % index) for index in range(17)]
+        completed = [self.legacy(transaction='release-%02d' % index) for index in range(17)]
         for journal, record in completed[:3]:
             journal.save(self.permit, record, 'failed',
                          failure='effect-or-persistence-unconfirmed', compensation_confirmed=True)
         selected, record = completed[-1]
-        selected.current_path.unlink()
         def snapshot():
             return {path: path.read_bytes() for journal, _ in completed
                     for path in (journal.path, journal.root / 'initialized.json')}
@@ -158,6 +200,28 @@ class LegacyAdoptionTests(unittest.TestCase):
                                   compensation_confirmed=compensated)
                 self.reject_adoption(old)
                 self.assertEqual(old.load(self.permit), record)
+
+    def reject_invalid_peer(self, phase, *, failure=None, compensation_confirmed=False):
+        peer, prior = self.legacy(transaction='peer')
+        selected, record = self.legacy()
+        invalid = peer.save(self.permit, prior, phase, failure=failure,
+                            compensation_confirmed=compensation_confirmed)
+        self.reject_adoption(selected)
+        self.host.verify_complete.assert_not_called()
+        self.assertEqual(selected.load(self.permit), record)
+        self.assertEqual(peer.load(self.permit), invalid)
+
+    def test_failed_peer_without_confirmed_compensation_blocks_adoption(self):
+        self.reject_invalid_peer('failed', failure='effect-or-persistence-unconfirmed')
+
+    def test_failed_peer_without_failure_blocks_adoption(self):
+        self.reject_invalid_peer('failed', compensation_confirmed=True)
+
+    def test_complete_peer_with_failure_blocks_adoption(self):
+        self.reject_invalid_peer('complete', failure='effect-or-persistence-unconfirmed')
+
+    def test_complete_peer_with_compensation_blocks_adoption(self):
+        self.reject_invalid_peer('complete', compensation_confirmed=True)
 
     def test_adoption_rejects_a_different_current_release(self):
         old, _ = self.legacy()
@@ -189,6 +253,35 @@ class LegacyAdoptionTests(unittest.TestCase):
         self.reject_adoption(old)
         self.host.verify_complete.assert_called_once_with(record, self.release)
 
+    def test_candidate_manifest_must_remain_bound_during_host_verification(self):
+        old, record = self.legacy()
+
+        def replace_manifest(*args):
+            self.assertFalse(old.current_path.exists())
+            changed = SimpleNamespace(**vars(self.release))
+            changed.manifest_sha256 = 'b' * 64
+            self.guard.inspect_release.return_value = changed
+
+        self.host.verify_complete.side_effect = replace_manifest
+        self.reject_adoption(old)
+        self.host.verify_complete.assert_called_once_with(record, self.release)
+        self.assertEqual(old.load(self.permit), record)
+
+    def test_new_completed_peer_during_host_verification_blocks_adoption(self):
+        peer, prior = self.legacy(transaction='peer')
+        selected, record = self.legacy()
+        staged = peer.root.rename(self.paths.floor.parent / 'staged-peer')
+
+        def add_peer(*args):
+            self.assertFalse(selected.current_path.exists())
+            staged.rename(peer.root)
+
+        self.host.verify_complete.side_effect = add_peer
+        self.reject_adoption(selected)
+        self.host.verify_complete.assert_called_once_with(record, self.release)
+        self.assertEqual(selected.load(self.permit), record)
+        self.assertEqual(peer.load(self.permit), prior)
+
     def test_pointer_created_at_last_instant_survives_adoption(self):
         old, _ = self.legacy()
         competing = b'{"transaction":"new-owner"}\n'
@@ -214,9 +307,8 @@ class LegacyAdoptionTests(unittest.TestCase):
             current.require_current(self.permit, record)
 
     def test_unfinished_peer_blocks_adoption_of_completed_journal(self):
-        old, record = self.publish()
-        peer, pending = self.publish('peer', 'prepared')
-        peer.current_path.unlink()
+        old, record = self.legacy()
+        peer, pending = self.legacy('prepared', transaction='peer')
         self.reject_adoption(old)
         self.assertEqual(old.load(self.permit), record)
         self.assertEqual(peer.load(self.permit), pending)

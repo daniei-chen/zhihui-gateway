@@ -155,6 +155,7 @@ MODULES = (
     "server.tests.test_writer_guard_contract",
     "server.tests.test_writer_gate_completion",
     "server.tests.test_writer_legacy_adoption",
+    "server.tests.test_writer_predecessor_binding",
     "server.tests.test_writer_transaction_binding",
     "server.tests.test_rolling_primary_start",
     "server.tests.test_rolling_primary_stop",

@@ -30,11 +30,11 @@
     },
     "migration.py": {
       "mode": 420,
-      "sha256": "570ee9f8e3b9060115ec595a4bc6363a34f4b42520fcfa913ca28fc96a3aad5c"
+      "sha256": "c80b33b98b44b093863910563d55a3674011cae95d1f523c3d0420153d88dc03"
     },
     "migration_entry.py": {
       "mode": 420,
-      "sha256": "e677fdfb7d56500b3fd055e3b388b0f7d75194c8eba54e5d3357ca3553748fbb"
+      "sha256": "1b2204478b48c789f56e637efa145b30d28f95d87ba87371a161766ddd498b1e"
     },
     "retire_legacy.py": {
       "mode": 420,

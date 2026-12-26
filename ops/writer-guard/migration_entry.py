@@ -104,7 +104,7 @@ def main(argv=None):
         controller = Controller(guard, lock, journal, host, first_install=first)
         startup.verify_tools()
         if argv[0] in ('prepare-first', 'prepare'):
-            journal.previous_completion(permit)
+            controller.check_predecessor(permit, argv[2])
             gate.install(permit)
             result = controller.prepare(permit, argv[2], paths.releases / argv[1])
         elif argv[0] in ('run-first', 'run'):
