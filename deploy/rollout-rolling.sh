@@ -3,7 +3,7 @@
 #
 # 顺序是有讲究的，颠倒就白做：
 #   1) 先让中继跑上新代码（它含启动空窗重试）—— 此时网关还在服务旧代码，影响面为零
-#   2) 再重启网关 —— 那 6 秒空窗里中继会等它回来
+#   2) 确认接流端可用，暂停旧主实例准入并等在途归零，然后才重启网关
 # 若先重启网关再重启中继，中断依旧会发生，只是多了一跳。
 #
 # 用法：
@@ -13,7 +13,7 @@
 #   ./rollout-rolling.sh 1.5.59 --no-blue-green  # 没有候选实例时，退回「重启 + 中继重试」
 #
 # 退出码：0 必需检查通过；1 前置/切换失败；2 切换后检查失败、窗口有 5xx，
-# 或无法确认候选实例已排空并干净退出。排空前失败会保留候选实例供重试。
+# 或无法确认实例已排空并干净退出。排空前失败会保留实例供重试。
 # request_outcomes 只证明已进入网关且已完成的请求，不证明入口和在途长流零中断。
 set -uo pipefail
 
@@ -36,13 +36,19 @@ CANDIDATE_PORT=7865
 #: 脚本的等待上限必须比它小：留出余量，才能在 systemd 动手 SIGKILL 之前自己判定
 #: 「排不空」并显式失败，而不是让正在跑的流被无声截断。
 CANDIDATE_STOP_TIMEOUT=330
-#: 停候选实例之前，等它在途计数归零的上限（秒）。墙钟只是安全上限，主信号是计数。
+#: 主实例和候选实例分别使用的在途等待上限（秒）。
 #:
 #: 120 秒的 SSE 也要能跑完，所以这个值必须大于最长回答；unit 的优雅关闭窗口
 #: （WB_GRACEFUL_SHUTDOWN_S=320）要 >= 它，TimeoutStopSec 要 > 它。
 DRAIN_TIMEOUT="${WB_ROLLOUT_DRAIN_TIMEOUT:-300}"
 #: 候选实例报在途数的探针（只回环、只读，见 server/main.py 的 /api/health/inflight）。
 INFLIGHT_URL="http://127.0.0.1:$CANDIDATE_PORT/api/health/inflight"
+MAIN_INFLIGHT_URL=http://127.0.0.1:7866/api/health/inflight
+# 普通模式无第二个接流实例。中继重试总共约 22.5 秒，暂停准入最多用 5 秒，
+# 给启动保留余量。暂停前撞进来的流若仍未跑完，恢复准入并推迟本次重启。
+RESTART_FENCE_MS=5000
+# 只允许撤销本轮发给同一代主进程的预排空。中断时 EXIT 也走这个路径。
+MAIN_DRAIN_GENERATION=''
 #: 中继按这个文件决定把推理流量发给哪个后端实例；写它就能改流量去向。
 #: 中继在每次请求时重读，改完立即生效，不需要重启它。
 DATA_DIR=/opt/workbuddy-manager/data
@@ -79,11 +85,22 @@ record_rollout() {
         || printf '   注意：发布记录没写进 %s（不影响发布本身）\n' "$ROLLOUT_LOG"
 }
 
-#: 中途 die 或被强杀时也留一条 —— 「这次发布没走完」本身就是结论。
+#: 中途 die 或收到可捕获的退出信号时也留一条。
 on_exit() {
     local code=$?
+    trap '' HUP INT TERM
+    resume_main_if_owned
     if [ "$RECORDED" = 0 ] && [ "$CHECK_ONLY" != 1 ]; then
         record_rollout "$LOG_VERSION" "$LOG_MODE" '' '' "$code" '未走到统计环节（脚本中途退出）'
+    fi
+}
+
+# 排空和恢复信号发出时，先记下退出请求。待发送结果及代次记录一致后再退出。
+rollout_interrupted() {
+    if [[ "${signal_in_progress:-0}" == 1 ]]; then
+        pending_exit="$1"
+    else
+        exit "$1"
     fi
 }
 
@@ -235,7 +252,7 @@ verify_runtime_config() {
 }
 
 restart_gateway() {
-    local version="$1" before ready=0
+    local version="$1" before
     # 参数可能带 `v` 前缀（`v1.5.92`）也可能不带（`1.5.92`）。
     #
     # `/api/release` 里两个字段的写法不一样：`version` 是 `1.5.92`，
@@ -259,18 +276,7 @@ restart_gateway() {
     case "$before" in
         ''|*[!0-9]*) die "读不到请求终态表（$DB），无法证明本次发版零中断";;
     esac
-    step "重启网关（空窗期间由中继重试兜住）"
-    systemctl restart "$GATEWAY" || die "重启网关失败"
-
-    for _ in $(seq 1 40); do
-        sleep 1.5
-        if curl -sf --max-time 3 http://127.0.0.1:7866/api/release 2>/dev/null \
-            | grep -q "\"version\":\"$version\""; then
-            ready=1
-            break
-        fi
-    done
-    [ "$ready" = 1 ] || die "重启后 60 秒仍未返回 v$version，请检查 $GATEWAY"
+    restart_drained_gateway "$version" old || return "$?"
 
     # 最后几条终态的落库是请求结束时写的，留 2 秒再数。
     sleep 2
@@ -327,6 +333,9 @@ def unique(pairs):
         raise ValueError("duplicate key")
     return dict(pairs)
 
+def invalid_number(_):
+    raise ValueError("invalid numeric value")
+
 kind = sys.argv[1]
 try:
     raw = sys.stdin.buffer.read(4097)
@@ -336,23 +345,38 @@ try:
         raw, status = raw.rsplit(b"\n", 1)
         if status != b"200":
             raise ValueError("unexpected status")
-    data = json.loads(raw, object_pairs_hook=unique)
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
     if type(data) is not dict:
         raise ValueError("expected object")
     if kind == "route":
         target, epoch = data["target"], data["epoch"]
         if (len(data) != 2 or target not in ("old", "new") or
-                type(epoch) is not int or epoch < 1):
+                type(epoch) is not int or not 1 <= epoch < 10**18):
             raise ValueError("bad route")
         sys.stdout.write(f"{target}:{epoch}")
     elif kind == "inflight":
         total, counts = data["total_in_flight"], data["in_flight"]
         if (data["service"] != "zhihui-gateway" or type(total) is not int or total < 0 or
-                type(counts) is not dict or any(type(n) is not int or n < 0 for n in counts.values())):
+                type(counts) is not dict or any(type(n) is not int or n < 0 for n in counts.values()) or
+                sum(counts.values()) != total or type(data["draining"]) is not bool):
             raise ValueError("bad count")
-        # 两个计数是分别采样的，任一仍有请求都要继续等待。
-        sys.stdout.write(str(max(total, sum(counts.values()))))
-    elif kind != "release" or data["version"] != sys.argv[2]:
+        # drain.snapshot 在同一把锁下采集分类、总数和准入状态。
+        if len(sys.argv) > 2 and str(data["draining"]).lower() != sys.argv[2]:
+            raise ValueError("wrong admission state")
+        sys.stdout.write(str(total))
+    elif kind == "ready":
+        if data["ok"] is not True:
+            raise ValueError("not ready")
+    elif kind == "observed-release":
+        import re
+        version = data["version"]
+        if (data["service"] != "zhihui-gateway" or type(version) is not str or
+                not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version) or
+                data["release_id"] != "v" + version):
+            raise ValueError("unconfirmed release")
+        sys.stdout.write(version)
+    elif (kind != "release" or data["service"] != "zhihui-gateway" or
+          data["version"] != sys.argv[2] or data["release_id"] != "v" + sys.argv[2]):
         raise ValueError("wrong release")
 except (KeyError, ValueError, RecursionError):
     sys.exit(1)
@@ -368,6 +392,20 @@ candidate_probe() {
     shift
     curl -q -fsS --noproxy '*' --max-time 3 --max-filesize 4096 -w '\n%{http_code}' "$url" 2>/dev/null \
         | candidate_json "$@"
+}
+
+serving_release() {
+    local base="http://127.0.0.1:$1"
+    candidate_probe "$base/api/release" release "$2" && candidate_probe "$base/readyz" ready
+}
+
+# 入口只暴露推理路径，没有 /snapshot。与中继维护入口一致，无凭据的 models 请求
+# 应收到网关的 401 或 200。主实例暂停准入后仍需验证中继确实可向候选实例转发。
+relay_forwarding() {
+    local code
+    code=$(curl -q -sS --noproxy '*' -o /dev/null --max-time 3 -w '%{http_code}' \
+        http://127.0.0.1:7867/v1/models 2>/dev/null) || return 1
+    [[ "$code" == 401 || "$code" == 200 ]]
 }
 
 prestart_candidate() {
@@ -417,12 +455,10 @@ prestart_candidate() {
         fi
     fi
 
-    local ready=0 code i
+    local ready=0 i
     for i in $(seq 1 30); do
         sleep 1.5
-        code=$(curl -q -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 2 \
-            "http://127.0.0.1:$CANDIDATE_PORT/readyz" 2>/dev/null) || code=000
-        if [ "$code" = 200 ]; then
+        if candidate_probe "http://127.0.0.1:$CANDIDATE_PORT/readyz" ready; then
             ready=1
             break
         fi
@@ -461,19 +497,24 @@ route_switch() {
     # main 持锁期间保存预期版本和路由。候选启动或主服务恢复期间也可能有配置变化。
     local target="$1" epoch="${expected_route#*:}" tmp
     verify_handoff_state "$pointing" "$expected_route"
-    [[ "$epoch" =~ ^[1-9][0-9]{0,17}$ ]] || die '路由代次超出可安全递增的范围'
+    [[ "$epoch" =~ ^[1-9][0-9]{0,17}$ ]] && (( epoch < 999999999999999999 )) \
+        || die '路由代次超出可安全递增的范围'
+    if [[ "$target" == new ]]; then
+        (( epoch < 999999999999999998 )) || die '路由代次不足以完成蓝绿交接'
+        serving_release "$CANDIDATE_PORT" "${pointing#v}" || die '候选实例未就绪，保留主实例'
+    else
+        serving_release 7866 "${pointing#v}" || die '主实例未就绪，保持候选实例接流'
+    fi
     # 同目录 + rename：中继随时可能在读，半截文件会被当成 invalid_or_stale_route。
-    tmp="$DATA_DIR/.relay-route.$$"
+    tmp=$(mktemp "$DATA_DIR/.relay-route.XXXXXXXX") || die '无法创建路由临时文件'
     printf '{"epoch":%d,"target":"%s"}\n' "$((epoch + 1))" "$target" > "$tmp" \
         || die "写不了路由临时文件（$tmp）"
     chmod 600 "$tmp" && chown 10001:10001 "$tmp" || { rm -f "$tmp"; die '无法设置中继路由权限'; }
+    verify_handoff_state "$pointing" "$expected_route"
     mv -f "$tmp" "$ROUTE_FILE" || { rm -f "$tmp"; die "路由切换失败（$target）"; }
     expected_route="$target:$((epoch + 1))"
     printf '   中继路由 -> %s（epoch %s）\n' "$target" "$((epoch + 1))"
-    if [ "$target" = new ]; then
-        sleep 2
-    fi
-    # 等待结束后复查刚写入的代次及推理入口，确认后调用方才能停主服务或排空候选。
+    relay_forwarding || die '切流后中继无法转发，保留当前服务'
     verify_handoff_state "$pointing" "$expected_route"
 }
 
@@ -505,12 +546,13 @@ route_switch() {
 #: 计数归零到 SIGTERM 之间仍有一个极窄的竞态（中继手里最后一条请求），
 #: 这两条日志就是那个窗口的兜底。
 wait_candidate_idle() {
-    local route="$1" timeout="$2" elapsed=0 total
+    local route="$1" timeout="$2" elapsed=0 total started
     # 即使暂时空闲，指向候选实例的路由仍会随时接收新请求。
     if [[ "$route" != old:* ]]; then
         printf '   无法确认中继已切回主实例，保留候选实例。\n' >&2
         return 1
     fi
+    started=$(drain_clock_ms) || return 1
     while :; do
         if ! total=$(candidate_probe "$INFLIGHT_URL" inflight); then
             printf '   读不到候选实例的在途计数（%s）。\n' "$INFLIGHT_URL" >&2
@@ -520,6 +562,9 @@ wait_candidate_idle() {
         if [[ "$(candidate_route)" != "$route" ]]; then
             printf '   排空期间中继路由改变或不可读，保留候选实例。\n' >&2
             return 1
+        fi
+        if (( timeout > 0 )); then
+            within_deadline "$((started + timeout * 1000))" || return 1
         fi
         if [ "$total" = 0 ]; then
             break
@@ -538,43 +583,280 @@ wait_candidate_idle() {
     printf '   候选实例在途已归零（%s 秒）\n' "$elapsed"
 }
 
-retire_candidate() {
-    local timeout="$DRAIN_TIMEOUT" route stamp result journal
-    if [[ ! "$timeout" =~ ^[0-9]{1,3}$ ]] || ((10#$timeout < 1 || 10#$timeout >= CANDIDATE_STOP_TIMEOUT)); then
+validate_drain_timeout() {
+    if [[ ! "$DRAIN_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] || ((DRAIN_TIMEOUT >= CANDIDATE_STOP_TIMEOUT)); then
         printf '!! WB_ROLLOUT_DRAIN_TIMEOUT 必须在 1..%s 秒之间：%s\n' \
-            "$((CANDIDATE_STOP_TIMEOUT - 1))" "$timeout" >&2
+            "$((CANDIDATE_STOP_TIMEOUT - 1))" "$DRAIN_TIMEOUT" >&2
         return 1
     fi
+}
+
+retire_candidate() {
+    local route stamp
+    validate_drain_timeout || return 1
     route=$(candidate_route) || { printf '   无法确认中继路由，保留候选实例。\n' >&2; return 1; }
-    wait_candidate_idle "$route" "$timeout" || return 1
+    [[ "$route" == "${expected_route:-$route}" ]] || return 1
+    wait_candidate_idle "$route" "$DRAIN_TIMEOUT" || return 1
     stamp=$(date +%s) || return 1
     if ! systemctl stop "$HELPER" 2>/dev/null; then
         printf '   停候选实例失败（%s），请检查服务状态。\n' "$HELPER" >&2
         return 1
     fi
 
+    verify_clean_stop "$HELPER" 候选实例 "$stamp"
+}
+
+verify_clean_stop() {
+    local unit="$1" label="$2" stamp="$3" result journal
     # 证据拿不到就是失败：把「journalctl 读不了」当成「没有截断」，正是这个洞的成因。
-    journal=$(journalctl -u "$HELPER" --since "@$stamp" --no-pager 2>/dev/null) || {
-        printf '   读不到候选实例的停止日志（journalctl 失败），无法证明没有流被截断。\n' >&2
+    journal=$(journalctl -u "$unit" --since "@$stamp" --no-pager 2>/dev/null) || {
+        printf '   读不到%s的停止日志（journalctl 失败），无法证明没有流被截断。\n' "$label" >&2
         return 1
     }
-    result=$(systemctl show "$HELPER" -p Result --value 2>/dev/null) || result=''
+    result=$(systemctl show "$unit" -p Result --value 2>/dev/null) || result=''
     # 用 here-string 而不是 `printf | grep -q`：日志大时 grep 会先退出，printf 吃到
     # SIGPIPE，pipefail 让整条管道判成「没匹配」—— 截断证据正好被吃掉。
-    if grep -q 'timeout graceful shutdown exceeded' <<<"$journal"; then
-        printf '   候选实例的优雅关闭被超时截断（日志：timeout graceful shutdown exceeded）。\n' >&2
+    if grep -Eq 'timeout graceful shutdown exceeded|status=9/KILL|Failed with result .timeout.' <<<"$journal"; then
+        printf '   %s的优雅关闭被超时截断或进程被强杀。\n' "$label" >&2
         return 1
     fi
     if grep -q 'requests outstanding' <<<"$journal"; then
-        printf '   候选实例退出时仍有在途请求（日志：requests outstanding）。\n' >&2
+        printf '   %s退出时仍有在途请求（日志：requests outstanding）。\n' "$label" >&2
         return 1
     fi
     if [ "$result" != success ]; then
-        printf '   候选实例的停止结果是 %s（不是 success）—— 多半是被 SIGKILL 了。\n' \
-            "${result:-未知}" >&2
+        printf '   %s的停止结果是 %s（不是 success）—— 多半是被 SIGKILL 了。\n' \
+            "$label" "${result:-未知}" >&2
         return 1
     fi
     return 0
+}
+
+# 只有 server.serve 单进程启动器约定了 USR1/USR2。默认动作可能是终止进程。
+# 每次核对 systemd MainPID、启动时刻、监听 socket 和两个 handler；用 pidfd 发给
+# 已验证的进程，拒绝退回裸 PID kill 或向整个 unit 发信号。
+gateway_process() {
+    local pid
+    systemctl is-active --quiet "$GATEWAY" || return 1
+    pid=$(systemctl show "$GATEWAY" -p MainPID --value) || return 1
+    [[ "$pid" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+    python3 -I -S -B - "$pid" "$@" <<'PY'
+import os, signal, sys
+from pathlib import Path
+
+def require(ok):
+    if not ok:
+        raise SystemExit("无法核实主进程身份、监听端口或排空信号处理器")
+
+pid, action, *expected = sys.argv[1:]
+require(int(pid) > 1)
+fd = os.pidfd_open(int(pid))
+proc = Path("/proc") / pid
+start = (proc / "stat").read_text().rsplit(") ", 1)[1].split()[19]
+require(start.isdecimal() and int(start) > 0)
+generation = f"{pid}:{start}"
+args = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+require(args[0] == b"/opt/workbuddy-manager/venv/bin/python" and args.count(b"-m") == 1)
+module = args.index(b"-m")
+require(args[module:module+6] == [b"-m", b"server.serve", b"--host", b"127.0.0.1", b"--port", b"7866"])
+caught = int(next(line.split()[1] for line in (proc / "status").read_text().splitlines()
+                  if line.startswith("SigCgt:")), 16)
+signals = {"begin": signal.SIGUSR1, "resume": signal.SIGUSR2}
+require(all(caught & (1 << (sig - 1)) for sig in signals.values()))
+listeners = [row[9] for line in (proc / "net/tcp").read_text().splitlines()[1:]
+             if (row := line.split())[1] == f"0100007F:{7866:04X}" and row[3] == "0A"]
+require(len(listeners) == 1)
+for path in (proc / "fd").iterdir():
+    try:
+        if os.readlink(path) == f"socket:[{listeners[0]}]":
+            break
+    except FileNotFoundError:
+        continue
+else:
+    require(False)
+if action == "identify":
+    print(generation)
+else:
+    require(expected == [generation])
+    if action != "check":
+        signal.pidfd_send_signal(fd, signals[action])
+PY
+}
+
+resume_main_if_owned() {
+    [[ -n "$MAIN_DRAIN_GENERATION" ]] || return 0
+    local generation="$MAIN_DRAIN_GENERATION" signal_in_progress=1 pending_exit=0 confirmed=0
+    # 发送失败时保留代次，EXIT 会重新验证原进程再试一次。发送成功后只复核，
+    # 避免因一次探针异常重复发送 USR2，撤销后来才发起的其他排空操作。
+    if (trap '' HUP INT TERM; gateway_process resume "$generation"); then
+        MAIN_DRAIN_GENERATION=''
+        if (trap '' HUP INT TERM; candidate_probe "$MAIN_INFLIGHT_URL" inflight false >/dev/null &&
+                gateway_process check "$generation"); then
+            confirmed=1
+        fi
+    fi
+    signal_in_progress=0
+    (( pending_exit == 0 )) || exit "$pending_exit"
+    if [[ "$confirmed" != 1 ]]; then
+        printf '!! 未能确认原主实例恢复准入，请检查进程代次和排空状态。\n' >&2
+        return 1
+    fi
+}
+
+drain_clock_ms() {
+    python3 -I -S -B -c 'import time; print(time.monotonic_ns() // 1000000)'
+}
+
+within_deadline() {
+    local now
+    now=$(drain_clock_ms) && [[ "$now" =~ ^[0-9]+$ ]] && (( now < $1 )) || {
+        printf '!! 无法确认在等待上限内排空，保留服务。\n' >&2
+        return 1
+    }
+}
+
+drain_main() {
+    local target="$1" generation now deadline total draining=false
+    local signal_in_progress=0 pending_exit=0
+    [[ "$target" == "${expected_route%:*}" ]] || return 1
+    now=$(drain_clock_ms) || return 1
+    deadline=$((now + DRAIN_TIMEOUT * 1000))
+    generation=$(gateway_process identify) || return 1
+    [[ -z "${2:-}" || "$generation" == "$2" ]] || return 1
+    while within_deadline "$deadline"; do
+        total=$(candidate_probe "$MAIN_INFLIGHT_URL" inflight "$draining") || {
+            printf '!! 主实例在途计数或准入状态不可信，保留服务。\n' >&2
+            return 1
+        }
+        if [[ "$target" == new ]]; then
+            serving_release "$CANDIDATE_PORT" "${pointing#v}" && relay_forwarding || return 1
+        elif [[ "$draining" == false && "$total" == 0 ]]; then
+            relay_forwarding || return 1
+        fi
+        verify_handoff_state "$pointing" "$expected_route"
+        gateway_process check "$generation" && within_deadline "$deadline" || return 1
+        if [[ "$draining" == false && ( "$target" == new || "$total" == 0 ) ]]; then
+            # 普通模式先等空闲，尽量缩短拒绝新请求的窗口；此零值决不能授权停机。
+            if [[ "$target" == old ]]; then
+                now=$(drain_clock_ms) || return 1
+                if (( now + RESTART_FENCE_MS < deadline )); then
+                    deadline=$((now + RESTART_FENCE_MS))
+                fi
+            fi
+            signal_in_progress=1
+            if (trap '' HUP INT TERM; gateway_process begin "$generation"); then
+                MAIN_DRAIN_GENERATION="$generation"
+            fi
+            signal_in_progress=0
+            (( pending_exit == 0 )) || exit "$pending_exit"
+            [[ "$MAIN_DRAIN_GENERATION" == "$generation" ]] || return 1
+            draining=true
+            continue
+        fi
+        if [[ "$draining" == true && "$total" == 0 ]]; then
+            # 最终复查，防止中继/候选探测期间主实例被恢复准入。
+            total=$(candidate_probe "$MAIN_INFLIGHT_URL" inflight true) && [[ "$total" == 0 ]] || return 1
+            verify_handoff_state "$pointing" "$expected_route"
+            gateway_process check "$generation" && within_deadline "$deadline"
+            return "$?"
+        fi
+        sleep 1 || return 1
+    done
+    return 1
+}
+
+# 仅在入锁时已经由候选实例接流的情况下执行。未确认版本不能授权停机。
+# 返回 0 表示主实例已就绪，1 表示确认需要启动或更换，2 表示保留现场。
+inspect_rejoining_main() {
+    local version="$1" now deadline state generation observed
+    now=$(drain_clock_ms) || return 2
+    deadline=$((now + DRAIN_TIMEOUT * 1000))
+    while within_deadline "$deadline"; do
+        verify_handoff_state "$pointing" "$expected_route"
+        serving_release "$CANDIDATE_PORT" "$version" && relay_forwarding || return 2
+        state=$(systemctl show "$GATEWAY" -p ActiveState --value) || return 2
+        case "$state" in
+            inactive|failed) return 1 ;;
+            activating) ;;
+            active)
+                if generation=$(gateway_process identify) &&
+                        observed=$(candidate_probe http://127.0.0.1:7866/api/release observed-release); then
+                    gateway_process check "$generation" && within_deadline "$deadline" || return 2
+                    if [[ "$observed" != "$version" ]]; then
+                        previous_generation="$generation"
+                        return 1
+                    fi
+                    if serving_release 7866 "$version" &&
+                            candidate_probe "$MAIN_INFLIGHT_URL" inflight false >/dev/null; then
+                        verify_handoff_state "$pointing" "$expected_route"
+                        gateway_process check "$generation" && within_deadline "$deadline" || return 2
+                        return 0
+                    fi
+                fi ;;
+            *) return 2 ;;
+        esac
+        sleep 1 || return 2
+    done
+    return 2
+}
+
+restart_drained_gateway() {
+    local version="$1" target="$2" stamp state clean=1
+    local previous_generation='' status
+    step '核实主实例排空后再重启'
+    validate_drain_timeout || return 1
+    if [[ "${3:-}" == rejoin ]]; then
+        inspect_rejoining_main "$version"
+        status=$?
+        if [[ "$status" == 0 ]]; then
+            return 0
+        elif [[ "$status" != 1 ]]; then
+            record_rollout "$version" "$LOG_MODE" '' '' 2 '主实例恢复未确认，保持候选实例接流'
+            return 2
+        fi
+    fi
+    state=$(systemctl show "$GATEWAY" -p ActiveState --value) || return 1
+    if [[ "${3:-}" == rejoin && -z "$previous_generation" && "$state" == active ]]; then
+        return 2
+    fi
+    if [[ "$target" == new && ( "$state" == inactive || "$state" == failed ) ]]; then
+        # 上次已经切走但主服务没能起来：没有旧进程要停，只尝试恢复启动。
+        local pid
+        pid=$(systemctl show "$GATEWAY" -p MainPID --value) && [[ "$pid" == 0 ]] || return 1
+        verify_handoff_state "$pointing" "$expected_route"
+    else
+        stamp=$(date +%s) || return 1
+        if [[ "$state" != active ]] || ! drain_main "$target" "$previous_generation"; then
+            resume_main_if_owned
+            record_rollout "$version" "$LOG_MODE" '' '' 2 '主实例在途未排空或准入状态未确认'
+            printf '!! 无法确认主实例已排空，保留当前服务。\n' >&2
+            return 2
+        fi
+        if [[ "$target" == new ]]; then
+            systemctl stop "$GATEWAY" || die '停旧实例失败，保留候选实例'
+        else
+            systemctl restart "$GATEWAY" || die '重启网关失败'
+        fi
+        MAIN_DRAIN_GENERATION=''
+        verify_clean_stop "$GATEWAY" 主实例 "$stamp" || clean=0
+    fi
+    if [[ "$target" == new ]] && ! systemctl start "$GATEWAY"; then
+        printf '   修好后重跑本脚本，不要先停掉 %s。\n' "$HELPER" >&2
+        die '主实例启动失败（线上仍由候选实例服务）'
+    fi
+    if [[ "$clean" != 1 ]]; then
+        record_rollout "$version" "$LOG_MODE" '' '' 2 '主实例退出未确认或在途请求被截断'
+        return 2
+    fi
+    for _ in $(seq 1 40); do
+        sleep 1.5
+        if serving_release 7866 "$version"; then
+            relay_forwarding || die '主实例恢复后中继转发未确认，保留当前路由'
+            verify_handoff_state "$pointing" "$expected_route"
+            return 0
+        fi
+    done
+    die "重启后仍未确认主实例 v$version 就绪，保持当前路由"
 }
 
 check_pages() {
@@ -595,40 +877,32 @@ check_pages() {
 }
 
 rollout_blue_green() {
-    local version="${1#v}" before ready=0 total failures
+    local version="${1#v}" before total failures
     before=$(db_scalar 'select ifnull(max(rowid),0) from request_outcomes;') || before=''
     case "$before" in
         ''|*[!0-9]*) die "读不到请求终态表（$DB），无法证明本次发版零中断";;
     esac
+
+    # 首次切换需要一次切出、一次切回。重试时若已切出，只预留切回的代次。
+    # 在启动或回收任何实例之前确认余量，写入时 route_switch 还会再次核对。
+    local mode=initial
+    if [[ "${expected_route:-}" == new:* ]]; then
+        (( ${expected_route#*:} < 999999999999999999 )) || die '路由代次不足以切回主实例'
+        mode=rejoin
+    elif [[ "${expected_route:-}" == old:* ]]; then
+        (( ${expected_route#*:} < 999999999999999998 )) || die '路由代次不足以完成蓝绿交接'
+    fi
 
     # 候选实例先起来并一直留着 —— 这次不是用它做检查，而是让它真的接流量。
     # 起不来就没有第二个实例可切，返回 3 让调用方退回普通发布（不在这里 die：
     # 「这台机器没有候选实例」不该让发版失败）。
     prestart_candidate "$version" 1 || return 3
 
-    step '把中继流量切到候选实例'
-    route_switch new
-    printf '   现在新请求由候选实例服务，旧实例只负责跑完在途的流。\n'
-
-    systemctl stop "$GATEWAY" || die "停旧实例失败（流量仍在候选实例上，服务未中断）"
-    if ! systemctl start "$GATEWAY"; then
-        printf '\n   主实例起不来。流量仍在候选实例上，服务没有中断。\n' >&2
-        printf '   处理：修好后重跑本脚本；不要先停掉 %s，那才会真的中断。\n' "$HELPER" >&2
-        die '主实例启动失败（线上仍由候选实例服务）'
+    if [[ "$mode" == initial ]]; then
+        step '把中继流量切到候选实例'
+        route_switch new
     fi
-
-    for _ in $(seq 1 40); do
-        sleep 1.5
-        if curl -sf --max-time 3 http://127.0.0.1:7866/api/release 2>/dev/null \
-            | grep -q "\"version\":\"$version\""; then
-            ready=1
-            break
-        fi
-    done
-    if [ "$ready" != 1 ]; then
-        printf '\n   主实例 60 秒未就绪。流量仍在候选实例上，服务没有中断。\n' >&2
-        die '主实例未就绪（路由未切回，候选实例继续服务）'
-    fi
+    restart_drained_gateway "$version" new "$mode" || return "$?"
 
     step '主实例已就绪，把流量切回来'
     route_switch old
@@ -697,6 +971,9 @@ main() {
         exit 1
     fi
     trap on_exit EXIT
+    trap 'rollout_interrupted 129' HUP
+    trap 'rollout_interrupted 130' INT
+    trap 'rollout_interrupted 143' TERM
     STARTED_AT=$(date '+%Y-%m-%dT%H:%M:%S%z')
     for arg in "$@"; do
         case "$arg" in
@@ -724,6 +1001,7 @@ main() {
     fi
 
     [ -n "$version" ] || die '用法：rollout-rolling.sh <版本号> [--check|--relay-changed]'
+    validate_drain_timeout || die '排空超时配置无效，未变更服务'
     local pointing expected_route
     pointing=$(current_release) || die '无法解析发布指针，已中止发布'
     [[ "$pointing" == "v${version#v}" ]] || die "发布指针还是 $pointing，请先 release.py activate $version"
@@ -753,7 +1031,7 @@ main() {
     verify_runtime_config
 
     if [ "$blue_green" = 1 ]; then
-        # 蓝绿：候选实例先接流量，再重启主实例，然后切回来 —— 重启期间一个请求都不落空。
+        # 蓝绿：候选实例先接推理流量，再排空、重启主实例，确认就绪后切回来。
         rollout_blue_green "$version"
         local status=$?
         if [ "$status" -ne 3 ]; then
@@ -762,6 +1040,7 @@ main() {
             return "$status"
         fi
         printf '   改用重启方式发布。\n'
+        LOG_MODE='重启'
     fi
 
     # 再往前一步：真的起一次。配置校验只看静态契约，起不来只有真启动才知道；

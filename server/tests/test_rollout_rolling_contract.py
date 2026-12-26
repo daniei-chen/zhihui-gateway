@@ -57,8 +57,8 @@ awk -v s="$before" 'NR>s && $9 ~ /^5/' "$ACCESS_LOG"
 | 退出码 0/1/2 分明 | 「有 5xx」和「前置条件不满足」被混成一体 |
 | 发布指针必须先到位 | 对着旧指针重启，等于没发布 |
 
-这些都是静态断言（读源码比对），不执行脚本 —— 它要 root、要动 systemd，
-不适合在单测里跑。守的是**结构**：该有的语句还在不在。
+除了静态断言，还用临时目录、模拟时钟和替身命令驱动真实的发布脚本。
+测试不接触系统服务、网络或真实进程。
 """
 from __future__ import annotations
 
@@ -85,12 +85,11 @@ class VersionArgumentIsNormalizedTests(unittest.TestCase):
             '没有归一化版本号前缀：传 v1.5.92 时 "version":"$version" 会变成 '
             '"version":"v1.5.92"，而接口返回的是 "version":"1.5.92"，永远匹配不上')
 
-    def test_the_strip_happens_before_the_grep(self):
-        strip_at = SOURCE.index('${version#v}')
-        grep_at = SOURCE.index('"\\"version\\":\\"$version\\""')
-        self.assertLess(
-            strip_at, grep_at,
-            '归一化必须在比对之前，否则改了个寂寞')
+    def test_the_strip_happens_before_the_release_check(self):
+        strip_at = SOURCE.index('version="${version#v}"')
+        self.assertLess(strip_at, SOURCE.index('restart_drained_gateway "$version" old'))
+        self.assertIn('data["version"] != sys.argv[2]', SOURCE)
+        self.assertNotIn('grep -q "\\"version', SOURCE)
 
     def test_the_failure_message_still_prints_one_v(self):
         # 消息里是 "v$version"；归一化之后正好是 v1.5.92，不能变成 vv1.5.92。
@@ -285,7 +284,11 @@ id() { printf 0; }
 python3() { "$TEST_PYTHON" "$@"; }
 sqlite3() { printf 0; }
 verify_runtime_config() { echo verified >> events; }
-journalctl() { :; }
+journalctl() {
+    if [[ "$*" == *fake-gateway* && "$TEST_FAULT" == truncated ]]; then
+        echo 'Shutdown reached cleanup with requests outstanding'
+    fi
+}
 chown() { :; }
 seq() { printf 1; }
 restart_relay() { echo maintenance >> events; }
@@ -302,7 +305,14 @@ GATEWAY=fake-gateway
 : > "$DB"
 : > events
 echo v1.2.3 > pointer
-printf '{"epoch": 1, "target": "%s"}\n' "$TEST_ROUTE" > "$ROUTE_FILE"
+printf '{"epoch": %s, "target": "%s"}\n' "$TEST_EPOCH" "$TEST_ROUTE" > "$ROUTE_FILE"
+# 重试时记录每次原子替换，防止只看最终路由漏掉中途重写的 new。
+mv() {
+    command mv "$@" || return 1
+    if [[ "$TEST_ROUTE" == new && "${!#}" == "$ROUTE_FILE" ]]; then
+        echo "route $(candidate_route)" >> events
+    fi
+}
 direct() { sed -i 's/:7867/:7866/g' "$MAPFILE"; }
 flock() {
     echo locked >> events
@@ -324,34 +334,130 @@ nginx() {
     if [ "$TEST_FAULT" != omitted ]; then cat "$SNIPPET"; fi
     [ "$TEST_FAULT" != nginx ]
 }
+echo 0 > clock
+drain_clock_ms() { cat clock; }
 sleep() {
-    if [ "$1" = 2 ]; then
-        case "$TEST_FAULT" in
-            late-direct) direct ;;
-            late-route) echo '{"epoch":3,"target":"old"}' > "$ROUTE_FILE" ;;
-        esac
+    if [[ "$1" == 1 ]]; then echo $(( $(cat clock) + 1000 )) > clock; fi
+}
+gateway_process() {
+    local actual=42:33
+    if [[ -f replaced ]]; then actual=42:34; fi
+    if [[ "$1" == identify ]]; then
+        [[ "$TEST_FAULT" != identity ]] || return 1
+        echo "$actual"
+        return
     fi
+    if [[ "$1" == resume && "$TEST_FAULT" == resume-* ]]; then
+        # 在核对代次、模拟发送 USR2 前只注入一次故障。$$ 始终是测试驱动的 Bash。
+        if [[ " ${FUNCNAME[*]} " == *' on_exit '* ]]; then echo exit-retry >> events; fi
+        echo "attempt $2 $actual" >> events
+        if [[ ! -f attempted ]]; then
+            : > attempted
+            case "$TEST_FAULT" in
+                resume-HUP|resume-INT|resume-TERM) kill -s "${TEST_FAULT#resume-}" "$$" ;;
+                resume-failed) return 1 ;;
+                resume-replaced) : > replaced; return 1 ;;
+            esac
+        fi
+    fi
+    [[ "$2" == "$actual" ]] || return 1
+    case "$1" in
+        begin) [[ "$TEST_FAULT" != signal ]] || return 1
+               echo begin >> events; : > draining
+               if [[ "$TEST_FAULT" == interrupted-begin ]]; then kill -TERM "$$"; fi ;;
+        resume) echo resume >> events; rm -f draining ;;
+        check) if [[ "$TEST_FAULT" == interrupted && -f draining ]]; then exit 143; fi ;;
+        *) return 99 ;;
+    esac
 }
 systemctl() {
     case "$*" in
+        'show fake-gateway -p ActiveState --value')
+            local state=active
+            if [[ "$TEST_FAULT" == stopped && ! -f main-started ]]; then state=failed
+            elif [[ "$TEST_FAULT" == activating && "$(<clock)" == 0 ]]; then state=activating
+            fi
+            echo "state $state" >> events
+            printf '%s' "$state" ;;
+        'show fake-gateway -p MainPID --value') printf 0 ;;
+        'show fake-gateway -p Result --value') printf success ;;
         'show fake-helper -p ActiveState --value')
             if [ "$TEST_ROUTE" = new ]; then printf active; else printf inactive; fi ;;
         'show fake-helper -p Result --value') printf success ;;
-        'cat fake-helper.service') [ "$TEST_FAULT" != absent ] ;;
+        'cat fake-helper.service') [ "$TEST_ABSENT" != 1 ] ;;
         'is-active --quiet zhihui-rolling-relay')
             [ "$TEST_FAULT" != inactive ] || ! grep -q locked events ;;
-        stop*|start*|restart*) echo "$* $(candidate_route)" >> events ;;
+        stop*|start*|restart*)
+            echo "$* $(candidate_route)" >> events
+            if [[ "$*" == 'start fake-gateway' ]]; then : > main-started; fi
+            if [[ "$2" == fake-gateway ]]; then rm -f draining; fi ;;
         *) return 0 ;;
     esac
 }
 curl() {
+    local count=0 admission=false version=1.2.3
     case "$*" in
+        *7867/v1/models*)
+            echo relay >> events
+            case "$TEST_FAULT" in
+                late-direct) direct ;;
+                late-route) echo '{"epoch":3,"target":"old"}' > "$ROUTE_FILE" ;;
+                broken-relay) printf '401'; return 28 ;;
+                stale-relay) if [[ -f draining ]]; then printf 503; return; fi ;;
+            esac
+            printf 401 ;;
         *7865/api/release*)
             if [ "$TEST_FAULT" = prestart-direct ]; then direct; fi
-            printf '{"version":"1.2.3"}\n200' ;;
+            if [[ "$TEST_FAULT" == stale-helper && -f draining ]]; then version=1.2.30; fi
+            printf '{"service":"zhihui-gateway","version":"%s","release_id":"v%s"}\n200' "$version" "$version" ;;
         *7865/api/health/inflight*)
-            printf '{"service":"zhihui-gateway","total_in_flight":0,"in_flight":{}}\n200' ;;
-        *7866/api/release*) printf '{"version":"1.2.3"}' ;;
+            printf '{"service":"zhihui-gateway","total_in_flight":0,"in_flight":{},"draining":false}\n200' ;;
+        *7866/api/health/inflight*)
+            if [[ -f draining ]]; then
+                admission=true
+                case "$TEST_FAULT" in
+                    still-open) admission=false ;;
+                    changed) : > replaced ;;
+                    route-aba) echo '{"epoch":4,"target":"new"}' > "$ROUTE_FILE" ;;
+                    pointer-aba) echo v1.2.30 > pointer ;;
+                    drain-direct) direct ;;
+                    slow) echo 500000 > clock ;;
+                    busy-main|resume-*) count=2 ;;
+                    reopened) if [[ -f checked ]]; then admission=false; fi; : > checked ;;
+                    failed-probe) printf '{"service":"zhihui-gateway","total_in_flight":0,"in_flight":{},"draining":true}\n200'; return 28 ;;
+                    missing-draining) printf '{"service":"zhihui-gateway","total_in_flight":0,"in_flight":{}}\n200'; return ;;
+                    fake-draining) printf '{"service":"zhihui-gateway","total_in_flight":0,"in_flight":{},"draining":1}\n200'; return ;;
+                    conflict) printf '{"service":"zhihui-gateway","total_in_flight":0,"in_flight":{"read":1},"draining":true}\n200'; return ;;
+                    stream) if [[ "$(cat clock)" == 0 ]]; then count=1; fi ;;
+                esac
+            elif [[ "$TEST_FAULT" == foreign-drain ]]; then admission=true
+            elif [[ "$TEST_FAULT" == ongoing && "$(cat clock)" != 2000 ]]; then count=1
+            fi
+            echo "main $admission $count $(candidate_route)" >> events
+            printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{"inference_stream":%s},"draining":%s}\n200' "$count" "$count" "$admission" ;;
+        *7866/api/release*)
+            case "$TEST_FAULT" in
+                old-version) version=1.2.30 ;;
+                replaced-on-release) : > replaced; version=1.2.2 ;;
+                invalid-release) printf '{"service":"zhihui-gateway","version":"1.2.2","release_id":"v1.2.3"}\n200'; return ;;
+                stopped) if [[ ! -f main-started ]]; then return 7; fi ;;
+                previous-release) if [[ ! -f main-started ]]; then version=1.2.2; fi ;;
+                unreadable|late-release)
+                    if [[ "$TEST_FAULT" == unreadable || "$(<clock)" == 0 ]]; then
+                        echo unreadable >> events
+                        return 28
+                    fi ;;
+            esac
+            echo "release $version" >> events
+            printf '{"service":"zhihui-gateway","version":"%s","release_id":"v%s"}\n200' "$version" "$version" ;;
+        *7865/readyz*)
+            if [[ "$TEST_FAULT" == sick-helper && -f draining ]]; then printf '{"ok":false}\n200'
+            else printf '{"ok":true}\n200'; fi ;;
+        *7866/readyz*)
+            if [[ "$*" == *--max-filesize* ]]; then
+                if [[ "$TEST_FAULT" == sick-main ]]; then echo unready >> events; printf '{"ok":false}\n200'
+                else printf '{"ok":true}\n200'; fi
+            else printf 200; fi ;;
         *) printf 200 ;;
     esac
 }
@@ -364,13 +470,16 @@ class LockedHandoffTests(unittest.TestCase):
     mapping = 'map $host $zhihui_relay_upstream { default http://127.0.0.1:7867; }'
     group = 'upstream zhihui_relay { server 127.0.0.1:7867 max_fails=0; keepalive 64; }'
 
-    def run_rollout(self, *, config=None, proxy=None, fault='', route='old', args=(), expected=1):
+    def run_rollout(self, *, config=None, proxy=None, fault='', route='old', args=(), expected=1,
+                    absent=False, timeout='3', after_action=False, epoch=1):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = config or self.mapping
             proxy = proxy or ('http://zhihui_relay' if config == self.group else '$zhihui_relay_upstream')
             self.assertIn('/run/zh-release.lock', SOURCE)
             files = {
+                # Git Bash 在 Windows 上可能截断过长的 -c 参数。
+                'driver.sh': ROLLOUT_DRIVER,
                 'rollout.sh': SOURCE.replace('/run/zh-release.lock', 'release.lock'),
                 'relay.conf': '# old target 127.0.0.1:7866\n' + config,
                 'site.conf': ('server { location ~ ^/(v1/chat/completions|v2/chat/completions|'
@@ -383,17 +492,25 @@ class LockedHandoffTests(unittest.TestCase):
             for name, body in files.items():
                 (root / name).write_text(body + '\n', encoding='utf-8', newline='\n')
             env = dict(os.environ, TEST_PYTHON=Path(sys.executable).as_posix(),
-                       TEST_FAULT=fault, TEST_ROUTE=route)
-            run = subprocess.run([shutil.which('bash'), '-c', ROLLOUT_DRIVER, 'driver', '1.2.3', *args],
+                       TEST_FAULT=fault, TEST_ROUTE=route, TEST_EPOCH=str(epoch), TEST_ABSENT=str(int(absent)),
+                       WB_ROLLOUT_DRAIN_TIMEOUT=timeout)
+            run = subprocess.run([shutil.which('bash'), 'driver.sh', '1.2.3', *args],
                                  cwd=root, env=env, encoding='utf-8', errors='replace',
                                  capture_output=True, timeout=30)
             events = (root / 'events').read_text(encoding='utf-8').splitlines()
             self.assertEqual(run.returncode, expected, (events, run.stdout, run.stderr))
             record = json.loads((root / 'rollout.jsonl').read_text(encoding='utf-8'))
             self.assertEqual(record['exit'], expected)
+            if route == 'new':
+                self.assertEqual([e for e in events if e.startswith('route ')],
+                                 [f'route old:{epoch + 1}'] if expected == 0 else [])
+                self.assertEqual(json.loads((root / 'route.json').read_text(encoding='utf-8')),
+                                 {'target': 'old', 'epoch': epoch + 1} if expected == 0 else {'target': 'new', 'epoch': epoch})
             actions = [line for line in events if line.startswith(('stop ', 'start ', 'restart '))]
-            if expected:
+            if expected and not after_action:
                 self.assertFalse(any('fake-gateway' in line for line in actions), actions)
+            if absent and expected != 1:
+                self.assertEqual(record['mode'], '重启')
             return events, actions
 
     def test_map_and_named_group_forward_before_stopping_main(self):
@@ -405,13 +522,59 @@ class LockedHandoffTests(unittest.TestCase):
                                            'start fake-gateway new:2', 'stop fake-helper old:3'])
 
     def test_matching_routed_helper_supports_blue_green_recovery_only(self):
-        _, actions = self.run_rollout(route='new', expected=0)
-        self.assertEqual(actions, ['stop fake-gateway new:2', 'start fake-gateway new:2',
-                                   'stop fake-helper old:3'])
+        for fault in ('', 'activating', 'late-release'):
+            with self.subTest(fault=fault):
+                events, actions = self.run_rollout(route='new', fault=fault, expected=0)
+                self.assertEqual(actions, ['stop fake-helper old:2'])
+                self.assertNotIn('begin', events)
+                before = events[:events.index('route old:2')]
+                self.assertIn('release 1.2.3', before)
+                if fault == 'activating':
+                    self.assertIn('state active', before[before.index('state activating'):])
+                elif fault == 'late-release':
+                    self.assertIn('unreadable', before[:before.index('release 1.2.3')])
         for arg in ('--no-blue-green', '--relay-changed'):
             events, actions = self.run_rollout(route='new', args=(arg,))
             self.assertNotIn('maintenance', events)
             self.assertEqual(actions, [])
+
+    def test_retry_checks_epoch_before_disrupting_either_generation(self):
+        maximum = 10**18 - 1
+        events, actions = self.run_rollout(route='new', epoch=maximum - 1, expected=0)
+        self.assertEqual(actions, [f'stop fake-helper old:{maximum}'])
+        self.assertNotIn('begin', events)
+        events, actions = self.run_rollout(epoch=maximum - 2, expected=0)
+        self.assertIn(f'stop fake-gateway new:{maximum - 1}', actions)
+        self.assertEqual(actions[-1], f'stop fake-helper old:{maximum}')
+        for target, epoch in (('new', maximum), ('old', maximum - 1)):
+            with self.subTest(target=target, epoch=epoch):
+                events, actions = self.run_rollout(route=target, epoch=epoch, expected=1)
+                self.assertNotIn('begin', events)
+                self.assertEqual(actions, [])
+
+    def test_rejoining_main_must_keep_identity_and_consistent_version(self):
+        for fault in ('replaced-on-release', 'invalid-release'):
+            with self.subTest(fault=fault):
+                events, actions = self.run_rollout(route='new', fault=fault, timeout='2', expected=2)
+                self.assertNotIn('begin', events)
+                self.assertEqual(actions, [])
+
+    def test_retry_drains_and_restarts_a_confirmed_previous_release_on_the_same_route(self):
+        events, actions = self.run_rollout(route='new', fault='previous-release', expected=0)
+        self.assertEqual(actions, ['stop fake-gateway new:1', 'start fake-gateway new:1',
+                                   'stop fake-helper old:2'])
+        self.assertEqual(events.count('begin'), 1)
+        self.assertIn('release 1.2.2', events[:events.index('begin')])
+        self.assertIn('main true 0 new:1', events[events.index('begin'):events.index(actions[0])])
+        self.assertIn('release 1.2.3', events[events.index(actions[1]):events.index('route old:2')])
+
+    def test_retry_keeps_helper_routed_when_main_release_is_unknown_or_target_is_unready(self):
+        for fault, probe in (('unreadable', 'unreadable'), ('sick-main', 'unready')):
+            with self.subTest(fault=fault):
+                events, actions = self.run_rollout(route='new', fault=fault, timeout='2', expected=2)
+                self.assertGreaterEqual(events.count(probe), 2)
+                self.assertNotIn('begin', events)
+                self.assertEqual(actions, [])
 
     def test_recheck_rejects_drift_and_unavailable_relay_before_prestart(self):
         for fault in ('busy', 'pointer', 'epoch', 'routed', 'direct', 'snippet', 'commented', 'inactive'):
@@ -455,8 +618,102 @@ class LockedHandoffTests(unittest.TestCase):
         self.assertEqual(actions, ['start fake-helper old:1', 'stop fake-helper old:1'])
 
     def test_restart_fallback_rechecks_the_relay_and_preserves_the_old_route(self):
-        _, actions = self.run_rollout(fault='absent', expected=0)
+        _, actions = self.run_rollout(absent=True, expected=0)
         self.assertEqual(actions, ['restart fake-gateway old:1'])
+
+    def test_all_paths_fence_admission_and_drain_a_racing_long_stream(self):
+        for options in ({}, {'args': ('--no-blue-green',)}, {'absent': True}):
+            with self.subTest(options=options):
+                events, actions = self.run_rollout(expected=0, fault='stream', **options)
+                route = 'old:1' if options else 'new:2'
+                command = 'restart' if options else 'stop'
+                before = events[:events.index(f'{command} fake-gateway {route}')]
+                self.assertIn('relay', before[:before.index('begin')])
+                self.assertEqual([event for event in before if event.startswith('main ') or event == 'begin'],
+                                 [f'main false 0 {route}', 'begin', f'main true 1 {route}',
+                                  f'main true 0 {route}', f'main true 0 {route}'])
+                self.assertNotIn('resume', events)
+                self.assertEqual(actions.count(f'{command} fake-gateway {route}'), 1)
+
+    def test_failed_main_drain_resumes_only_our_generation_and_never_stops_main(self):
+        for fault in ('busy-main', 'slow', 'still-open', 'reopened', 'missing-draining', 'fake-draining',
+                      'failed-probe', 'conflict', 'stale-helper', 'sick-helper', 'stale-relay'):
+            with self.subTest(fault=fault):
+                events, actions = self.run_rollout(fault=fault, expected=2)
+                self.assertEqual(actions, ['start fake-helper old:1'])
+                self.assertEqual(events.count('resume'), 1)
+        for fault in ('foreign-drain', 'changed', 'identity', 'signal'):
+            with self.subTest(fault=fault):
+                events, _ = self.run_rollout(fault=fault, expected=2)
+                self.assertNotIn('resume', events)
+                self.assertEqual(events.count('begin'), int(fault == 'changed'))
+
+    def test_restart_and_automatic_fallback_reject_open_or_busy_main(self):
+        for options in ({'args': ('--no-blue-green',)}, {'absent': True}):
+            for fault in ('still-open', 'busy-main', 'slow'):
+                with self.subTest(options=options, fault=fault):
+                    events, _ = self.run_rollout(fault=fault, expected=2, **options)
+                    self.assertIn('main false 0 old:1', events)
+                    self.assertIn('resume', events)
+
+    def test_ordinary_restart_waits_while_serving_and_limits_admission_pause(self):
+        events, _ = self.run_rollout(absent=True, fault='ongoing', expected=0)
+        self.assertEqual([e for e in events[:events.index('begin')] if e.startswith('main ')],
+                         ['main false 1 old:1', 'main false 1 old:1', 'main false 0 old:1'])
+        events, _ = self.run_rollout(absent=True, fault='busy-main', timeout='300', expected=2)
+        self.assertEqual(events.count('main true 2 old:1'), 5)
+        self.assertEqual(events.count('resume'), 1)
+        for fault in ('interrupted', 'interrupted-begin'):
+            events, _ = self.run_rollout(absent=True, fault=fault, expected=143)
+            self.assertEqual(events.count('resume'), 1)
+
+    def test_signal_during_resume_identity_check_preserves_exit_and_reopens_admission(self):
+        for signal, code in (('HUP', 129), ('INT', 130), ('TERM', 143)):
+            with self.subTest(signal=signal):
+                events, actions = self.run_rollout(absent=True, fault=f'resume-{signal}',
+                                                   timeout='1', expected=code)
+                self.assertEqual(actions, [])
+                self.assertIn('attempt 42:33 42:33', events[events.index('begin'):])
+                self.assertEqual(events.count('resume'), 1, events)
+                self.assertIn('main false 0 old:1', events[events.index('resume'):])
+
+    def test_exit_retries_failed_resume_only_for_the_original_generation(self):
+        for fault, actual in (('resume-failed', '42:33'), ('resume-replaced', '42:34')):
+            with self.subTest(fault=fault):
+                events, actions = self.run_rollout(absent=True, fault=fault, timeout='1', expected=2)
+                self.assertEqual(actions, [])
+                self.assertEqual([e for e in events if e.startswith('attempt ') or e == 'exit-retry'],
+                                 ['attempt 42:33 42:33', 'exit-retry', f'attempt 42:33 {actual}'])
+                self.assertEqual(events.count('resume'), int(actual == '42:33'))
+
+    def test_route_version_and_entry_drift_unwind_the_fence(self):
+        for fault in ('route-aba', 'pointer-aba', 'drain-direct'):
+            with self.subTest(fault=fault):
+                events, actions = self.run_rollout(fault=fault)
+                self.assertEqual(actions, ['start fake-helper old:1'])
+                self.assertEqual(events.count('resume'), 1)
+        events, _ = self.run_rollout(fault='broken-relay')
+        self.assertNotIn('begin', events)
+
+    def test_failed_recovery_keeps_the_ready_helper_and_never_repeats_stop(self):
+        for fault in ('old-version', 'sick-main', 'truncated'):
+            with self.subTest(fault=fault):
+                _, actions = self.run_rollout(fault=fault, expected=2 if fault == 'truncated' else 1,
+                                              after_action=True)
+                self.assertEqual(actions, ['start fake-helper old:1', 'stop fake-gateway new:2',
+                                           'start fake-gateway new:2'])
+        events, actions = self.run_rollout(route='new', fault='stopped', expected=0)
+        self.assertEqual(actions, ['start fake-gateway new:1', 'stop fake-helper old:2'])
+        self.assertIn('release 1.2.3', events[events.index(actions[0]):events.index('route old:2')])
+        self.assertNotIn('begin', events)
+
+    def test_invalid_timeout_aborts_before_any_change(self):
+        for timeout in ('0', '01', '330', '-1', '2.5', '2 + 3'):
+            with self.subTest(timeout=timeout):
+                events, actions = self.run_rollout(timeout=timeout, args=('--relay-changed',))
+                self.assertNotIn('maintenance', events)
+                self.assertNotIn('begin', events)
+                self.assertEqual(actions, [])
 
 
 class BlueGreenHandsTheTrafficOverTests(unittest.TestCase):
@@ -486,8 +743,12 @@ class BlueGreenHandsTheTrafficOverTests(unittest.TestCase):
 
     def test_route_moves_before_the_old_instance_stops(self):
         switch = SOURCE.index('    route_switch new')
-        stop = SOURCE.index('    systemctl stop "$GATEWAY" || die')
-        self.assertLess(switch, stop, '必须先把流量切走，再停旧实例')
+        gate = SOURCE.index('    restart_drained_gateway "$version" new')
+        self.assertLess(switch, gate, '必须先把流量切走，再停旧实例')
+        body = SOURCE.split('restart_drained_gateway() {', 1)[1].split('\n}', 1)[0]
+        for command in ('stop', 'restart'):
+            self.assertLess(body.index('drain_main "$target"'), body.index(f'systemctl {command} "$GATEWAY"'))
+        self.assertNotIn('sleep 2', SOURCE[switch:gate])
 
     def test_route_comes_back_after_the_main_instance_is_ready(self):
         ready = SOURCE.index("    step '主实例已就绪，把流量切回来'")
