@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -42,6 +43,22 @@ class HealthInflightProbeTests(unittest.TestCase):
         self.assertEqual(body['in_flight'], {})
         self.assertIs(body['draining'], False)
         self.assertIn('no-store', response.headers.get('cache-control', ''))
+
+    def test_probe_returns_only_public_fields_from_one_snapshot(self):
+        # 让快照与当前空闲状态不同，混用任何一次实时读取都能被发现。
+        sample = {'total_in_flight': 2, 'in_flight': {'inference_stream': 1, 'write': 1},
+                  'draining': True, 'started_at': 123.0, 'shutdown_started': True}
+        with patch.object(drain, 'snapshot', return_value=sample) as snapshot:
+            response = self.client.get(PATH)
+
+        snapshot.assert_called_once_with()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {
+            'service': 'zhihui-gateway',
+            'total_in_flight': 2,
+            'in_flight': {'inference_stream': 1, 'write': 1},
+            'draining': True,
+        })
 
     def test_the_probe_does_not_count_itself(self):
         # 探针若被 DrainMiddleware 计入，计数永远不会是 0，发布脚本就会一直等到上限。

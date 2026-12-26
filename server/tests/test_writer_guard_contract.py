@@ -1,6 +1,8 @@
 """The fixed host writer profile must actually expose the drain contract."""
 from pathlib import Path
+import asyncio
 import hashlib
+import runpy
 import re
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -19,6 +21,316 @@ import migration  # noqa: E402
 import service_gate  # noqa: E402
 import systemd_adapter  # noqa: E402
 from launch_guard import writer_command, writer_environment  # noqa: E402
+
+
+class HelperDrainTests(unittest.TestCase):
+    def setUp(self):
+        self.host = host_adapter.Host.__new__(host_adapter.Host)
+        self.host._bound = mock.Mock()
+        self.host.owned = mock.Mock()
+        self.host.ingress = mock.Mock()
+        self.host.permit = object()
+        self.host._resume_ready = mock.Mock(return_value={'pid': 41})
+        self.host._retry_ready = mock.Mock(return_value={'pid': 41})
+        self.host.identity = mock.Mock()
+        self.host.identity.verify.return_value = {'pid': 42, 'start': 7}
+        self.host.http = mock.Mock()
+        self.host.systemd = mock.Mock()
+        self.running = {'MainPID': '42', 'ActiveState': 'active', 'SubState': 'running',
+                        'ControlGroup': '/system.slice/' + host_adapter.HELPER}
+        self.stopped = {'MainPID': '0', 'ActiveState': 'inactive'}
+        self.host.systemd.show.side_effect = lambda _: (
+            self.stopped if self.host.systemd.command.called else self.running)
+        self.route = self.enterContext(mock.patch.object(
+            host_adapter, '_read_route', return_value={'epoch': 9, 'target': 'old'}))
+        self.sleep = self.enterContext(mock.patch.object(host_adapter.time, 'sleep'))
+        self.busy = {'draining': True, 'total_in_flight': 1}
+        self.idle = {'draining': True, 'total_in_flight': 0}
+        self.live = {'draining': False, 'total_in_flight': 1}
+
+    def test_finishes_admitted_stream_before_stop(self):
+        self.host.http.drain.side_effect = [self.live, self.busy, self.busy, self.idle, self.idle]
+        self.sleep.side_effect = lambda _: self.host.systemd.command.assert_not_called()
+        self.host.stop_helper('record', 'candidate')
+        self.sleep.assert_called_once()
+        get = mock.call(port=7865)
+        self.assertEqual(self.host.http.drain.call_args_list,
+                         [get, mock.call('begin', port=7865), get, get, get])
+        self.host._retry_ready.assert_called_once_with('record', 'candidate', 'helper-stop',
+                                                       expected={'pid': 41})
+        self.host.identity.verify.assert_called_with(42, 'candidate', helper=True,
+                                                     expected={'pid': 42, 'start': 7})
+        self.host.systemd.command.assert_called_once_with(['stop', host_adapter.HELPER])
+
+    def test_stop_waits_for_blocked_asgi_final_send(self):
+        from server import drain
+        from server.tests.test_drain_asgi import receive, scope
+
+        drain.reset_for_tests()
+        self.addCleanup(drain.reset_for_tests)
+        events = []
+
+        async def exercise():
+            blocked = asyncio.Event()
+            release = asyncio.Event()
+
+            async def app(scope, receive, send):
+                await send({'type': 'http.response.start', 'status': 200,
+                            'headers': [(b'content-type', b'text/event-stream')]})
+                await send({'type': 'http.response.body', 'body': b'data: first\n\n', 'more_body': True})
+                await send({'type': 'http.response.body', 'body': b'data: [DONE]\n\n', 'more_body': False})
+
+            async def send(message):
+                if message['type'] == 'http.response.body':
+                    if not message['more_body']:
+                        blocked.set()
+                        await release.wait()
+                    events.append(message['body'])
+
+            def status(action=None, *, port):
+                self.assertEqual(port, 7865)
+                if action is not None:
+                    self.assertEqual(action, 'begin')
+                    drain.begin(persist=False)
+                return drain.snapshot()
+
+            loop = asyncio.get_running_loop()
+            task = asyncio.create_task(drain.DrainMiddleware(app)(scope(), receive, send))
+            await asyncio.wait_for(blocked.wait(), 3)
+            finished = asyncio.run_coroutine_threadsafe
+
+            async def finish():
+                release.set()
+                await task
+
+            def poll(_):
+                self.assertTrue(drain.is_draining())
+                self.assertEqual(drain.in_flight(), {'inference_stream': 1})
+                self.host.systemd.command.assert_not_called()
+                finished(finish(), loop).result(timeout=3)
+
+            self.host.http.drain.side_effect = status
+            self.sleep.side_effect = poll
+            self.host.systemd.command.side_effect = events.append
+            try:
+                await asyncio.wait_for(asyncio.to_thread(self.host.stop_helper, 'record', 'candidate'), 6)
+            finally:
+                release.set()
+                await task
+
+        asyncio.run(exercise())
+        self.sleep.assert_called_once()
+        self.assertEqual(events, [b'data: first\n\n', b'data: [DONE]\n\n', ['stop', host_adapter.HELPER]])
+
+    def test_resume_after_stop_is_idempotent(self):
+        self.host.systemd.show.side_effect = [self.stopped]
+        self.host.stop_helper('record', 'candidate')
+        self.host.http.drain.assert_not_called()
+        self.host.systemd.command.assert_not_called()
+
+    def test_timeout_never_forces_an_active_stream_to_stop(self):
+        self.host.http.drain.return_value = self.busy
+        with mock.patch.object(host_adapter.time, 'monotonic', side_effect=[0, 121]):
+            with self.assertRaisesRegex(host_adapter.Rejected, 'never force-stop'):
+                self.host.stop_helper('record', 'candidate')
+        self.host.systemd.command.assert_not_called()
+
+    def test_refuses_lost_drain_or_new_activity(self):
+        for snapshots in ([self.live, self.live], [self.busy, self.live],
+                          [self.idle, self.idle, self.busy], [self.idle, self.idle, self.live]):
+            with self.subTest(snapshots=snapshots):
+                self.host.http.drain.side_effect = snapshots
+                with self.assertRaises(host_adapter.Rejected):
+                    self.host.stop_helper('record', 'candidate')
+                self.host.systemd.command.assert_not_called()
+
+    def test_route_round_trip_during_drain_blocks_stop(self):
+        self.host.http.drain.return_value = self.idle
+        self.route.side_effect = [self.route.return_value] * 4 + [{'epoch': 11, 'target': 'old'}]
+        with self.assertRaisesRegex(host_adapter.Rejected, 'route changed'):
+            self.host.stop_helper('record', 'candidate')
+        self.host.systemd.command.assert_not_called()
+
+    def test_replaced_helper_blocks_stop(self):
+        self.host.http.drain.return_value = self.busy
+        self.host.identity.verify.side_effect = [{'pid': 42, 'start': 7},
+                                                  host_adapter.Rejected('writer PID generation mismatch')]
+        with self.assertRaisesRegex(host_adapter.Rejected, 'generation mismatch'):
+            self.host.stop_helper('record', 'candidate')
+        self.host.systemd.command.assert_not_called()
+
+    def test_unhealthy_primary_blocks_stop_even_after_zero_count(self):
+        self.host.http.drain.return_value = self.idle
+        self.host._retry_ready.side_effect = host_adapter.Rejected('primary unavailable')
+        with self.assertRaisesRegex(host_adapter.Rejected, 'primary unavailable'):
+            self.host.stop_helper('record', 'candidate')
+        self.host.systemd.command.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux maintenance adapter')
+    def test_drain_client_restricts_ports_and_checks_totals(self):
+        module = runpy.run_path(str(OPS.parent / 'container-maintenance' / 'maintenance.py'))
+        client = module['Host'].__new__(module['Host'])
+        client.http = mock.Mock(return_value=(200, b'{"draining":true,"total_in_flight":0,"in_flight":{}}'))
+        for port in (7867, 7863, 7865.0, '7865'):
+            with self.assertRaises(module['Failure']):
+                client.drain(port=port)
+        client.http.assert_not_called()
+        client.drain()
+        client.http.assert_called_once_with(7866, '/api/system/drain', 'GET', None, authenticated=True)
+        client.drain('begin', port=7865)
+        client.http.assert_called_with(7865, '/api/system/drain', 'POST', {'action': 'begin'},
+                                       authenticated=True)
+        client.http.return_value = (200, b'{"draining":true,"total_in_flight":0,"in_flight":{"read":1}}')
+        with self.assertRaises(module['Failure']):
+            client.drain(port=7865)
+
+
+class RollingRecoveryTests(unittest.TestCase):
+    """Run fresh controllers against the same serialized journal across faults."""
+
+    def setUp(self):
+        self.permit = object()
+        self.paths = SimpleNamespace(floor=Path('state/floor'), releases=Path('releases'))
+        self.candidate = SimpleNamespace(root=self.paths.releases / 'next', manifest_sha256='a' * 64)
+        self.guard = SimpleNamespace(paths=self.paths, lock=object(),
+                                     inspect_release=lambda _: self.candidate)
+        self.authority = SimpleNamespace(validate=lambda permit: self.assertIs(permit, self.permit))
+        self.record = {'schema': 'zhihui.writer-migration', 'version': 2, 'mode': 'rolling',
+                       'transaction': 'test', 'epoch': 9, 'phase': 'rolling-routed-main',
+                       'predecessor': 'old', 'predecessor_sha256': 'b' * 64,
+                       'candidate': 'next', 'candidate_sha256': self.candidate.manifest_sha256,
+                       'failure': None, 'compensation_confirmed': False}
+        self.events = []
+        self.route = self.enterContext(mock.patch.object(
+            host_adapter, '_read_route', return_value={'epoch': 9, 'target': 'old'}))
+        self.marker = mock.Mock()
+        self.marker.exists.return_value = True
+        self.marker.is_symlink.return_value = False
+
+    def controller(self):
+        journal = migration.Journal(self.paths, self.authority, 'test')
+        witness = {'schema': 'zhihui.migration-initialized', 'transaction': 'test'}
+        journal._read = lambda path: migration.canonical(self.record if path == journal.path else witness)
+        journal._atomic = lambda path, raw: self.record.update(migration._json(raw, 'test'))
+        journal._timing = self.events.append
+        host = host_adapter.Host.__new__(host_adapter.Host)
+        host.permit = self.permit
+        host.rolling = True
+        host.ready_identity = None
+        host._bound = mock.Mock(return_value={'mode': 'rolling', 'job_previous_pid': 9,
+                                              'timer_active': True})
+        host.current_release = lambda: self.candidate.root
+        host.owned = mock.Mock()
+        host._ready = mock.Mock(return_value={'pid': 41, 'starttime': 7})
+        host.identity, host.http, host.ingress = mock.Mock(), mock.Mock(), mock.Mock()
+        host.gate, host.startup, host.frontend = mock.Mock(), mock.Mock(), mock.Mock()
+        host.gate.marker.return_value = self.marker
+        host.gate.release.side_effect = lambda _, unit, startup: self.events.append(('release', unit))
+        host.ingress.apply.side_effect = lambda _, variant: self.events.append(variant)
+        host.systemd = mock.Mock()
+        host.systemd.command.side_effect = self.events.append
+        host.systemd.show.side_effect = lambda unit: {
+            host_adapter.HELPER: self.helper,
+            host_adapter.JOB: {'ExecMainCode': '1', 'ExecMainStatus': '0', 'ExecMainPID': '10',
+                               'ActiveState': 'inactive', 'MainPID': '0'},
+            host_adapter.TIMER: {'ActiveState': 'active'},
+        }[unit]
+        return migration.Controller(self.guard, self.guard.lock, journal, host)
+
+    def test_drain_and_stop_timeouts_must_retry_retirement_before_reopening(self):
+        self.helper = {'MainPID': '42', 'ActiveState': 'active', 'SubState': 'running',
+                       'ControlGroup': '/system.slice/' + host_adapter.HELPER}
+        for total, problem in ((1, 'never force-stop'), (0, 'helper did not stop')):
+            controller = self.controller()
+            controller.host.http.drain.return_value = {'draining': True, 'total_in_flight': total}
+            with mock.patch.object(host_adapter.time, 'monotonic', side_effect=[0, 0, 121] if total
+                                   else [0, 0, 0, 0, 91]), self.assertRaisesRegex(host_adapter.Rejected, problem):
+                controller.run(self.permit)
+            self.assertEqual(self.record['phase'], 'rolling-helper-stopping')
+            self.assertEqual(self.record['failure'], 'effect-or-persistence-unconfirmed')
+            self.assertTrue(self.record['compensation_confirmed'])
+            self.assertNotIn('original', self.events)
+            self.assertNotIn(['start', host_adapter.JOB], self.events)
+            self.assertEqual(self.events.count(['stop', host_adapter.HELPER]), int(not total))
+        self.helper = {'MainPID': '0', 'ActiveState': 'inactive'}
+        result = self.controller().run(self.permit)
+        self.assertEqual(result['phase'], 'complete')
+        self.assertIsNone(result['failure'])
+        self.assertFalse(result['compensation_confirmed'])
+        self.assertEqual(self.events.count(['stop', host_adapter.HELPER]), 1)
+        self.assertNotIn(('release', host_adapter.HELPER), self.events)
+        self.assertLess(self.events.index('rolling-helper-stopped'),
+                        self.events.index(('release', host_adapter.MAIN)))
+        self.assertLess(self.events.index(('release', host_adapter.MAIN)), self.events.index('original'))
+
+    def test_failed_compensation_must_be_confirmed_before_retry(self):
+        self.helper = {'MainPID': '0', 'ActiveState': 'inactive'}
+        controller = self.controller()
+        controller.host.stop_helper = mock.Mock(side_effect=host_adapter.Rejected('retirement failed'))
+        controller.host.fence = mock.Mock(side_effect=host_adapter.Rejected('fence unavailable'))
+        with self.assertRaisesRegex(host_adapter.Rejected, 'retirement failed'):
+            controller.run(self.permit)
+        self.assertFalse(self.record['compensation_confirmed'])
+        self.assertEqual(self.record['phase'], 'rolling-helper-stopping')
+        retry = self.controller()
+        retry.host.fence = mock.Mock(side_effect=host_adapter.Rejected('fence unavailable'))
+        retry.host.stop_helper = mock.Mock(return_value=None)
+        with self.assertRaisesRegex(host_adapter.Rejected, 'fence unavailable'):
+            retry.run(self.permit)
+        retry.host.stop_helper.assert_not_called()
+        retry.host.gate.release.assert_not_called()
+        self.assertNotIn('original', self.events)
+        recovered = self.controller().run(self.permit)
+        self.assertEqual(recovered['phase'], 'complete')
+        self.assertLess(self.events.index('fenced'), self.events.index('rolling-helper-stopped'))
+        self.assertLess(self.events.index('rolling-helper-stopped'), self.events.index('original'))
+
+    def test_host_and_journal_modes_must_match_including_legacy_intent(self):
+        host = host_adapter.Host.__new__(host_adapter.Host)
+        legacy = {k: self.record[k] for k in ('candidate', 'candidate_sha256', 'predecessor')}
+        host._load = mock.Mock(return_value=legacy)
+        host._bound(legacy)
+        self.assertFalse(host.rolling)
+        with self.assertRaisesRegex(host_adapter.Rejected, 'mode differs'):
+            host._bound(self.record)
+        host._load.return_value = dict(legacy, mode='rolling')
+        with self.assertRaisesRegex(host_adapter.Rejected, 'mode differs'):
+            host._bound(legacy)
+        host._bound(self.record)
+        self.assertTrue(host.rolling)
+
+    def test_first_install_prepares_a_fenced_host_intent_even_with_a_relay(self):
+        controller = self.controller()
+        controller.first_install = mock.Mock()
+        controller.host.preflight = mock.Mock(return_value=None)
+        controller.journal.create = mock.Mock()
+        controller.prepare(self.permit, 'bootstrap', self.candidate.root)
+        controller.host.preflight.assert_called_once_with(self.candidate, self.candidate, False)
+        controller.journal.create.assert_called_once_with(
+            self.permit, 'bootstrap', self.candidate, self.candidate, mode='fenced')
+
+    def test_unknown_failure_cannot_skip_retirement(self):
+        self.helper = {'MainPID': '0', 'ActiveState': 'inactive'}
+        for phase in ('failed', 'ready'):
+            with self.subTest(phase=phase):
+                self.record['phase'] = phase
+                with self.assertRaises(host_adapter.Rejected):
+                    self.controller().run(self.permit)
+                self.assertNotIn('resuming', self.events)
+                self.assertNotIn('original', self.events)
+
+    def test_recheck_retirement_before_publishing_or_releasing_gates(self):
+        for target, pid in (('new', '0'), ('old', '42')):
+            with self.subTest(target=target, pid=pid):
+                self.record['phase'] = 'rolling-helper-stopped'
+                self.route.return_value = {'epoch': 10, 'target': target}
+                self.helper = {'MainPID': pid, 'ActiveState': 'active' if pid != '0' else 'inactive'}
+                controller = self.controller()
+                with self.assertRaises(host_adapter.Rejected):
+                    controller.run(self.permit)
+                controller.host.frontend.activate.assert_not_called()
+                controller.host.gate.release.assert_not_called()
+                self.assertNotIn('original', self.events)
 
 
 class WriterGuardContractTests(unittest.TestCase):
@@ -221,6 +533,34 @@ class WriterGuardContractTests(unittest.TestCase):
             'route_main', 'stop_helper', 'resume', 'verify_complete',
         ])
 
+
+    def test_resumed_controller_binds_the_rechecked_primary_before_reopening(self):
+        primary = {'pid': 41, 'start': 7}
+        replacement = {'pid': 41, 'start': 8}
+        for observed in (primary, replacement):
+            with self.subTest(observed=observed):
+                host = host_adapter.Host.__new__(host_adapter.Host)
+                host.rolling = False
+                host.ready_identity = None  # A new controller has no in-memory readiness result.
+                host._bound = mock.Mock(return_value={'job_previous_pid': 10, 'timer_active': False})
+                host._ready = mock.Mock(side_effect=[primary, observed])
+                host.permit = object()
+                host.frontend, host.startup, host.gate = mock.Mock(), mock.Mock(), mock.Mock()
+                host.systemd, host.ingress = mock.Mock(), mock.Mock()
+                host.systemd.show.return_value = {
+                    'ExecMainCode': '1', 'ExecMainStatus': '0', 'ExecMainPID': '11',
+                    'ActiveState': 'inactive', 'MainPID': '0',
+                }
+                with mock.patch.object(host_adapter.time, 'monotonic', side_effect=[0, 0, 91]), \
+                        mock.patch('builtins.open', mock.mock_open()):
+                    if observed == primary:
+                        host.resume('record', 'candidate')
+                        host.ingress.apply.assert_called_once_with(host.permit, 'original')
+                    else:
+                        with self.assertRaisesRegex(host_adapter.Rejected, 'candidate changed'):
+                            host.resume('record', 'candidate')
+                        host.ingress.apply.assert_not_called()
+                self.assertEqual(host.ready_identity, primary)
 
     def test_resume_ready_retries_transient_protected_state_change(self):
         host = host_adapter.Host.__new__(host_adapter.Host)

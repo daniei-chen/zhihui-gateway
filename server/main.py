@@ -704,11 +704,12 @@ def health_inflight(request: Request):
         loopback = False
     if not loopback:
         return JSONResponse({'error': 'loopback only'}, status_code=403)
+    snapshot = drain.snapshot()
     return JSONResponse({
         'service': 'zhihui-gateway',
-        'total_in_flight': drain.total_in_flight(),
-        'in_flight': drain.in_flight(),
-        'draining': drain.is_draining(),
+        'total_in_flight': snapshot['total_in_flight'],
+        'in_flight': snapshot['in_flight'],
+        'draining': snapshot['draining'],
     }, headers={'Cache-Control': 'no-store'})
 
 

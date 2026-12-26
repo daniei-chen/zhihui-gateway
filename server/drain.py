@@ -47,11 +47,16 @@ def resume() -> bool:
     return True
 
 
+def _snapshot_locked() -> dict:
+    """调用方持有 _lock，状态和分类计数取自同一时刻。"""
+    counts = in_flight()
+    return {'draining': is_draining(), 'shutdown_started': _shutdown_started,
+            'in_flight': counts, 'total_in_flight': sum(counts.values())}
+
+
 def snapshot() -> dict:
     with _lock:
-        return {'draining': is_draining(), 'shutdown_started': _shutdown_started,
-                'started_at': _started_at, 'in_flight': in_flight(),
-                'total_in_flight': total_in_flight()}
+        return {**_snapshot_locked(), 'started_at': _started_at}
 
 
 def is_draining() -> bool:
@@ -127,12 +132,14 @@ async def wait_until_drained(timeout: float, interval: float = 0.1) -> dict:
         {'drained': bool, 'waited_sec': float, 'remaining': dict}
     """
     began = time.monotonic()
-    while total_in_flight() > 0 and (time.monotonic() - began) < timeout:
+    remaining = in_flight()
+    while remaining and (time.monotonic() - began) < timeout:
         await asyncio.sleep(interval)
+        remaining = in_flight()
     return {
-        'drained': total_in_flight() == 0,
+        'drained': not remaining,
         'waited_sec': round(time.monotonic() - began, 3),
-        'remaining': in_flight(),
+        'remaining': remaining,
     }
 
 
@@ -150,15 +157,14 @@ def handoff_snapshot() -> dict:
     写进 `instance_leases.drain_snapshot`，让交接时间线可以事后从 DB 复核，
     不必依赖某一方的日志。**只读聚合**：不改 drain 状态、不改 readyz 语义。
     """
-    return {
-        't_mono': round(time.monotonic(), 6),
-        't_epoch': int(time.time()),
-        'draining': is_draining(),
-        'shutdown_started': _shutdown_started,
-        'readyz_ok': not is_draining(),
-        'in_flight': in_flight(),
-        'total_in_flight': total_in_flight(),
-    }
+    with _lock:
+        state = _snapshot_locked()
+        return {
+            't_mono': round(time.monotonic(), 6),
+            't_epoch': int(time.time()),
+            **state,
+            'readyz_ok': not state['draining'],
+        }
 
 
 def _sync_instance_role(role: str) -> None:

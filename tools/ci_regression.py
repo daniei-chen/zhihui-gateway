@@ -153,6 +153,8 @@ MODULES = (
     "server.tests.test_v007_retention_review",
     "server.tests.test_steward_watchdog",
     "server.tests.test_writer_guard_contract",
+    "server.tests.test_helper_stream_handoff",
+    "server.tests.test_maintenance_drain_receipt",
     "server.tests.test_upstream_alignment_20261123",
     "server.tests.test_usage_token_protocol",
     "server.tests.test_release_pipeline",

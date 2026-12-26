@@ -11,11 +11,37 @@ from __future__ import annotations
 import asyncio
 import sys
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server import drain  # noqa: E402
+
+
+class _InterleavedLock:
+    """在最外层锁的边界模拟其他线程更新，避免靠 sleep 碰竞态。"""
+
+    def __init__(self, *, before=None, after):
+        self.lock = drain._lock
+        self.depth = 0
+        self.before = before
+        self.after = after
+
+    def __enter__(self):
+        if not self.depth and self.before:
+            with mock.patch.object(drain, '_lock', self.lock):
+                self.before()
+        self.lock.acquire()
+        self.depth += 1
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        self.lock.release()
+        if not self.depth:
+            with mock.patch.object(drain, '_lock', self.lock):
+                self.after()
 
 
 class DrainCounterTest(unittest.TestCase):
@@ -58,6 +84,21 @@ class DrainCounterTest(unittest.TestCase):
         self.assertTrue(drain.is_draining())
         self.assertEqual(drain.started_at(), first)
 
+    def test_handoff_samples_state_and_counts_together(self) -> None:
+        with ExitStack() as requests:
+            requests.enter_context(drain.track('inference_stream'))
+            lock = _InterleavedLock(before=lambda: drain.begin(shutdown=True, persist=False),
+                                    after=requests.close)
+            with mock.patch.object(drain, '_lock', lock):
+                result = drain.handoff_snapshot()
+
+        self.assertTrue(result['draining'])
+        self.assertTrue(result['shutdown_started'])
+        self.assertFalse(result['readyz_ok'])
+        self.assertEqual(result['in_flight'], {'inference_stream': 1})
+        self.assertEqual(result['total_in_flight'], 1)
+        self.assertEqual(drain.in_flight(), {})
+
 
 class DrainWaitTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -70,6 +111,26 @@ class DrainWaitTest(unittest.TestCase):
         result = asyncio.run(drain.wait_until_drained(1.0, interval=0.01))
         self.assertTrue(result['drained'])
         self.assertEqual(result['remaining'], {})
+
+    def test_wait_uses_one_sample_even_if_counts_change_after_unlock(self) -> None:
+        for initial in ({}, {'write': 1}):
+            with self.subTest(initial=initial), ExitStack() as requests:
+                if initial:
+                    requests.enter_context(drain.track('write'))
+
+                def toggle_request():
+                    if drain.total_in_flight():
+                        requests.close()
+                    else:
+                        requests.enter_context(drain.track('write'))
+
+                lock = _InterleavedLock(after=toggle_request)
+                with mock.patch.object(drain, '_lock', lock):
+                    result = asyncio.run(drain.wait_until_drained(0))
+
+                self.assertEqual(result['drained'], not initial)
+                self.assertEqual(result['remaining'], initial)
+                self.assertNotEqual(drain.in_flight(), initial)
 
     def test_wait_times_out_with_remaining(self) -> None:
         tracker = drain.track('inference_stream')

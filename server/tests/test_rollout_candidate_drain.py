@@ -33,7 +33,8 @@ keep-alive 污染（`server/rollingrelay.py:109-112`），后者要面板会话
 | `journalctl` 读不到算失败 | 证据缺失被当成干净退出 |
 | 大日志里靠前的截断证据仍能被读到 | `printf | grep -q` 被 SIGPIPE 打断，证据被吃掉 |
 | `Result != success` 算失败 | systemd SIGKILL 被当成正常停止 |
-| 蓝绿路径把失败透传成退出码 2 + 失败记录 | 排不空也走完统计、记成功 |
+| 蓝绿路径把失败透传成退出码 2 + 失败记录，保留仍在运行的实例 | 外层强停导致在途流截断 |
+| 重试前核对中继路由，候选仍在接流时仅允许同版本蓝绿恢复 | 普通预启动或版本检查失败误停线上服务 |
 
 测试用假的 `curl`/`systemctl`/`journalctl` 复现这条路径：不碰 systemd、nginx、
 真实发布树，也不需要 root。其中的「长流」用真实时钟跑一个可调时长的后台进程，
@@ -41,10 +42,12 @@ keep-alive 污染（`server/rollingrelay.py:109-112`），后者要面板会话
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,12 +60,21 @@ SOURCE = SCRIPT.read_text(encoding='utf-8')
 
 BASH = shutil.which('bash')
 
-DRIVER = r'''
+BOOTSTRAP = r'''
 set -uo pipefail
 # 只取函数定义：脚本底部的 BASH_SOURCE 守卫保证不会执行 main。
 . "$ROLLOUT_SCRIPT"
+python3() { "$TEST_PYTHON" "$@"; }
 HELPER=fake-helper
 CANDIDATE_PORT=7865
+GATEWAY=fake-gateway
+DATA_DIR="$PWD"
+ROUTE_FILE="$PWD/relay-route.json"
+ROLLOUT_LOG="$PWD/rollout.jsonl"
+printf '{"epoch":1,"target":"%s"}\n' "${TEST_ROUTE:-old}" > "$ROUTE_FILE"
+'''
+
+DRIVER = BOOTSTRAP + r'''
 DRAIN_TIMEOUT="${TEST_DRAIN_TIMEOUT:-5}"
 POLLS="$PWD/polls"
 : > "$POLLS"
@@ -84,10 +96,17 @@ journalctl() {
 }
 curl() {
     printf '%s\n' "$*" >> "$PWD/curl.log"
+    if [ -n "${TEST_CHANGED_ROUTE:-}" ]; then
+        printf '{"epoch":2,"target":"%s"}' "$TEST_CHANGED_ROUTE" > "$ROUTE_FILE"
+    fi
+    if [ -n "${TEST_RAW_PROBE:-}" ]; then
+        printf '%s\n%s' "$TEST_RAW_PROBE" "${TEST_HTTP_STATUS:-200}"
+        return "${TEST_CURL_EXIT:-0}"
+    fi
     n=$(( $(cat "$POLLS" 2>/dev/null || echo 0) + 1 ))
     printf '%s\n' "$n" > "$POLLS"
     if [ "${TEST_PROBE_MISSING:-0}" = 1 ]; then
-        printf '{"error":"loopback only"}'
+        printf '{"error":"loopback only"}\n403'
         return 0
     fi
     value=$(sed -n "${n}p" "$SEQ")
@@ -97,7 +116,7 @@ curl() {
     if [ "$value" = 0 ]; then
         : > "$PWD/zero_seen"
     fi
-    printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{},"draining":false}' "$value"
+    printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{},"draining":false}\n200' "$value"
 }
 sleep() { :; }
 retire_candidate
@@ -128,6 +147,7 @@ class _DriverCase(unittest.TestCase):
              probe_missing, env):
         (Path(tmp) / 'journal.txt').write_text(journal, encoding='utf-8')
         environment = dict(os.environ,
+                           TEST_PYTHON=Path(sys.executable).as_posix(),
                            ROLLOUT_SCRIPT=str(SCRIPT).replace('\\', '/'),
                            TEST_INFLIGHT=' '.join(str(value) for value in inflight)
                            if isinstance(inflight, (list, tuple)) else str(inflight),
@@ -174,12 +194,38 @@ class RetireCandidateTests(_DriverCase):
         self.assertIn('上限', run.stderr)
         self.assertIn('在途请求', run.stderr)
         self.assertEqual(self.calls(tmp, 'systemctl.log'), [],
-                         '上限到了也不能在这里静默 stop —— 由调用方先记失败再收回端口')
+                         '上限到了必须保留仍在服务的实例')
 
     def test_a_missing_probe_is_a_failure(self):
-        run, _ = self.run_driver(probe_missing=True)
+        run, tmp = self.run_driver(probe_missing=True)
         self.assertEqual(run.returncode_parsed, 1, run.stdout + run.stderr)
         self.assertIn('没有在途判据就不停它', run.stderr)
+        self.assertEqual(self.calls(tmp, 'systemctl.log'), [])
+
+    def test_a_zero_count_requires_complete_successful_unambiguous_evidence(self):
+        good = '{"service":"zhihui-gateway","in_flight":{},"total_in_flight":0}'
+        for options in (
+            {'TEST_HTTP_STATUS': '503'}, {'TEST_CURL_EXIT': '28'},
+            {'TEST_RAW_PROBE': good[:-1]},
+            {'TEST_RAW_PROBE': good.replace(':0}', ':0.5}')},
+            {'TEST_RAW_PROBE': good.replace(':0}', ':false}')},
+            {'TEST_RAW_PROBE': good.replace(':0}', ':7,"total_in_flight":0}')},
+            {'TEST_RAW_PROBE': good.replace('{}', '{"inference_stream":1}')},
+            {'TEST_RAW_PROBE': good.replace('zhihui-gateway', 'other')},
+            {'TEST_RAW_PROBE': '{"nested":' + good + '}'},
+        ):
+            with self.subTest(options=options):
+                run, tmp = self.run_driver(drain_timeout=1, env={'TEST_RAW_PROBE': good, **options})
+                self.assertEqual(run.returncode_parsed, 1, run.stdout + run.stderr)
+                self.assertEqual(self.calls(tmp, 'systemctl.log'), [])
+
+    def test_an_idle_candidate_is_preserved_on_routed_or_changed_generation(self):
+        for options in ({'TEST_ROUTE': 'new'}, {'TEST_ROUTE': 'missing'},
+                        {'TEST_CHANGED_ROUTE': 'new'}, {'TEST_CHANGED_ROUTE': 'old'}):
+            with self.subTest(options=options):
+                run, tmp = self.run_driver(env=options)
+                self.assertEqual(run.returncode_parsed, 1, run.stdout + run.stderr)
+                self.assertEqual(self.calls(tmp, 'systemctl.log'), [])
 
     def test_truncated_streams_after_stop_are_a_failure(self):
         run, _ = self.run_driver(
@@ -225,11 +271,7 @@ class ALongStreamKeepsRunningUntilItFinishesTests(unittest.TestCase):
         seconds = int(os.environ.get('TEST_STREAM_SECONDS', '2'))
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        driver = r'''
-set -uo pipefail
-. "$ROLLOUT_SCRIPT"
-HELPER=fake-helper
-CANDIDATE_PORT=7865
+        driver = BOOTSTRAP + r'''
 DRAIN_TIMEOUT=$((TEST_STREAM_SECONDS + 30))
 ( sleep "$TEST_STREAM_SECONDS"; : > "$PWD/stream.done" ) &
 systemctl() {
@@ -249,7 +291,7 @@ curl() {
     else
         value=1
     fi
-    printf '{"total_in_flight":%s,"in_flight":{}}' "$value"
+    printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{}}\n200' "$value"
 }
 started=$(date +%s)
 retire_candidate
@@ -258,6 +300,7 @@ printf 'RET=%s ELAPSED=%s\n' "$rc" "$(( $(date +%s) - started ))"
 '''
         run = subprocess.run([BASH, '-c', driver], cwd=tmp,
                              env=dict(os.environ,
+                                      TEST_PYTHON=Path(sys.executable).as_posix(),
                                       ROLLOUT_SCRIPT=str(SCRIPT).replace('\\', '/'),
                                       TEST_STREAM_SECONDS=str(seconds)),
                              text=True, encoding='utf-8', errors='replace',
@@ -351,9 +394,9 @@ ROLLOUT_LOG=rollout.jsonl
         self.assertEqual(len(records), 1, records)
         self.assertIn('"exit":2', records[0])
         self.assertIn('在途未排空', records[0])
-        # 失败记录必须先落盘，再收回 7865。
-        self.assertIn('stop fake-helper',
-                      (Path(tmp) / 'systemctl.log').read_text(encoding='utf-8'))
+        # 外层必须保留上次未确认排空的实例。
+        self.assertNotIn('stop fake-helper',
+                         (Path(tmp) / 'systemctl.log').read_text(encoding='utf-8'))
 
 
 class TheOneSecondSleepIsGoneTests(unittest.TestCase):
@@ -369,15 +412,103 @@ class TheOneSecondSleepIsGoneTests(unittest.TestCase):
                          body,
                          '「切流后 sleep 1 就停候选」就是 D-04 本身')
 
-    def test_the_failure_path_records_before_it_stops_the_unit(self):
-        start = SOURCE.index('rollout_blue_green() {')
-        body = SOURCE[start:SOURCE.index('\n}\n', start)]
-        failure = body[body.index('retire_candidate'):]
-        recorded = failure.index('record_rollout')
-        stopped = failure.index('systemctl stop "$HELPER"')
-        self.assertLess(recorded, stopped,
-                        '先落失败记录再收回端口：顺序反了，回收卡住就一条记录都没有')
-        self.assertIn("return 2", failure)
+    def test_failure_records_and_never_repeats_stop(self):
+        body = function('rollout_blue_green')
+        failure = body[body.index('if ! retire_candidate;'):]
+        self.assertLess(failure.index('record_rollout'), failure.index('return 2'))
+        self.assertNotIn('systemctl stop "$HELPER"', failure)
+
+
+PRESTART = BOOTSTRAP + r'''
+DRAIN_TIMEOUT=1
+sleep() { :; }
+seq() { printf 1; }
+journalctl() { :; }
+systemctl() {
+    case "$*" in
+        'cat fake-helper.service') [ "$TEST_STATE" != absent ] ;;
+        'show fake-helper -p ActiveState --value') printf '%s' "$TEST_STATE" ;;
+        'show fake-helper -p Result --value') printf success ;;
+        'is-active --quiet fake-helper') return 0 ;;
+        'start fake-helper') echo start >> events; [ "$TEST_FAILURE" != start ] ;;
+        'stop fake-helper') echo stop >> events ;;
+        *) echo "unexpected $*" >> events; return 98 ;;
+    esac
+}
+curl() {
+    case "$*" in
+        *'/readyz')
+            echo ready >> events
+            if [ "$TEST_FAILURE" = ready ]; then printf 503; else printf 200; fi ;;
+        *'/api/release')
+            echo version >> events
+            printf '{"service":"zhihui-gateway","version":"%s"}\n200' "$TEST_VERSION" ;;
+        *'/api/health/inflight')
+            echo probe >> events
+            if [ "$TEST_FAILURE" = route ]; then
+                printf '{"epoch":2,"target":"new"}' > "$ROUTE_FILE"
+            fi
+            printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{}}\n200' "$TEST_COUNT"
+            [ "$TEST_FAILURE" != probe ] ;;
+        *) echo "unexpected $*" >> events; return 98 ;;
+    esac
+}
+: > events
+'''
+
+
+@unittest.skipUnless(BASH, 'bash is required')
+class CandidatePrestartAndRetryTests(unittest.TestCase):
+    def run_prestart(self, *, state='inactive', route='old', keep=0, count=0,
+                     failure='', version='1.2.3', expected=0):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, ROLLOUT_SCRIPT=SCRIPT.as_posix(),
+                       TEST_PYTHON=Path(sys.executable).as_posix(), TEST_ROUTE=route,
+                       TEST_STATE=state, TEST_COUNT=str(count), TEST_FAILURE=failure,
+                       TEST_VERSION=version, TEST_KEEP=str(keep))
+            run = subprocess.run([BASH, '-c', PRESTART + 'prestart_candidate v1.2.3 "$TEST_KEEP"'],
+                                 cwd=root, env=env, encoding='utf-8', errors='replace',
+                                 capture_output=True, timeout=30)
+            self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+            if expected == 2:
+                record = json.loads((root / 'rollout.jsonl').read_text(encoding='utf-8'))
+                self.assertEqual(record['exit'], 2)
+                self.assertIn('在途未排空', record['note'])
+            return (root / 'events').read_text(encoding='utf-8').splitlines()
+
+    def test_check_only_prestart_stops_after_idle_probe(self):
+        self.assertEqual(self.run_prestart(), ['start', 'ready', 'version', 'probe', 'stop'])
+
+    def test_retry_reaps_idle_candidate_before_start(self):
+        self.assertEqual(self.run_prestart(state='active', keep=1),
+                         ['probe', 'stop', 'start', 'ready', 'version'])
+
+    def test_retry_defers_when_previous_candidate_is_busy_or_uncertain(self):
+        for options in ({'count': 1}, {'failure': 'probe'}, {'failure': 'route'}):
+            with self.subTest(options=options):
+                events = self.run_prestart(state='active', keep=1, expected=2, **options)
+                self.assertTrue(events)
+                self.assertEqual(set(events), {'probe'})
+
+    def test_active_target_is_reused_only_for_matching_blue_green_recovery(self):
+        opts = dict(state='active', route='new')
+        self.assertEqual(self.run_prestart(**opts, keep=1), ['ready', 'version'])
+        self.assertEqual(self.run_prestart(**opts, expected=1), [])
+        self.assertEqual(self.run_prestart(**opts, keep=1, expected=1, failure='ready'), ['ready'])
+        self.assertEqual(self.run_prestart(**opts, keep=1, expected=1, version='1.2.30'),
+                         ['ready', 'version'])
+        self.assertEqual(self.run_prestart(state='absent', route='new', keep=1, expected=1), [])
+
+    def test_failure_cleanup_requires_proof(self):
+        self.assertEqual(self.run_prestart(failure='start', expected=1), ['start'])
+        self.assertEqual(self.run_prestart(state='activating', expected=1), [])
+        for options in ({'failure': 'ready'}, {'version': '1.2.30'}):
+            with self.subTest(options=options):
+                self.assertEqual(self.run_prestart(expected=1, **options)[-2:], ['probe', 'stop'])
+                self.assertEqual(self.run_prestart(expected=1, count=1, **options)[-1:], ['probe'])
+        self.assertEqual(self.run_prestart(expected=1, failure='route'),
+                         ['start', 'ready', 'version', 'probe'])
 
 
 if __name__ == '__main__':

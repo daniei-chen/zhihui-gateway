@@ -62,6 +62,12 @@ awk -v s="$before" 'NR>s && $9 ~ /^5/' "$ACCESS_LOG"
 """
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -248,11 +254,12 @@ class CandidateInstanceRunsBeforeTheRestartTests(unittest.TestCase):
         self.assertIn('线上仍在跑旧代码', SOURCE,
                       '候选实例失败时要明说「线上没动过」，否则调用方会以为已经切了')
 
-    def test_it_stops_the_candidate_on_every_path(self):
-        # 就绪后停、没就绪也停、版本不符也停：三条路径都不能把 7865 留在监听状态。
-        self.assertGreaterEqual(
-            SOURCE.count('systemctl stop "$HELPER"'), 3,
-            '有一条失败路径没有停候选实例，7865 会被留在监听状态')
+    def test_candidate_cleanup_requires_an_idle_check(self):
+        prestart = SOURCE[SOURCE.index('prestart_candidate() {'):SOURCE.index('route_switch() {')]
+        parts = prestart.split('systemctl stop "$HELPER"')
+        self.assertGreater(len(parts), 1)
+        for branch in parts[:-1]:
+            self.assertIn('wait_candidate_idle "$route"', branch)
 
     def test_check_mode_never_starts_it(self):
         check_return = SOURCE.index('体检通过，未做任何改动')
@@ -263,6 +270,193 @@ class CandidateInstanceRunsBeforeTheRestartTests(unittest.TestCase):
     def test_missing_unit_warns_instead_of_blocking(self):
         self.assertIn('跳过这一步', SOURCE,
                       'unit 不存在时应降级为提示，而不是让发布无法进行')
+
+    def test_locked_rechecks_version_route_and_actual_relay_target_before_restart(self):
+        lock = SOURCE.index('flock -n 9')
+        self.assertIn('verify_handoff_state', SOURCE[lock:SOURCE.index('    verify_runtime_config', lock)])
+        guard = SOURCE.split('verify_handoff_state() {', 1)[1].split('\n}', 1)[0]
+        for check in ('verify_relay_target', 'current_release', 'candidate_route'):
+            self.assertIn(check, guard)
+
+
+ROLLOUT_DRIVER = r'''
+. ./rollout.sh
+id() { printf 0; }
+python3() { "$TEST_PYTHON" "$@"; }
+sqlite3() { printf 0; }
+verify_runtime_config() { echo verified >> events; }
+journalctl() { :; }
+chown() { :; }
+seq() { printf 1; }
+restart_relay() { echo maintenance >> events; }
+current_release() { cat pointer; }
+MAPFILE=relay.conf
+SNIPPET=inference.conf
+SITE=site.conf
+DB=manager.db
+DATA_DIR="$PWD"
+ROUTE_FILE=route.json
+ROLLOUT_LOG=rollout.jsonl
+HELPER=fake-helper
+GATEWAY=fake-gateway
+: > "$DB"
+: > events
+echo v1.2.3 > pointer
+printf '{"epoch": 1, "target": "%s"}\n' "$TEST_ROUTE" > "$ROUTE_FILE"
+direct() { sed -i 's/:7867/:7866/g' "$MAPFILE"; }
+flock() {
+    echo locked >> events
+    case "$TEST_FAULT" in
+        busy) return 1 ;;
+        pointer) echo v1.2.30 > pointer ;;
+        epoch) echo '{"epoch":3,"target":"old"}' > "$ROUTE_FILE" ;;
+        routed) echo '{"epoch":2,"target":"new"}' > "$ROUTE_FILE" ;;
+        direct) direct ;;
+        snippet) echo 'proxy_pass http://127.0.0.1:7866;' > "$SNIPPET" ;;
+        commented) echo '# include inference.conf;' > "$SITE" ;;
+        bypass) sed -i 's|location /api/|location = /v1/responses|' "$SITE" ;;
+    esac
+}
+nginx() {
+    [ "$1" = -T ] || return 99
+    echo dump >> events
+    cat "$MAPFILE" "$SITE"
+    if [ "$TEST_FAULT" != omitted ]; then cat "$SNIPPET"; fi
+    [ "$TEST_FAULT" != nginx ]
+}
+sleep() {
+    if [ "$1" = 2 ]; then
+        case "$TEST_FAULT" in
+            late-direct) direct ;;
+            late-route) echo '{"epoch":3,"target":"old"}' > "$ROUTE_FILE" ;;
+        esac
+    fi
+}
+systemctl() {
+    case "$*" in
+        'show fake-helper -p ActiveState --value')
+            if [ "$TEST_ROUTE" = new ]; then printf active; else printf inactive; fi ;;
+        'show fake-helper -p Result --value') printf success ;;
+        'cat fake-helper.service') [ "$TEST_FAULT" != absent ] ;;
+        'is-active --quiet zhihui-rolling-relay')
+            [ "$TEST_FAULT" != inactive ] || ! grep -q locked events ;;
+        stop*|start*|restart*) echo "$* $(candidate_route)" >> events ;;
+        *) return 0 ;;
+    esac
+}
+curl() {
+    case "$*" in
+        *7865/api/release*)
+            if [ "$TEST_FAULT" = prestart-direct ]; then direct; fi
+            printf '{"version":"1.2.3"}\n200' ;;
+        *7865/api/health/inflight*)
+            printf '{"service":"zhihui-gateway","total_in_flight":0,"in_flight":{}}\n200' ;;
+        *7866/api/release*) printf '{"version":"1.2.3"}' ;;
+        *) printf 200 ;;
+    esac
+}
+main "$@"
+'''
+
+
+@unittest.skipUnless(shutil.which('bash'), 'bash is required')
+class LockedHandoffTests(unittest.TestCase):
+    mapping = 'map $host $zhihui_relay_upstream { default http://127.0.0.1:7867; }'
+    group = 'upstream zhihui_relay { server 127.0.0.1:7867 max_fails=0; keepalive 64; }'
+
+    def run_rollout(self, *, config=None, proxy=None, fault='', route='old', args=(), expected=1):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = config or self.mapping
+            proxy = proxy or ('http://zhihui_relay' if config == self.group else '$zhihui_relay_upstream')
+            self.assertIn('/run/zh-release.lock', SOURCE)
+            files = {
+                'rollout.sh': SOURCE.replace('/run/zh-release.lock', 'release.lock'),
+                'relay.conf': '# old target 127.0.0.1:7866\n' + config,
+                'site.conf': ('server { location ~ ^/(v1/chat/completions|v2/chat/completions|'
+                              'v1/responses|v1/messages|v1/messages/count_tokens|v1/models|responses)$ '
+                              '{ include inference.conf; }\n'
+                              'location /v1/ { proxy_pass http://127.0.0.1:7866; }\n'
+                              'location /api/ { proxy_pass http://127.0.0.1:7866; } }'),
+                'inference.conf': f'proxy_pass {proxy};\nproxy_buffering off;',
+            }
+            for name, body in files.items():
+                (root / name).write_text(body + '\n', encoding='utf-8', newline='\n')
+            env = dict(os.environ, TEST_PYTHON=Path(sys.executable).as_posix(),
+                       TEST_FAULT=fault, TEST_ROUTE=route)
+            run = subprocess.run([shutil.which('bash'), '-c', ROLLOUT_DRIVER, 'driver', '1.2.3', *args],
+                                 cwd=root, env=env, encoding='utf-8', errors='replace',
+                                 capture_output=True, timeout=30)
+            events = (root / 'events').read_text(encoding='utf-8').splitlines()
+            self.assertEqual(run.returncode, expected, (events, run.stdout, run.stderr))
+            record = json.loads((root / 'rollout.jsonl').read_text(encoding='utf-8'))
+            self.assertEqual(record['exit'], expected)
+            actions = [line for line in events if line.startswith(('stop ', 'start ', 'restart '))]
+            if expected:
+                self.assertFalse(any('fake-gateway' in line for line in actions), actions)
+            return events, actions
+
+    def test_map_and_named_group_forward_before_stopping_main(self):
+        for config in (self.mapping, self.group):
+            with self.subTest(config=config):
+                events, actions = self.run_rollout(config=config, expected=0)
+                self.assertIn('dump', events[events.index('locked'):events.index('verified')])
+                self.assertEqual(actions, ['start fake-helper old:1', 'stop fake-gateway new:2',
+                                           'start fake-gateway new:2', 'stop fake-helper old:3'])
+
+    def test_matching_routed_helper_supports_blue_green_recovery_only(self):
+        _, actions = self.run_rollout(route='new', expected=0)
+        self.assertEqual(actions, ['stop fake-gateway new:2', 'start fake-gateway new:2',
+                                   'stop fake-helper old:3'])
+        for arg in ('--no-blue-green', '--relay-changed'):
+            events, actions = self.run_rollout(route='new', args=(arg,))
+            self.assertNotIn('maintenance', events)
+            self.assertEqual(actions, [])
+
+    def test_recheck_rejects_drift_and_unavailable_relay_before_prestart(self):
+        for fault in ('busy', 'pointer', 'epoch', 'routed', 'direct', 'snippet', 'commented', 'inactive'):
+            with self.subTest(fault=fault):
+                events, actions = self.run_rollout(fault=fault)
+                self.assertIn('locked', events)
+                self.assertNotIn('verified', events)
+                self.assertEqual(actions, [])
+        for args in (('--no-blue-green',), ('--relay-changed',)):
+            events, actions = self.run_rollout(config=self.group, fault='direct', args=args)
+            self.assertIn('locked', events)
+            self.assertEqual(actions, [])
+
+    def test_ambiguous_or_direct_inference_target_is_rejected(self):
+        for config in (self.mapping.replace('7867', '7866'), self.group.replace('7867', '7866'),
+                       self.mapping.replace('default', 'example.org http://127.0.0.1:7866; default'),
+                       self.group.replace('keepalive', 'server 127.0.0.1:7866; keepalive'),
+                       self.group.replace('keepalive', 'include peers.conf; keepalive')):
+            with self.subTest(config=config):
+                _, actions = self.run_rollout(config=config, proxy=(
+                    'http://zhihui_relay' if config.startswith('upstream ') else '$zhihui_relay_upstream'))
+                self.assertEqual(actions, [])
+        for options in ({'fault': 'nginx'}, {'fault': 'omitted'}, {'proxy': 'http://zhihui_relay'},
+                        {'proxy': 'http://127.0.0.1:7866'}):
+            with self.subTest(options=options):
+                _, actions = self.run_rollout(**options)
+                self.assertEqual(actions, [])
+
+    def test_exact_inference_override_cannot_bypass_the_regex_relay(self):
+        events, actions = self.run_rollout(fault='bypass')
+        self.assertIn('locked', events)
+        self.assertNotIn('verified', events)
+        self.assertEqual(actions, [])
+
+    def test_late_change_after_prestart_or_switch_preserves_main(self):
+        for fault in ('prestart-direct', 'late-route', 'late-direct'):
+            with self.subTest(fault=fault):
+                _, actions = self.run_rollout(fault=fault)
+                self.assertEqual(actions, ['start fake-helper old:1'])
+        _, actions = self.run_rollout(fault='prestart-direct', args=('--no-blue-green',))
+        self.assertEqual(actions, ['start fake-helper old:1', 'stop fake-helper old:1'])
+
+    def test_restart_fallback_rechecks_the_relay_and_preserves_the_old_route(self):
+        _, actions = self.run_rollout(fault='absent', expected=0)
+        self.assertEqual(actions, ['restart fake-gateway old:1'])
 
 
 class BlueGreenHandsTheTrafficOverTests(unittest.TestCase):
@@ -316,8 +510,11 @@ class BlueGreenHandsTheTrafficOverTests(unittest.TestCase):
     def test_route_switch_writes_atomically_and_advances_epoch(self):
         self.assertIn('mv -f "$tmp" "$ROUTE_FILE"', SOURCE)
         self.assertIn('"epoch":%d', SOURCE)
-        self.assertIn("sed -n 's/.*\"epoch\":\\([0-9]*\\).*/\\1/p'", SOURCE,
-                      'epoch 必须从现有文件读出来再 +1，否则中继会当成过期路由')
+        switch = SOURCE.split('route_switch() {', 1)[1].split('\n}', 1)[0]
+        write = switch.index('mv -f "$tmp" "$ROUTE_FILE"')
+        self.assertIn('verify_handoff_state', switch[:write])
+        self.assertIn('verify_handoff_state', switch[write:])
+        self.assertIn('$((epoch + 1))', switch)
 
     def test_pages_are_checked_the_same_way_in_both_paths(self):
         # 页面检查两边共用同一段，避免蓝绿模式漏掉这一环。

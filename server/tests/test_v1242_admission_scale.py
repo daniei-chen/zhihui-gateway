@@ -69,12 +69,22 @@ class RelayRestartScriptTests(unittest.TestCase):
     def test_script_switches_traffic_before_restarting(self):
         path = Path(__file__).parents[2] / 'deploy' / 'relay-restart-safe.sh'
         body = path.read_text(encoding='utf-8')
-        # 顺序即正确性：先摘流量、再重启、就绪后交回
+        # 正常路径要先排空中继连接，再重启并确认就绪，最后排空直连连接。
         direct = body.index('switch_to "$DIRECT"')
-        restart = body.index('systemctl restart')
-        back = body.index('switch_to "$RELAY"')
-        self.assertLess(direct, restart)
-        self.assertLess(restart, back)
+        before, after = body.split('systemctl restart "$UNIT"')
+        self.assertLess(direct, before.index('if ! workers drain; then'))
+        self.assertLess(after.index('if ! ready; then'), after.index('switch_to "$RELAY"'))
+        self.assertLess(after.index('switch_to "$RELAY"'), after.index('if ! workers drain; then'))
+
+    def test_early_return_to_relay_is_only_a_guarded_abort(self):
+        body = (Path(__file__).parents[2] / 'deploy' / 'relay-restart-safe.sh').read_text(encoding='utf-8')
+        before, _ = body.split('systemctl restart "$UNIT"')
+        self.assertEqual(before.count('switch_to "$RELAY"'), 1)
+        fallback = before.split('if ! direct_ready; then', 1)[1]
+        guard = fallback.index('if ready && matches_config "$work/direct"; then')
+        switch = fallback.index('switch_to "$RELAY"')
+        self.assertLess(guard, switch)
+        self.assertEqual(fallback[switch:].split(), ['switch_to', '"$RELAY"', 'fi', 'exit', '1', 'fi'])
 
     def test_script_validates_config_before_reload(self):
         body = (Path(__file__).parents[2] / 'deploy' / 'relay-restart-safe.sh').read_text(encoding='utf-8')
