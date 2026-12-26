@@ -44,6 +44,9 @@ INFERENCE_PATHS = frozenset({'/v1/chat/completions', '/v2/chat/completions',
 # 意味着后端完全不可达；不可达 22 秒确实该判定失败了。
 STARTUP_RETRIES = 6
 STARTUP_RETRY_DELAY = 1.5
+# Only while requests are waiting on a confirmed pre-dispatch drain. All
+# waiters in this relay share the same route-file sampling budget.
+DRAIN_ROUTE_INTERVAL = 0.05
 # 重试需要保留原始请求体。合计预算给单进程 512 MiB 的内存上限留出
 # HTTP 连接以及一次拼接请求体时的临时空间。
 MAX_BUFFERED_BODY = 64 * 1024 * 1024
@@ -181,6 +184,7 @@ class StreamingRelay:
         self.max_body_bytes = max_body_bytes
         self.buffered_body_bytes = 0
         self.epoch, self.target = 0, None
+        self._next_drain_probe = 0.0
         self.accepted, self.transport_errors = 0, 0
         # read 原先给的是 None（永不超时）。对 SSE 来说"不设总时长"是对的 ——
         # 一次回答可以连续流几分钟甚至更久。但 read 在 httpx 里是**相邻两次读之间**
@@ -248,6 +252,31 @@ class StreamingRelay:
             if not event.get('more_body', False):
                 return bytes(buffer)
 
+    async def _wait_for_drain_route(self, previous, delay):
+        """End the backoff early only for a different validated backend.
+
+        Normal requests still read the route at dispatch. A failed speculative
+        read leaves the original retry deadline and route validation in place.
+        No background task outlives the waiting request.
+        """
+        if delay <= 0 or len(self.backends) == 1:
+            await asyncio.sleep(delay)
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + delay
+        while (now := loop.time()) < deadline:
+            if now >= self._next_drain_probe:
+                self._next_drain_probe = now + DRAIN_ROUTE_INTERVAL
+                try:
+                    self.route()
+                except (OSError, RouteError, ValueError, TypeError, RecursionError):
+                    # Never use a malformed document to shorten the backoff.
+                    await asyncio.sleep(max(0, deadline - loop.time()))
+                    return
+            if self.backends.get(self.target) != previous:
+                return
+            await asyncio.sleep(max(0, min(deadline, self._next_drain_probe) - loop.time()))
+
     async def _send_with_startup_retry(self, build):
         """后端正在重启或排空时等它回来，而不是直接把失败甩给调用方。
 
@@ -269,8 +298,10 @@ class StreamingRelay:
         response = None
         try:
             for attempt in range(STARTUP_RETRIES):
+                request = build()
+                backend = self.backends[self.target]
                 try:
-                    response = await self.client.send(build(), stream=True)
+                    response = await self.client.send(request, stream=True)
                 except (httpx.ConnectError, httpx.ConnectTimeout) as error:
                     last = error
                 else:
@@ -291,7 +322,11 @@ class StreamingRelay:
                     last = None
                 if attempt + 1 >= STARTUP_RETRIES:
                     break
-                await asyncio.sleep(STARTUP_RETRY_DELAY * (attempt + 1))
+                delay = STARTUP_RETRY_DELAY * (attempt + 1)
+                if last is None:
+                    await self._wait_for_drain_route(backend, delay)
+                else:
+                    await asyncio.sleep(delay)
         except BaseException:
             # 预读失败（截断、超时）会从这里抛出去交给调用方回 502，但手里这两条
             # 应答必须先还给连接池：池容量就是 `maximum`，每漏一条就少一个名额，
@@ -409,7 +444,7 @@ class StreamingRelay:
                 def build():
                     # 每轮重试都重新解析路由。发版时路由会从旧实例切到新实例，
                     # 而旧实例正处在排空期；只认第一次捕获的 url，等于对着那扇
-                    # 已经关上的门重试满 6 次（约 31 秒），最后仍把 503 交给调用方。
+                    # 已经关上的门重试满 6 次（累计等待 22.5 秒），最后仍把 503 交给调用方。
                     target_now = select_target()
                     # URL.copy_with preserves the loopback authority even for // paths.
                     url_now = self.backends[target_now].copy_with(

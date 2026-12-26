@@ -1,5 +1,5 @@
 {
-  "base_commit": "28a753b45696b19c6c2e994ab8445f4180805ea4",
+  "base_commit": "948520c910e818a64ededa8603102e477050fa1e",
   "base_release": "v1.6.39",
   "candidate_only": true,
   "database_rollback": false,
@@ -152,7 +152,7 @@
     "server/qtgcore/routers/compat_fixes.py": "de1beb9e34a35d052f5fa807aa88ea667141a712ed36d9dee6c62f3b34809508",
     "server/recoverystate.py": "e586984a633c8c681b8a6c69e36805c122c1d8679696eda48da4b82887104300",
     "server/relay_app.py": "f47a0b750b3441d1d1d44040ee00aed45bef49da52d059d5eede999b4a182ebf",
-    "server/rollingrelay.py": "7356a8509f85e495567857bd4052c05326ae7268f5bc5f936a84e4465c3bb40a",
+    "server/rollingrelay.py": "1a0b58b18d324adb01a670315f0f18bce5b04571c44e6344d7e3a32069449687",
     "server/routers/anthropic.py": "ef614a0d12be1718139696ff737558250a1f4dbce3a7c1dc029cdd4b7ec53b19",
     "server/routers/gateway.py": "aaaadc850ebf0bca0828edda5cf538282ff9fcf20ef670d1432a71b9ef010842",
     "server/routers/portal.py": "f84611892d74b3c72678127b1a23e5c2907838721bf8a4a56183d5ef4a7c2247",
@@ -251,6 +251,7 @@
     "server/tests/test_v12163_throttle_retry_after.py": "633d407ed95be3c9d2f7a9256654ca7596570dbe7504e39f397c3ed61538d201",
     "server/tests/test_v12165_upstream_retry_after.py": "6ff9aedddaaf4fa99a3291f18e29128813b29b3d697bdd30d85e72faf0f5afcd",
     "server/tests/test_v1232_settlement_offload.py": "36538d3d49afcb047bb5a29f2a90b971cac9ce3568449f052ffac64a04f488bc",
+    "server/tests/test_v1258_relay_startup_retry.py": "769219b61f754c1746773593849d6b19d54575be01dbb8c25f2c06a86d8512a0",
     "server/tests/test_v1265_capacity_rejection_hint.py": "c6cdea7e07041fbed08bbe25e651ba06fa99f2a3f57051e23fc264e86dde9b29",
     "server/tests/test_v1279_route_authorization.py": "2a7f74aec07aefa18aa6c9340a359a615dea2424691659d94b7e626192d5caf5",
     "server/tests/test_v133_release_hardening.py": "eef1b05dc0a1b8cbce0cf98541b29c0ab134c5811772551a4694ff46f05549b9",

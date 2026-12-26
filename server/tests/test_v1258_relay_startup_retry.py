@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
@@ -423,3 +424,68 @@ class StartupRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('7866', seen[0])
         self.assertIn('7865', seen[1])
         self.assertEqual(self.relay.transport_errors, 0)
+
+    async def test_waiting_drain_retries_on_new_backend_before_original_deadline(self):
+        attempts = []
+        refused = asyncio.Event()
+
+        async def provider(request):
+            attempts.append((request.url.port, request.content))
+            if len(attempts) == 1:
+                refused.set()
+                return httpx.Response(503, stream=BytesBody(DRAIN_BODY),
+                                      headers={'retry-after': '1', 'content-type': 'application/json'})
+            return httpx.Response(200, stream=BytesBody())
+
+        self._use(provider)
+        with mock.patch.object(rollingrelay, 'STARTUP_RETRY_DELAY', 30):
+            waiting = asyncio.create_task(self._post())
+            await asyncio.wait_for(refused.wait(), 3)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(attempts), 1)
+            self.route.write_text(json.dumps({'epoch': 2, 'target': 'new'}), encoding='utf-8')
+            response = await asyncio.wait_for(waiting, 3)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([port for port, _ in attempts], [7866, 7865])
+        self.assertEqual(attempts[0][1], attempts[1][1])
+        self.assertFalse(any(self.relay.active.values()))
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+
+    async def test_invalid_stale_unchanged_and_alias_routes_keep_the_backoff(self):
+        current = self.relay.backends[self.relay.route()]
+        self.relay.backends['alias'] = current
+        for data in ('{', '{"epoch":0,"target":"new"}', '{"epoch":1,"target":"new"}',
+                     '{"epoch":2,"target":"unknown"}', '{"epoch":2,"target":"old"}',
+                     '{"epoch":3,"target":"alias"}'):
+            with self.subTest(data=data):
+                self.route.write_text(data, encoding='utf-8')
+                self.relay._next_drain_probe = 0.0
+                loop = asyncio.get_running_loop()
+                start = loop.time()
+                await self.relay._wait_for_drain_route(current, 0.08)
+                self.assertGreaterEqual(loop.time() - start, 0.08)
+
+    async def test_waiters_share_the_route_probe_and_cancel_without_retrying(self):
+        current = self.relay.backends[self.relay.route()]
+        with mock.patch.object(rollingrelay, 'DRAIN_ROUTE_INTERVAL', 30), \
+                mock.patch.object(self.relay, 'route', wraps=self.relay.route) as probe:
+            tasks = [asyncio.create_task(self.relay._wait_for_drain_route(current, 60))
+                     for _ in range(32)]
+            await asyncio.sleep(0)
+            self.assertEqual(probe.call_count, 1)
+            for task in tasks:
+                task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            self.assertTrue(all(isinstance(r, asyncio.CancelledError) for r in results))
+            self.assertEqual(probe.call_count, 1)
+
+    async def test_connection_errors_do_not_poll_the_route(self):
+        async def provider(request):
+            raise httpx.ConnectError('synthetic connect failure', request=request)
+
+        self._use(provider)
+        with mock.patch.object(rollingrelay, 'STARTUP_RETRY_DELAY', 0), \
+                mock.patch.object(self.relay, '_wait_for_drain_route') as wait:
+            response = await self._post()
+        self.assertEqual(response.status_code, 502)
+        wait.assert_not_called()
