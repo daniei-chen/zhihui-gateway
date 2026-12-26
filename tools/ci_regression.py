@@ -481,6 +481,7 @@ MODULES = (
     "server.tests.test_v004_trae_pool_safety",
     "server.tests.test_v004_upstream_review",
     "server.tests.test_v006_contracts",
+    "server.tests.test_sse_close",
     "server.tests.test_v006_mixed_load",
     "server.tests.test_v007_adoption",
     "server.tests.test_v007_catalog",

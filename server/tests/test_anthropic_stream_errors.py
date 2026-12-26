@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -36,37 +35,32 @@ class StreamErrorPassthroughTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         from fastapi.testclient import TestClient
 
-        from server import config, db, keysvc
+        from server import budgetowner, config, db, keysvc
+        from server.tests.authorization_test_support import isolated_data
 
-        cls._tmp = tempfile.TemporaryDirectory()
-        cls._dir = Path(cls._tmp.name)
-        cls._orig = (config.DB_PATH, config.USERS_FILE, config.STATIC_DIR)
-        config.DB_PATH = cls._dir / 'se.db'
-        config.USERS_FILE = cls._dir / 'users.json'
-        config.STATIC_DIR = cls._dir / 'no-static'
+        root = cls.enterClassContext(isolated_data())
+        cls.enterClassContext(mock.patch.object(config, 'STATIC_DIR', root / 'no-static'))
+        # identity() 切库时会关掉旧锁，先隔离外层 owner，再按夹具路径清理。
+        cls.enterClassContext(mock.patch.multiple(
+            budgetowner, _owner=None, _pid=None, _file=None, _database=None))
+        fixture_db = str(config.DB_PATH)
+
+        def close_fixture_owner():
+            if budgetowner._database == fixture_db:
+                budgetowner.close()
+
+        cls.addClassCleanup(close_fixture_owner)
         config.USERS_FILE.write_text(json.dumps({
             'secret': 'S' * 64,
             'users': [{'username': 'admin', 'role': 'admin', 'pwd_hash': 'x'}],
             'api_keys': [],
         }), encoding='utf-8')
 
-        db._conn = None
         db.connect()
         from server.main import app
         cls.key = keysvc.create_key(name='stream-error-test')['key']
         cls.c = TestClient(app)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        from server import config, db
-        if db._conn is not None:
-            db._conn.close()
-        db._conn = None
-        config.DB_PATH, config.USERS_FILE, config.STATIC_DIR = cls._orig
-        try:
-            cls._tmp.cleanup()
-        except PermissionError:
-            pass
+        cls.addClassCleanup(cls.c.close)
 
     def _headers(self) -> dict:
         return {'x-api-key': self.key, 'anthropic-version': '2023-06-01'}

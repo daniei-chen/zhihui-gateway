@@ -218,11 +218,14 @@ def _source_identity():
     identity = {'commit': None, 'clean': False, 'files': {
         name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}}
     try:
-        commit = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'],
+        # Windows can lose empty Git configuration values when subprocesses
+        # inherit a restored environment. Give both commands the same snapshot.
+        env = os.environ.copy()
+        commit = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'], env=env,
             capture_output=True, timeout=5, check=True).stdout.decode('ascii').strip()
         status = subprocess.run(['git', '-C', str(root), '-c', 'core.fsmonitor=false',
             'status', '--porcelain', '--untracked-files=all'], capture_output=True,
-            timeout=5, check=True).stdout
+            timeout=5, check=True, env=env).stdout
         if re.fullmatch('[0-9a-f]{40}', commit):
             identity.update(commit=commit, clean=not status)
     except (OSError, ValueError, subprocess.SubprocessError):
