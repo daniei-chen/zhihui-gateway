@@ -1,5 +1,6 @@
 """The fixed host writer profile must actually expose the drain contract."""
 from pathlib import Path
+import asyncio
 import hashlib
 import runpy
 import re
@@ -58,6 +59,66 @@ class HelperDrainTests(unittest.TestCase):
         self.host.identity.verify.assert_called_with(42, 'candidate', helper=True,
                                                      expected={'pid': 42, 'start': 7})
         self.host.systemd.command.assert_called_once_with(['stop', host_adapter.HELPER])
+
+    def test_stop_waits_for_blocked_asgi_final_send(self):
+        from server import drain
+        from server.tests.test_drain_asgi import receive, scope
+
+        drain.reset_for_tests()
+        self.addCleanup(drain.reset_for_tests)
+        events = []
+
+        async def exercise():
+            blocked = asyncio.Event()
+            release = asyncio.Event()
+
+            async def app(scope, receive, send):
+                await send({'type': 'http.response.start', 'status': 200,
+                            'headers': [(b'content-type', b'text/event-stream')]})
+                await send({'type': 'http.response.body', 'body': b'data: first\n\n', 'more_body': True})
+                await send({'type': 'http.response.body', 'body': b'data: [DONE]\n\n', 'more_body': False})
+
+            async def send(message):
+                if message['type'] == 'http.response.body':
+                    if not message['more_body']:
+                        blocked.set()
+                        await release.wait()
+                    events.append(message['body'])
+
+            def status(action=None, *, port):
+                self.assertEqual(port, 7865)
+                if action is not None:
+                    self.assertEqual(action, 'begin')
+                    drain.begin(persist=False)
+                return drain.snapshot()
+
+            loop = asyncio.get_running_loop()
+            task = asyncio.create_task(drain.DrainMiddleware(app)(scope(), receive, send))
+            await asyncio.wait_for(blocked.wait(), 3)
+            finished = asyncio.run_coroutine_threadsafe
+
+            async def finish():
+                release.set()
+                await task
+
+            def poll(_):
+                self.assertTrue(drain.is_draining())
+                self.assertEqual(drain.in_flight(), {'inference_stream': 1})
+                self.host.systemd.command.assert_not_called()
+                finished(finish(), loop).result(timeout=3)
+
+            self.host.http.drain.side_effect = status
+            self.sleep.side_effect = poll
+            self.host.systemd.command.side_effect = events.append
+            try:
+                await asyncio.wait_for(asyncio.to_thread(self.host.stop_helper, 'record', 'candidate'), 6)
+            finally:
+                release.set()
+                await task
+
+        asyncio.run(exercise())
+        self.sleep.assert_called_once()
+        self.assertEqual(events, [b'data: first\n\n', b'data: [DONE]\n\n', ['stop', host_adapter.HELPER]])
 
     def test_resume_after_stop_is_idempotent(self):
         self.host.systemd.show.side_effect = [self.stopped]

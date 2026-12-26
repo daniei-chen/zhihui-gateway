@@ -1,5 +1,5 @@
 {
-  "base_commit": "71c8c36ce0aab621231fe3ea4e7526e8ea54794f",
+  "base_commit": "af735daa3d3de8c07fb5acb84360e97fd9303171",
   "base_release": "v1.6.40",
   "candidate_only": true,
   "database_rollback": false,
@@ -261,7 +261,7 @@
     "server/tests/test_windows_scripts.py": "92a4dc74be058a51fe986f560df33ca4dcd3eab4f68dad9153a42a10cbe9648b",
     "server/tests/test_wirebody.py": "6a2f86e4bd41b171d5510a0ff7a795590dbd4ae11da1f60fd618e19f6539b2a6",
     "server/tests/test_workbuddy_account_diagnostics.py": "49db2c95d41b270ea4a5200aa4ccb1ead4e955d8319cff1db5e0ecf61f6a8d12",
-    "server/tests/test_writer_guard_contract.py": "7dbcf8a12a98a7fc82c66caa347ebd752395cdefdaac4ac71385458f74fdfee4",
+    "server/tests/test_writer_guard_contract.py": "1fb594275225671f37771a342c4a1774f0d4b69344f2ad87c53bbbe206281d5b",
     "server/traffic.py": "91cb5603ccf111dbae595e5a22f1d92acdf070039d72db63a3717639056b26bc",
     "server/upstreamsvc.py": "d581ecc5c056d12045806d1fb478be3ae33c31e4626d785110332eecafb92573",
     "server/wirebody.py": "92f51bd582aba7a0106d767ffdd0666bc0f50051a271bf01f286451f315688f5",
