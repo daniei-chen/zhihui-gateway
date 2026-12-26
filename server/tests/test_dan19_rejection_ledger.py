@@ -85,30 +85,50 @@ class RejectionLedgerTest(unittest.IsolatedAsyncioTestCase):
             time.sleep(0.5)
             return original(*args, **kwargs)
 
-        with mock.patch.object(ledger, 'record', slow_record):
+        with mock.patch.object(ledger, 'record', side_effect=slow_record) as inline_record:
             status, elapsed = await self._reject('dan19-slow-ledger')
 
         self.assertEqual(status, 429)
-        self.assertLess(elapsed, 0.1,
-                        f'拒绝路径仍被账本写入拖住：{elapsed:.3f}s')
-
-        # 慢实现确实被调用过（账本行没有丢），只是不在请求返回路径上。
-        self.assertEqual(
-            db.query_one('SELECT COUNT(*) c FROM request_logs WHERE request_id=?',
-                         ('dan19-slow-ledger',))['c'], 1)
+        inline_record.assert_not_called()
+        # 响应返回后，只有请求日志已提交。后台补账应恰好写入一次。
+        self.assertIsNone(db.query_one('SELECT event_id FROM usage_events WHERE request_id=?',
+                                       ('dan19-slow-ledger',)))
+        logs = db.query('SELECT status, terminal_state FROM request_logs WHERE request_id=?',
+                        ('dan19-slow-ledger',))
+        self.assertEqual([(log['status'], log['terminal_state']) for log in logs],
+                         [(429, 'rejected')])
 
         from server import ledgerbackfill
+        with mock.patch.object(ledger, 'record', wraps=original) as deferred_record:
+            self.assertEqual(ledgerbackfill.backfill(), 1)
+            deferred_record.assert_called_once()
+            self.assertEqual(ledgerbackfill.backfill(), 0)
+            deferred_record.assert_called_once()
+        rows = db.query('SELECT terminal_state, counted FROM usage_events WHERE request_id=?',
+                        ('dan19-slow-ledger',))
+        self.assertEqual([(row['terminal_state'], row['counted']) for row in rows],
+                         [('rejected', 0)])
+        # 最后检查响应时间，让耗时超标时也能核实补账行为。
+        self.assertLess(elapsed, 0.1,
+                        f'拒绝响应超过 100 毫秒，响应前未调用账本写入，实测 {elapsed:.3f}s')
+
+    async def test_failed_backfill_retries_the_same_rejection_once(self) -> None:
+        from server import ledgerbackfill
+
+        request_id = 'dan19-retry'
+        status, _ = await self._reject(request_id)
+        self.assertEqual(status, 429)
+        with mock.patch.object(ledger, 'record', side_effect=OSError('write unavailable')):
+            with self.assertRaisesRegex(OSError, 'write unavailable'):
+                ledgerbackfill.backfill()
+        self.assertIsNone(db.query_one('SELECT event_id FROM usage_events WHERE request_id=?',
+                                       (request_id,)))
         self.assertEqual(ledgerbackfill.backfill(), 1)
-        row = db.query_one('SELECT terminal_state, counted FROM usage_events WHERE request_id=?',
-                           ('dan19-slow-ledger',))
-        self.assertIsNotNone(row, '拒绝请求的不可变账本行没有被补齐')
-        self.assertEqual(row['terminal_state'], 'rejected')
-        self.assertEqual(row['counted'], 0)
-        # 幂等：再补一次不产生第二行。
         self.assertEqual(ledgerbackfill.backfill(), 0)
-        self.assertEqual(
-            db.query_one('SELECT COUNT(*) c FROM usage_events WHERE request_id=?',
-                         ('dan19-slow-ledger',))['c'], 1)
+        rows = db.query('SELECT terminal_state, counted FROM usage_events WHERE request_id=?',
+                        (request_id,))
+        self.assertEqual([(row['terminal_state'], row['counted']) for row in rows],
+                         [('rejected', 0)])
 
     async def test_backfill_replays_a_crash_lost_row_exactly_once(self) -> None:
         """崩溃不丢、重放不重复：只留下 request_logs（持久事实）也能补回账本行。"""
