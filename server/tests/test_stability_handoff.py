@@ -44,6 +44,16 @@ class RelayMaintenanceTest(unittest.TestCase):
             # The procfs proof is exercised below. Here the real shell driver
             # must respect its result before it may stop a service.
             source = re.sub(r'(?ms)^workers\(\) \{.*?^}', '''workers() {
+    if [ -f "$TEST_MAP.during" ]; then
+        echo "direct-$1" >> "$TEST_EVENTS"
+        if [ "$1" = capture ]; then
+            cmp -s "$TEST_MAP.during" "$TEST_MAP" || return 1
+        elif [ "$TEST_RETURN_FAIL" = drift ]; then
+            echo '# concurrent edit' >> "$TEST_MAP"
+        fi
+        [ "$TEST_RETURN_FAIL" != "$1" ]
+        return
+    fi
     printf 'workers-%s\\n' "$1" >> "$TEST_EVENTS"
     if [ "$1" = drain ] && [ "$TEST_DRIFT" = 1 ]; then echo '# concurrent edit' >> "$TEST_MAP"; fi
     [ "$1" != drain ] || [ "${TEST_DRAIN_FAIL:-0}" != 1 ]
@@ -57,10 +67,24 @@ if [ "$1" = -T ]; then
     if [ "$TEST_HARDCODED" = 1 ]; then echo 'proxy_pass http://127.0.0.1:7867;'; fi
 fi
 if [ "$1" = -s ] && [ "$TEST_RELOAD_FAIL" = 1 ]; then exit 1; fi
+if [ -f "$TEST_MAP.during" ] && ! cmp -s "$TEST_MAP.during" "$TEST_MAP"; then
+    if [ "$1" = -s ] && [ "$TEST_RETURN_FAIL" = reload ]; then exit 1; fi
+    if [ "$1" = -t ] && [ "$TEST_RETURN_FAIL" = config ]; then exit 1; fi
+fi
 if [ "$1" = -t ] && [ "${TEST_CONFIG_FAIL:-0}" = 1 ]; then exit 1; fi''',
                 'curl': '''case "$*" in
-    *7866*) printf '%s' "${TEST_DIRECT_CODE:-200}" ;;
-    *) printf '%s' "${TEST_RELAY_CODE:-401}" ;;
+    *7866*)
+        printf '%s' "${TEST_DIRECT_CODE:-200}"
+        if [ -f "$TEST_MAP.probed" ]; then phase=second; else phase=first; fi
+        touch "$TEST_MAP.probed"
+        if [ "$TEST_DIRECT_TIMEOUT" = "$phase" ]; then exit 28; fi ;;
+    *)
+        echo relay-probe >> "$TEST_EVENTS"
+        if ! cmp -s "$TEST_MAP.during" "$TEST_MAP"; then
+            if [ "$TEST_RETURN_FAIL" = unready ]; then printf 503; exit 0; fi
+            if [ "$TEST_RETURN_FAIL" = transport ]; then printf 200; exit 28; fi
+        fi
+        printf '%s' "${TEST_RELAY_CODE:-401}" ;;
 esac''',
                 'systemctl': '''printf 'restart\\n' >> "$TEST_EVENTS"
 cp -p "$TEST_MAP" "$TEST_MAP.during"
@@ -77,6 +101,7 @@ cp -p "$TEST_MAP" "$TEST_MAP.during"
                                     env={**os.environ, 'PATH': str(root / 'bin') + ':' + os.environ['PATH'],
                                          'TEST_EVENTS': str(root / 'events'), 'TEST_MAP': str(mapping),
                                          'TEST_DRIFT': '0', 'TEST_RELOAD_FAIL': '0', 'TEST_HARDCODED': '0',
+                                         'TEST_RETURN_FAIL': '', 'TEST_DIRECT_TIMEOUT': '',
                                          'TEST_GROUP': '1' if 'upstream zhihui_relay' in initial else '', **overrides})
             if initial in (RELAY_GROUP, RELAY_MAP):
                 self.assertEqual(mapping.stat().st_mode & 0o777, 0o600)
@@ -103,8 +128,56 @@ cp -p "$TEST_MAP" "$TEST_MAP.during"
     def test_relay_restarts_only_after_the_old_connections_drain(self):
         result, events, mapping = self.run_maintenance()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertLess(events.index('workers-drain'), events.index('restart'))
+        self.assertEqual(events, ['nginx--T', 'workers-capture', 'nginx--t', 'nginx--s reload',
+                                  'workers-drain', 'restart', 'relay-probe', 'relay-probe',
+                                  'direct-capture', 'nginx--t', 'nginx--s reload', 'direct-drain',
+                                  'relay-probe'])
         self.assertEqual(mapping, RELAY_MAP)
+
+    def test_failed_return_to_relay_keeps_direct_and_stops_rollout(self):
+        for failure in ('capture', 'config', 'reload'):
+            with self.subTest(failure=failure):
+                result, events, mapping = self.run_maintenance(TEST_RETURN_FAIL=failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(events.count('restart'), 1)
+                self.assertIn('direct-capture', events)
+                self.assertNotIn('direct-drain', events)
+                self.assertEqual(mapping, RELAY_MAP.replace(':7867', ':7866'))
+
+    def test_return_barrier_or_recheck_failure_stops_rollout_without_another_switch(self):
+        for failure, message in (('drain', '无法确认直连 nginx 代已排空'),
+                                 ('drift', '直连排空时中继配置发生变化'),
+                                 ('unready', '直连排空后中继未就绪'),
+                                 ('transport', '直连排空后中继未就绪')):
+            with self.subTest(failure=failure):
+                result, events, mapping = self.run_maintenance(initial=RELAY_GROUP, TEST_RETURN_FAIL=failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('完成：', result.stdout)
+                self.assertEqual(events.count('restart'), 1)
+                self.assertEqual(events.count('nginx--s reload'), 2)
+                self.assertIn('direct-drain', events)
+                self.assertEqual(mapping, RELAY_GROUP + ('# concurrent edit\n' if failure == 'drift' else ''))
+
+    def test_direct_timeout_after_http_200_does_not_restart_relay(self):
+        for initial in (RELAY_MAP, RELAY_GROUP):
+            for phase in ('first', 'second'):
+                with self.subTest(initial=initial, phase=phase):
+                    result, events, mapping = self.run_maintenance(
+                        initial=initial, TEST_DIRECT_TIMEOUT=phase)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('restart', events)
+                    self.assertEqual(mapping, initial)
+                    self.assertEqual(events.count('nginx--s reload'), 0 if phase == 'first' else 2)
+                    self.assertEqual('workers-drain' in events, phase == 'second')
+
+    def test_second_direct_timeout_cannot_restore_an_unready_relay(self):
+        result, events, mapping = self.run_maintenance(
+            TEST_DIRECT_TIMEOUT='second', TEST_RELAY_CODE='503')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('restart', events)
+        self.assertEqual(events.count('nginx--s reload'), 1)
+        self.assertEqual(mapping, RELAY_MAP.replace(':7867', ':7866'))
 
     def test_failed_preconditions_keep_the_existing_relay_and_map(self):
         for failure in ({'TEST_HARDCODED': '1'}, {'TEST_DIRECT_CODE': '503'}, {'TEST_CONFIG_FAIL': '1'}):
@@ -150,18 +223,64 @@ cp -p "$TEST_MAP" "$TEST_MAP.during"
 
 
 class InferenceFenceTest(unittest.TestCase):
-    def test_local_fence_keeps_only_the_declared_inference_paths_and_probes(self):
+    ROOTS = ('/v1/chat/completions', '/v2/chat/completions', '/v1/responses', '/responses',
+             '/v1/messages', '/v1/messages/count_tokens', '/v1/models')
+
+    def test_nginx_and_relay_share_only_the_seven_exact_roots(self):
+        from server.rollingrelay import INFERENCE_PATHS
+
+        self.assertCountEqual(INFERENCE_PATHS, self.ROOTS)
+        config = (ROOT / 'deploy/rolling-relay-nginx.conf').read_text(encoding='utf8')
+        config = re.sub(r'#[^\n]*', '', config)
+        blocks = re.findall(r'\blocation\s+([^{]+)\{([^{}]*)\}', config)
+        self.assertEqual(config.count('{'), len(blocks), 'expected flat relay locations')
+        self.assertCountEqual([name.split() for name, _ in blocks],
+                              [['=', path] for path in self.ROOTS])
+        for name, body in blocks:
+            with self.subTest(location=name.strip()):
+                self.assertEqual(re.findall(r'\bproxy_pass\s+([^;\s]+)\s*;', body),
+                                 ['http://127.0.0.1:7867'])
+
+    def test_public_and_loopback_fence_matrix(self):
+        # Read the production rules without importing the Linux-only host tools.
         assignments = {node.targets[0].id: ast.literal_eval(node.value)
                        for node in ast.parse(SOURCE.read_text(encoding='utf8')).body
                        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-                       and node.targets[0].id in {'LOCAL_RULE'}}
-        pattern = assignments['LOCAL_RULE'].decode().partition('!~ ')[2].rpartition(') {')[0]
-        from server.rollingrelay import INFERENCE_PATHS
-        for path in INFERENCE_PATHS | {'/healthz', '/readyz', '/api/healthz', '/api/readyz/'}:
-            self.assertIsNotNone(re.fullmatch(pattern, path), path)
-        for path in ('/api/keys', '/api/users', '/api/settings/gateway-body-limit',
-                     '/v1/unknown', '/v1/models/extra', '/responses/extra', '/workbuddy/admin'):
-            self.assertIsNone(re.fullmatch(pattern, path), path)
+                       and node.targets[0].id in {'PUBLIC_RULE', 'LOCAL_RULE'}}
+        rules = {}
+        for key in ('PUBLIC_RULE', 'LOCAL_RULE'):
+            match = re.fullmatch(r'if \(\$uri (!?~) (\S+)\) \{ return 503; \}',
+                                 assignments[key].decode())
+            self.assertIsNotNone(match, key)
+            rules[key] = match[1], re.compile(match[2])
+
+        def check(path, *, public, local):
+            for key, allowed in (('PUBLIC_RULE', public), ('LOCAL_RULE', local)):
+                with self.subTest(path=path, rule=key):
+                    operator, pattern = rules[key]
+                    # Nginx tests the URI with a regex search, including prefix rules.
+                    matched = pattern.search(path) is not None
+                    self.assertEqual(matched if operator == '!~' else not matched, allowed)
+
+        for path in self.ROOTS:
+            check(path, public=True, local=True)
+            for suffix in ('/', '/extra'):
+                check(path + suffix, public=True, local=False)
+            if path.startswith('/v1/'):
+                for prefix in ('/wb', '/workbuddy'):
+                    check(prefix + path, public=False, local=False)
+        for probe in ('/healthz', '/readyz', '/api/healthz', '/api/readyz'):
+            for suffix in ('', '/'):
+                check(probe + suffix, public=not probe.startswith('/api/'), local=True)
+        for path in ('/api', '/api/login', '/api/keys', '/api/users', '/api/v1/models',
+                     '/api/settings/gateway-body-limit', '/api/system/drain', '/api/readyz/detail',
+                     '/api/portal/login', '/api/portal-admin/users', '/api/usage/token',
+                     '/qoder/v1/models', '/trae/v1/models', '/zpush/poll', '/workbuddy/admin',
+                     '/wb/admin', '/workbuddy/api/keys', '/wb/api/system/drain'):
+            check(path, public=False, local=False)
+        # The public site has direct locations outside the relay. Loopback is stricter.
+        for path in ('/v1/key', '/v1/usage', '/v1/unknown', '/metrics'):
+            check(path, public=True, local=False)
 
 
 @unittest.skipUnless(os.name == 'posix', 'the nginx socket proof uses Linux procfs')
@@ -202,6 +321,30 @@ class RetiringWorkerTest(unittest.TestCase):
         journal = {'nginx_master': {'pid': 1, 'starttime': 1}, 'old_workers': [self.row]}
         self.host.workers = lambda: (journal['nginx_master'], [{**self.row, 'shutting_down': True}])
         self.host.barrier(journal, timeout=0)
+
+    def test_return_barrier_waits_for_direct_stream_even_with_new_workers_serving(self):
+        self.sockets(remote='0100007F:1EBA')  # 127.0.0.1:7866
+        master = {'pid': 1, 'starttime': 1}
+        journal = {'nginx_master': master, 'old_workers': [self.row]}
+        direct = {**self.row, 'shutting_down': True}
+        relay = {'pid': 43, 'starttime': 456, 'shutting_down': False}
+        self.host.workers = mock.Mock(return_value=(master, [direct, relay]))
+        with self.assertRaisesRegex(self.module.Failure, 'old_nginx_workers_alive_no_force_kill'):
+            self.host.barrier(journal, timeout=0)
+
+        def stream_finished(_delay):
+            self.host.identity.return_value = None
+            self.host.workers.return_value = (master, [relay])
+
+        with mock.patch.object(self.module.time, 'sleep', side_effect=stream_finished) as wait:
+            self.host.barrier(journal, timeout=10)
+        wait.assert_called_once()
+
+    def test_changed_nginx_master_invalidates_the_capture(self):
+        journal = {'nginx_master': {'pid': 1, 'starttime': 1}, 'old_workers': [self.row]}
+        self.host.workers = lambda: ({'pid': 1, 'starttime': 2}, [{**self.row, 'shutting_down': True}])
+        with self.assertRaisesRegex(self.module.Failure, 'nginx_master_identity_changed'):
+            self.host.barrier(journal, timeout=0)
 
     def test_live_gateway_connection_and_unknown_socket_remain_in_the_barrier(self):
         for remote in ('0100007F:1EBB', '0100007F:1EBA', '0100007F:1EB9'):

@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -52,6 +53,35 @@ PROC = Path('/proc')
 
 class Failure(RuntimeError):
     pass
+
+
+def _reject_json_constant(value):
+    raise ValueError('non-finite JSON number')
+
+
+def _reject_json_float(value):
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError('non-finite JSON number')
+    return result
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON object key')
+        result[key] = value
+    return result
+
+
+def _load_drain_receipt(raw):
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_json_object,
+                          parse_constant=_reject_json_constant,
+                          parse_float=_reject_json_float)
+    except (UnicodeError, ValueError, RecursionError):
+        raise Failure('invalid_manager_drain_json') from None
 
 
 def digest(raw):
@@ -397,19 +427,25 @@ class Host:
             connection.close()
 
     def drain(self, action=None, *, port=7866):
+        if action not in (None, 'begin', 'resume'):
+            raise Failure('invalid_manager_drain_action')
         if type(port) is not int or port not in (7865, 7866):
             raise Failure('invalid_manager_drain_port')
         code, raw = self.http(port, '/api/system/drain', 'POST' if action else 'GET',
                               {'action': action} if action else None, authenticated=True)
         if code != 200:
             raise Failure('manager_drain_http_failed')
-        value = json.loads(raw)
+        value = _load_drain_receipt(raw)
         if not isinstance(value, dict) or type(value.get('draining')) is not bool:
             raise Failure('invalid_manager_drain_state')
         total = value.get('total_in_flight'); counts = value.get('in_flight')
         if type(total) is not int or total < 0 or not isinstance(counts, dict) or any(
                 type(v) is not int or v < 0 for v in counts.values()) or sum(counts.values()) != total:
             raise Failure('invalid_manager_inflight')
+        if action == 'begin' and value['draining'] is not True:
+            raise Failure('manager_drain_action_mismatch')
+        if action == 'resume' and value['draining'] is not False:
+            raise Failure('manager_drain_action_mismatch')
         return value
 
 

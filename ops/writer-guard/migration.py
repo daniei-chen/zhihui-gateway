@@ -197,7 +197,7 @@ class Controller:
             floor = self.guard.load_floor()
             if not candidate.capabilities.covers(floor.capabilities):
                 raise Rejected('candidate below retained writer floor')
-        self._effect(self.host.preflight, candidate, predecessor)
+        self._effect(self.host.preflight, candidate, predecessor, self.first_install is None)
         if self.first_install is not None:
             self.first_install.prepare(authority, transaction, candidate, predecessor)
         mode = self.host.migration_mode() if self.first_install is None else 'fenced'
@@ -214,6 +214,11 @@ class Controller:
         of blindly repeating an accepted request.
         """
         try:
+            if record.get('failure') and not record['compensation_confirmed']:
+                # No retirement action may run until the failed fence is restored.
+                self._effect(self.host.fence, record)
+                record = self.journal.save(authority, record, record['phase'],
+                                           compensation_confirmed=True)
             if record['phase'] in ('prepared', 'rolling-floor-pending'):
                 if record['phase'] == 'prepared':
                     record = self.journal.save(authority, record, 'rolling-floor-pending')
@@ -308,6 +313,9 @@ class Controller:
                 self._effect(self.host.stop_helper, record, candidate)
                 record = self.journal.save(authority, record, 'rolling-helper-stopped')
 
+            if record['phase'] not in ('rolling-helper-stopped', 'resuming'):
+                # Older failed records have lost their last confirmed phase.
+                raise Rejected('rolling helper retirement has not been confirmed')
             record = self.journal.save(authority, record, 'resuming')
             self._effect(self.host.resume, record, candidate)
             self._effect(self.host.verify_complete, record, candidate)
@@ -326,7 +334,14 @@ class Controller:
                 pass
             try:
                 latest = self.journal.load(authority)
-                self.journal.save(authority, latest, 'failed',
+                # A timeout (or a rename followed by an fsync failure) must
+                # retry from the last durable retirement checkpoint. Do not
+                # replay earlier routing or launch actions on an unknown fault.
+                phase = latest['phase']
+                if phase not in ('rolling-routed-main', 'rolling-helper-stopping',
+                                 'rolling-helper-stopped'):
+                    phase = 'failed'
+                self.journal.save(authority, latest, phase,
                                   failure='effect-or-persistence-unconfirmed',
                                   compensation_confirmed=confirmed)
             except BaseException:

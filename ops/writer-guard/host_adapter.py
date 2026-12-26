@@ -138,6 +138,9 @@ class Host:
 
     def _bound(self, record, candidate=None):
         value = self._load()
+        record_mode = record.get('mode', 'fenced')
+        if record_mode not in ('fenced', 'rolling') or value.get('mode', 'fenced') != record_mode:
+            raise Rejected('host migration mode differs from journal')
         self.rolling = value.get('mode') == 'rolling'
         if any(value[k] != record[k] for k in ('candidate', 'candidate_sha256', 'predecessor')):
             raise Rejected('host intent differs from migration identity')
@@ -146,7 +149,7 @@ class Host:
             raise Rejected('host effect candidate differs from intent')
         return value
 
-    def preflight(self, candidate, predecessor):
+    def preflight(self, candidate, predecessor, allow_rolling=True):
         self.owned()
         self._candidate_capabilities = candidate.capabilities
         self.startup.verify_tools()
@@ -175,7 +178,7 @@ class Host:
             raise Rejected('unknown or additional writer blocks first migration')
         self.http.listeners(identity, allow_helper=self.rolling, expected_port=7866)
         self.http.upstream()
-        self.rolling = self._rolling_available()
+        self.rolling = allow_rolling and self._rolling_available()
         job = self.systemd.show(JOB)
         if job['MainPID'] != '0' or job['ActiveState'] not in ('inactive', 'failed'):
             raise Rejected('scheduled writer must finish before preparation')
@@ -514,6 +517,7 @@ class Host:
     def stop_helper(self, record, candidate):
         """Retire the temporary writer only after its admitted streams finish."""
         self._bound(record, candidate)
+        self.ingress.verify(self.permit, fenced=True)
         route = _read_route()
         if route['target'] != 'old':
             raise Rejected('cannot stop helper before main route is active')
@@ -620,10 +624,25 @@ class Host:
     def _resume_ready(self, record, candidate):
         return self._retry_ready(record, candidate, 'pre-ready', expected=self.ready_identity)
 
+    def _require_retired_helper(self):
+        if _read_route()['target'] != 'old':
+            raise Rejected('rolling completion route is not on primary')
+        helper = self.systemd.show(HELPER)
+        if helper['MainPID'] != '0' or helper['ActiveState'] not in ('inactive', 'failed'):
+            raise Rejected('rolling helper remains active after retirement')
+
     def resume(self, record, candidate):
         original = self._bound(record, candidate)
         # A resumed transaction may have no readiness identity in this process.
         self.ready_identity = self._resume_ready(record, candidate)
+        if self.rolling:
+            self._require_retired_helper()
+            # Compensating a failed retirement can re-block the running
+            # primary. Restore its restart permission only after revalidation.
+            marker = self.gate.marker(MAIN)
+            if marker.exists() or marker.is_symlink():
+                self.ingress.verify(self.permit, fenced=True)
+                self.gate.release(self.permit, MAIN, self.startup)
         self.frontend.activate(self.permit, record, candidate)
         self.frontend.verify(candidate)
         self.startup.verify(JOB)
@@ -642,6 +661,8 @@ class Host:
                     raise Rejected('guarded scheduled reconciliation did not complete')
                 if self._ready(record, candidate) != self.ready_identity:
                     raise Rejected('candidate changed during scheduled verification')
+                if self.rolling:
+                    self._require_retired_helper()
                 self.ingress.apply(self.permit, 'original')
                 self.ingress.verify(self.permit, fenced=False)
                 if original['timer_active']:
@@ -663,11 +684,7 @@ class Host:
         self._retry_ready(record, candidate, 'verify-ready')
         self.frontend.verify(candidate)
         if self.rolling:
-            if _read_route()['target'] != 'old':
-                raise Rejected('rolling completion route is not on primary')
-            helper = self.systemd.show(HELPER)
-            if helper['MainPID'] != '0' or helper['ActiveState'] not in ('inactive', 'failed'):
-                raise Rejected('rolling helper remains active after completion')
+            self._require_retired_helper()
         timer = self.systemd.show(TIMER)
         if timer['ActiveState'] != ('active' if original['timer_active'] else 'inactive'):
             raise Rejected('original timer state not restored')

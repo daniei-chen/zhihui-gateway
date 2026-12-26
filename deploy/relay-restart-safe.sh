@@ -5,9 +5,8 @@
 # 走优雅关闭，会等既有连接（含 nginx 的 keep-alive 空闲连接）自然结束 —— 实测
 # 从发出停止到新进程就绪有约 11 秒的窗口，那段时间所有推理请求得到 502。
 #
-# 做法：入站流量的目标是 map 变量或具名上游组。先切到主服务（直连），reload 之后
-# 新连接不再经过转发层；此时重启转发层不会影响任何在途请求；就绪后再切回来。
-# reload 是平滑的（旧 worker 处理完存量连接才退出），本身不产生中断。
+# 先切到主服务（直连），等旧 worker 排空中继连接后才重启中继。
+# 切回中继后也要等直连期间建立的 SSE 结束，后续发布才能停主服务。
 #
 # 前置条件：/etc/nginx/conf.d/zhihui-relay-upstream.conf 已存在，且
 # 所有推理入口共用 $zhihui_relay_upstream 或 zhihui_relay。
@@ -88,8 +87,12 @@ if active.count(b':7867') != 1 or clean.strip() not in comments.sub(lambda m: b'
 start, end = match.span(1)
 (root / 'direct').write_bytes(config[:start] + b'7866' + config[end:])
 PY
-direct_code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$DIRECT/readyz" || true)
-[ "$direct_code" = 200 ] || { echo '主网关未就绪，中继维护未开始' >&2; exit 1; }
+direct_ready() {
+    local code
+    code=$(curl -q -s --noproxy '*' -o /dev/null -m 5 -w '%{http_code}' "$DIRECT/readyz" 2>/dev/null) || return 1
+    [ "$code" = 200 ]
+}
+direct_ready || { echo '主网关未就绪，中继维护未开始' >&2; exit 1; }
 
 matches_config() {
     [[ -f "$MAP" && ! -L "$MAP" ]] && cmp -s -- "$MAP" "$1" &&
@@ -130,7 +133,7 @@ switch_to() {
 ready() {
     # 401 = 进程已经在监听并处理请求（这个端点需要认证）。
     local code
-    code=$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$RELAY/v1/models" 2>/dev/null || true)
+    code=$(curl -q -s --noproxy '*' -o /dev/null -m 2 -w '%{http_code}' "$RELAY/v1/models" 2>/dev/null) || return 1
     [ "$code" = "401" ] || [ "$code" = "200" ]
 }
 
@@ -144,7 +147,13 @@ fi
 
 echo "2/4 重启 $UNIT"
 matches_config "$work/direct" || { echo '排空时中继配置发生变化，停止重启' >&2; exit 1; }
-[ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$DIRECT/readyz")" = 200 ] || exit 1
+if ! direct_ready; then
+    echo '排空后主网关就绪检查失败，保留中继进程并中止发布' >&2
+    if ready && matches_config "$work/direct"; then
+        switch_to "$RELAY"
+    fi
+    exit 1
+fi
 systemctl restart "$UNIT"
 
 echo "3/4 等转发层就绪"
@@ -159,5 +168,19 @@ fi
 echo "    转发层已就绪"
 
 echo "4/4 把入站流量交回转发层（$RELAY）"
+if ! workers capture; then
+    echo '无法记录直连 nginx 代，保留直连并停止发布' >&2
+    exit 1
+fi
 switch_to "$RELAY"
+# reload 只发出切换信号。旧 worker 仍可能通过 7866 直连主服务。
+if ! workers drain; then
+    echo '无法确认直连 nginx 代已排空，保留两端服务并停止发布' >&2
+    exit 1
+fi
+matches_config "$work/original" || { echo '直连排空时中继配置发生变化，停止发布' >&2; exit 1; }
+if ! ready; then
+    echo '直连排空后中继未就绪，停止发布，请检查推理入口' >&2
+    exit 1
+fi
 echo "完成：转发层已重启，入站已回到转发层"
