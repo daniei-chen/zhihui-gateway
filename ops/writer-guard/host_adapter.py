@@ -622,7 +622,8 @@ class Host:
 
     def resume(self, record, candidate):
         original = self._bound(record, candidate)
-        self._resume_ready(record, candidate)
+        # A resumed transaction may have no readiness identity in this process.
+        self.ready_identity = self._resume_ready(record, candidate)
         self.frontend.activate(self.permit, record, candidate)
         self.frontend.verify(candidate)
         self.startup.verify(JOB)

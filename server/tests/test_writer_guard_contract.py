@@ -323,6 +323,33 @@ class WriterGuardContractTests(unittest.TestCase):
         ])
 
 
+    def test_resumed_controller_binds_the_rechecked_primary_before_reopening(self):
+        primary = {'pid': 41, 'start': 7}
+        replacement = {'pid': 41, 'start': 8}
+        for observed in (primary, replacement):
+            with self.subTest(observed=observed):
+                host = host_adapter.Host.__new__(host_adapter.Host)
+                host.ready_identity = None  # A new controller has no in-memory readiness result.
+                host._bound = mock.Mock(return_value={'job_previous_pid': 10, 'timer_active': False})
+                host._ready = mock.Mock(side_effect=[primary, observed])
+                host.permit = object()
+                host.frontend, host.startup, host.gate = mock.Mock(), mock.Mock(), mock.Mock()
+                host.systemd, host.ingress = mock.Mock(), mock.Mock()
+                host.systemd.show.return_value = {
+                    'ExecMainCode': '1', 'ExecMainStatus': '0', 'ExecMainPID': '11',
+                    'ActiveState': 'inactive', 'MainPID': '0',
+                }
+                with mock.patch.object(host_adapter.time, 'monotonic', side_effect=[0, 0, 91]), \
+                        mock.patch('builtins.open', mock.mock_open()):
+                    if observed == primary:
+                        host.resume('record', 'candidate')
+                        host.ingress.apply.assert_called_once_with(host.permit, 'original')
+                    else:
+                        with self.assertRaisesRegex(host_adapter.Rejected, 'candidate changed'):
+                            host.resume('record', 'candidate')
+                        host.ingress.apply.assert_not_called()
+                self.assertEqual(host.ready_identity, primary)
+
     def test_resume_ready_retries_transient_protected_state_change(self):
         host = host_adapter.Host.__new__(host_adapter.Host)
         expected = object()
