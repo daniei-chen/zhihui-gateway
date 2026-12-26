@@ -4,7 +4,8 @@
 
 这三步以前分开做，而**第三步经常被忘掉**。
 
-漏掉收尾的后果是静默的：门禁文件留着，对应单元下次**连启动都不会尝试**
+现在由 run 恢复门禁和定时器，收尾负责核验。漏检残留门禁的后果是静默的，
+对应单元下次**连启动都不会尝试**
 （`ConditionPathExists=!` 不满足时 systemd 直接 skip，日志只有一句 skipped）。
 
 **一个必须靠人记住的步骤，等于没有这个步骤。**
@@ -22,24 +23,33 @@
 统一 `set -e` 会把这三种情况压成同一个「退出 1」，
 而它们需要的处理完全不同。
 
-## 为什么用 journal 的 phase 等待，而不是猜时间
+## 等待退出并确认事务
 
-`run` 耗时从 20 秒到 2 分钟不等（取决于滚动重启）。猜一个固定 sleep，
-要么白等要么不够。**判据必须是事务自己报的阶段。**
+run 写入 complete 后，退出前仍可能持有收尾核验需要的锁，也可能报错。
+只有本次 run 退出成功且 journal 仍为 complete 才能进入收尾。
 
 ## 本测试守什么
 
 | 不变量 | 破坏后的表现 |
 | --- | --- |
-| 三步都被调用 | 漏掉收尾 → 门禁残留，下次该单元静默不启动 |
-| 不用 `set -e` | 三种失败被压成同一种，收尾失败会让成功发布变失败 |
-| 收尾失败不改退出码 | 同上 |
-| 用 journal phase 等待 | 猜时间 → 要么慢要么误判 |
+| 变更前确认已安装入口支持 verify-complete | 到切换后才发现无法核验 |
+| 三步都被调用 | 漏检残留门禁，下次该单元静默不启动 |
+| 不用 `set -e` | 三种失败被压成同一种，缺少分别处理 |
+| 收尾失败中止，不自动回退 | 错把未核验的发布当成成功 |
+| 等本次 run 退出并复核 journal | 误用旧事务结果，或收尾与 run 争锁 |
 | 事务失败时提前返回 | 白等满超时，掩盖真失败 |
 | 参数缺失时报错 | 空参数会把 `$ROOT` 拼成 releases 目录本身 |
 """
 from __future__ import annotations
 
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -56,7 +66,7 @@ class ItRunsAllThreeStepsTests(unittest.TestCase):
 
     def test_cleanup_is_called(self):
         self.assertIn('post-migration-cleanup.sh', SOURCE,
-                      '漏掉收尾 —— 门禁会残留，而残留是静默的')
+                      '漏掉收尾会错过残留门禁')
 
 
 class PrepareNeedsTwoLayersOfRetryTests(unittest.TestCase):
@@ -132,46 +142,200 @@ class ItKeepsTheThreeFailuresDistinctTests(unittest.TestCase):
 
 
 class ItWaitsOnTheJournalTests(unittest.TestCase):
-    def test_it_reads_phase_from_the_journal(self):
-        """判据必须是事务自己报的阶段，不是猜时间。
-
-        注意转义：bash 里写的是 `grep -q "\\"phase\\":\\"$want\\""`，
-        源码中不存在裸的 `"phase"`。第一版测试就是照字面找的，被自己绊倒。
-        """
-        idx = SOURCE.find('wait_phase()')
-        self.assertGreater(idx, 0, '没有 wait_phase 函数')
-        body = SOURCE[idx:idx + 900]
-        self.assertIn('grep -q', body, 'wait_phase 里没有读 journal')
-        self.assertIn('phase', body, 'wait_phase 没看 phase')
-        self.assertIn('active.json', SOURCE, '没读事务 journal')
-
-    def test_it_stops_early_on_failure(self):
-        idx = SOURCE.find('def wait_phase') if 'def wait_phase' in SOURCE else SOURCE.find('wait_phase()')
-        self.assertGreater(idx, 0)
-        window = SOURCE[idx:idx + 900]
-        self.assertIn('failure', window,
-                      '事务失败时仍等满超时，会把真失败拖成超时')
-
     def test_it_has_a_bounded_timeout(self):
-        """上限必须落在「上限所在的那一行」上。
+        limit = re.search(r'wait_phase\s+complete\s+(\d+)', SOURCE)
+        self.assertIsNotNone(limit, '调用处没有显式上限')
+        self.assertGreater(int(limit[1]), 360, '两次排空、恢复对账和核验可能超过旧观察窗口')
+        self.assertLessEqual(int(limit[1]), 900, '观察上限不能超过 15 分钟')
 
-        原来是 `assertIn('360', SOURCE)` —— 整份脚本里任何一处出现 360 都能满足，
-        注释里的版本号、端口、随机数字都行，等于没断言。改成两句：`wait_phase`
-        的默认上限是个数字，调用处也显式传了上限。
-        """
-        import re
-        default = re.search(r'limit=\$\{2:-(\d+)\}', SOURCE)
-        self.assertIsNotNone(default, 'wait_phase 没有默认上限')
-        limit = int(default.group(1))
-        self.assertGreater(limit, 0, '上限不能是 0')
-        self.assertLessEqual(limit, 900, f'上限 {limit}s 太长，重启窗口会被拖成故障')
-        self.assertRegex(SOURCE, r'wait_phase\s+complete\s+\d+',
-                         '调用处没有显式上限')
+    def test_run_is_detached_and_not_killed_on_timeout(self):
+        self.assertIn('start_new_session=True', SOURCE)
+        self.assertNotRegex(SOURCE, r'\b(kill|terminate)\b')
 
-    def test_run_is_not_killed_on_timeout(self):
-        """事务可能有补偿步骤要跑完，杀了它就断在半路。"""
-        self.assertNotIn('kill ', SOURCE,
-                         '超时时杀掉了 run 进程 —— 补偿可能做到一半')
+
+@unittest.skipUnless(shutil.which('bash'), 'requires Bash')
+class SyntheticRolloutTests(unittest.TestCase):
+    """只在临时目录执行前三步。用真实子进程模拟写出 complete 后仍持锁。"""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='rollout-')))
+        self.journal = self.root / 'writer-state/transactions/test-txn/active.json'
+        self.journal.parent.mkdir(parents=True)
+        deploy = self.root / 'releases/v-test/deploy'
+        deploy.mkdir(parents=True)
+        guard = self.root / 'writer-guard'
+        guard.mkdir()
+        self.calls = self.root / 'calls'
+        (guard / 'migration_entry.py').write_text(r'''
+import json, os, sys, time
+from pathlib import Path
+
+with Path('calls').open('a') as calls:
+    print(*sys.argv[1:], file=calls)
+if sys.argv[1:] == ['supports', 'verify-complete']:
+    assert sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode
+    assert Path(sys.pycache_prefix).resolve() == Path('python-cache').resolve()
+    sys.stdout.buffer.write(bytes.fromhex(os.environ.get('SUPPORT_REPLY', '')))
+    sys.exit(int(os.environ['SUPPORT_RC']))
+
+assert sys.argv[1:] == ['run', 'test-txn']
+Path('locked').touch()
+mode = os.environ['MODE']
+journal = Path('writer-state/transactions/test-txn/active.json')
+record = json.loads(journal.read_bytes())
+record['phase'] = 'resuming' if mode == 'incomplete' else 'complete'
+if mode == 'failed':
+    record['failure'] = 'effect-or-persistence-unconfirmed'
+if mode == 'other':
+    record['transaction'] = 'other-txn'
+if mode == 'other-version':
+    record['candidate'] = 'v-other'
+Path('next').write_text(json.dumps(record))
+Path('next').replace(journal)
+if mode in ('timeout', 'failed'):
+    deadline = time.monotonic() + 6
+    while not Path('parent-returned').exists() and time.monotonic() < deadline:
+        time.sleep(.02)
+else:
+    time.sleep(.15)
+if mode == 'changed':
+    record['phase'] = 'resuming'
+    Path('next').write_text(json.dumps(record))
+    Path('next').replace(journal)
+Path('locked').unlink()
+Path('finished').touch()
+sys.exit(23 if mode == 'nonzero' else 0)
+''', encoding='utf-8')
+        adapters = {
+            'install-resource-budget.sh': 'echo install >> calls',
+            'prepare-retry.sh': '''
+                echo prepare >> calls
+                printf "%s" "$PREPARED" > "writer-state/transactions/$2/active.json"
+            ''',
+            'post-migration-cleanup.sh': '''
+                echo cleanup >> calls
+                echo "$1" >> verified
+                [[ -e finished && ! -e locked && $MODE != verify-failed ]]
+            ''',
+        }
+        for name, body in adapters.items():
+            path = deploy / name
+            path.write_text('#!/bin/bash\n' + body + '\n', encoding='utf-8', newline='\n')
+            path.chmod(0o700)
+        self.record = dict(transaction='test-txn', candidate='v-test', phase='prepared',
+                           failure=None, compensation_confirmed=False)
+        self.verified = self.root / 'verified'
+
+    def rollout(self, mode='ok', *, support_reply=b'verify-complete\n', support_rc=0):
+        script = SOURCE.split('say "步骤 4/4 核对运行时"')[0]
+        script = (script.replace('/opt/workbuddy-manager/', './').replace('/opt/zhihui-release/', './')
+                  .replace('/tmp/rollout-run-', './rollout-run-').replace('/usr/bin/python3', '"$TEST_PYTHON"')
+                  .replace('min(3, remaining)', 'min(.03, remaining)'))
+        self.assertNotRegex(script, r'/opt/|/tmp/|\bcurl\b|\bsystemctl\b')
+        if mode == 'timeout':
+            script = re.sub(r'wait_phase complete \d+', 'wait_phase complete 1', script)
+        (self.root / 'rollout.sh').write_text('PATH=./empty-bin\n' + script, encoding='utf-8', newline='\n')
+        env = {k: os.environ[k] for k in ('SYSTEMROOT', 'TEMP', 'TMP') if k in os.environ}
+        env.update(TEST_PYTHON=Path(sys.executable).as_posix(), PREPARED=json.dumps(self.record),
+                   SUPPORT_REPLY=support_reply.hex(), SUPPORT_RC=str(support_rc),
+                   MODE=mode, WB_DATA_DIR=str(self.root / 'data'))
+        return subprocess.run([shutil.which('bash'), '--noprofile', '--norc', 'rollout.sh', 'v-test', 'test-txn'],
+                              cwd=self.root, env=env, capture_output=True, timeout=10)
+
+    def test_verifies_once_only_after_run_releases_locks(self):
+        result = self.rollout()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(),
+                         ['supports verify-complete', 'install', 'prepare', 'run test-txn', 'cleanup'])
+        self.assertEqual(self.verified.read_text().splitlines(), ['test-txn'])
+
+    def test_support_reply_without_line_ending_is_valid(self):
+        result = self.rollout(support_reply=b'verify-complete')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_installed_entry_never_falls_back_to_candidate(self):
+        candidate = self.root / 'releases/v-test/ops/writer-guard/migration_entry.py'
+        candidate.parent.mkdir(parents=True)
+        (self.root / 'writer-guard/migration_entry.py').rename(candidate)
+        result = self.rollout()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'verify-complete', result.stderr)
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_failed_or_unexpected_support_reply_stops_before_any_change(self):
+        for rc, reply in ((2, b''), (1, b'verify-complete\n'), (0, b''), (0, b'unsupported\n'),
+                          (0, b'verify-complete \n'), (0, b'verify-complete\nextra\n'),
+                          (0, b'verify-complete\n\n'), (0, b'verify-complete\x00\n')):
+            with self.subTest(rc=rc, reply=reply):
+                result = self.rollout(support_reply=reply, support_rc=rc)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'verify-complete', result.stderr)
+                self.assertEqual(self.calls.read_text().splitlines(), ['supports verify-complete'])
+                self.assertFalse(self.journal.exists())
+                self.assertFalse((self.root / 'rollout-run-test-txn.log').exists())
+                self.assertFalse(self.verified.exists())
+                self.calls.unlink()
+
+    def test_stale_complete_before_or_after_prepare_cannot_start_run(self):
+        self.record['phase'] = 'complete'
+        self.journal.write_text(json.dumps(self.record))
+        for stage in ('existing', 'prepared'):
+            with self.subTest(stage=stage):
+                self.assertNotEqual(self.rollout().returncode, 0)
+                self.assertFalse((self.root / 'finished').exists())
+                self.assertFalse(self.verified.exists())
+                self.journal.unlink()
+
+    def test_complete_cannot_override_run_exit_failure(self):
+        result = self.rollout('nonzero')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'rc=23', result.stderr)
+        self.assertFalse(self.verified.exists())
+
+    def wait_for_run_to_finish(self):
+        # 提前返回时，独立子进程还会占用日志，Windows 要等句柄关闭后才能清理目录。
+        finished = self.root / 'finished'
+        log = self.root / 'rollout-run-test-txn.log'
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if finished.exists():
+                try:
+                    log.unlink()
+                except PermissionError:
+                    pass
+                else:
+                    finished.unlink()
+                    return
+            time.sleep(.02)
+        self.fail('模拟 run 未能独立完成')
+
+    def test_zero_exit_requires_complete_for_the_same_transaction(self):
+        for mode in ('incomplete', 'changed', 'other', 'other-version'):
+            with self.subTest(mode=mode):
+                self.assertNotEqual(self.rollout(mode).returncode, 0)
+                self.wait_for_run_to_finish()
+                self.assertFalse(self.verified.exists())
+                self.journal.unlink()
+
+    def test_timeout_and_journal_failure_leave_child_running_without_verification(self):
+        for mode, status in [('timeout', b'rc=2'), ('failed', b'rc=1')]:
+            with self.subTest(mode=mode):
+                result = self.rollout(mode)
+                locked = (self.root / 'locked').exists()
+                parent = self.root / 'parent-returned'
+                parent.touch()
+                self.wait_for_run_to_finish()
+                self.assertTrue(locked, result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(status, result.stdout)
+                self.assertFalse(self.verified.exists())
+                parent.unlink()
+                self.journal.unlink()
+
+    def test_verify_failure_stops_without_retry(self):
+        self.assertNotEqual(self.rollout('verify-failed').returncode, 0)
+        self.assertEqual(self.verified.read_text().splitlines(), ['test-txn'])
 
 
 class ItValidatesArgumentsTests(unittest.TestCase):

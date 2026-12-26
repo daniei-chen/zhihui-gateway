@@ -19,12 +19,12 @@ def arguments(argv):
     if (len(argv) == 3 and argv[0] == 'prepare-first'
             and all(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', v) for v in argv[1:])):
         return argv
-    if argv == ['run-first'] or argv == ['status']:
+    if argv in (['run-first'], ['status'], ['supports', 'verify-complete']):
         return argv
     if (len(argv) == 3 and argv[0] == 'prepare'
             and all(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', v) for v in argv[1:])):
         return argv
-    if (len(argv) == 2 and argv[0] in ('run', 'status')
+    if (len(argv) == 2 and argv[0] in ('run', 'status', 'verify-complete', 'adopt-complete')
             and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', argv[1])):
         return argv
     raise ValueError('finite first-migration command required')
@@ -70,6 +70,10 @@ def main(argv=None):
     maintenance = SimpleNamespace(**runpy.run_path(str(MAINTENANCE)))
     os.umask(0o077)
     paths = Paths.production()
+    if argv[0] == 'supports':
+        Startup(paths, None, None, None).verify_tools()
+        print('verify-complete')
+        return
     authority = Coordination(paths)
     with authority.acquire() as permit:
         systemd, inventory = Systemd(), LinuxInventory()
@@ -100,10 +104,15 @@ def main(argv=None):
         controller = Controller(guard, lock, journal, host, first_install=first)
         startup.verify_tools()
         if argv[0] in ('prepare-first', 'prepare'):
+            controller.check_predecessor(permit, argv[2])
             gate.install(permit)
             result = controller.prepare(permit, argv[2], paths.releases / argv[1])
         elif argv[0] in ('run-first', 'run'):
             result = controller.run(permit)
+        elif argv[0] == 'verify-complete':
+            result = controller.verify_complete(permit)
+        elif argv[0] == 'adopt-complete':
+            result = controller.adopt_complete(permit)
         else:
             result = journal.load(permit)
         import json

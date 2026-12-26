@@ -106,13 +106,37 @@ class ServiceGate:
         self.command(['stop', 'wb-budget-autoreconcile.timer'])
 
     def verify_blocked(self, permit, conditions):
+        self._verify(permit, conditions, released=())
+
+    def verify_released(self, permit, conditions, *, rolling, job_released):
+        """Check live conditions and each unit's expected restart permission."""
+        if rolling and UNITS[1] not in self.units:
+            raise Rejected('rolling completion requires the helper gate')
+        released = (UNITS[0], UNITS[2]) if job_released else (UNITS[0],)
+        self._verify(permit, conditions, released=released)
+
+    def _verify(self, permit, conditions, *, released):
         self._authorized(permit)
+        protected(self.state, self.paths, directory=True)
         for unit in self.units:
             path, marker = self.dropin(unit), self.marker(unit)
             protected(path, self.paths)
-            protected(marker, self.paths)
-            if path.read_bytes() != gate_bytes(marker) or marker.read_bytes() != b'zhihui.writer-start-blocked\n':
+            if path.read_bytes() != gate_bytes(marker):
                 raise Rejected('writer start gate changed')
+            if unit in released:
+                try:
+                    marker.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise Rejected('released writer is still blocked')
+            else:
+                protected(marker, self.paths)
+                info = marker.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or os.name == 'posix' and stat.S_IMODE(info.st_mode) != 0o600
+                        or marker.read_bytes() != b'zhihui.writer-start-blocked\n'):
+                    raise Rejected('writer start gate changed')
             # `conditions` comes from a trusted systemctl adapter, not caller
             # booleans. Require the exact negated file condition in live config.
             if ('ConditionPathExists=!' + str(marker)) not in conditions(unit):

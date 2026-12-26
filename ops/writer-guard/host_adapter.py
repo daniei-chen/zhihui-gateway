@@ -749,10 +749,14 @@ class Host:
             if marker.exists() or marker.is_symlink():
                 self.ingress.verify(self.permit, fenced=True)
                 self.gate.release(self.permit, MAIN, self.startup)
+        self.gate.verify_released(self.permit, self.systemd.conditions,
+                                  rolling=self.rolling, job_released=False)
         self.frontend.activate(self.permit, record, candidate)
         self.frontend.verify(candidate)
         self.startup.verify(JOB)
         self.gate.release(self.permit, JOB, self.startup)
+        self.gate.verify_released(self.permit, self.systemd.conditions,
+                                  rolling=self.rolling, job_released=True)
         self.systemd.command(['start', JOB])
         deadline = time.monotonic() + 90
         attempt = 0
@@ -782,6 +786,8 @@ class Host:
 
         # Only read-only evidence belongs in the retry loop. A timeout after
         # an accepted timer start must not repeat the ingress reload or start.
+        self.gate.verify_released(self.permit, self.systemd.conditions,
+                                  rolling=self.rolling, job_released=True)
         self.ingress.apply(self.permit, 'original')
         self.ingress.verify(self.permit, fenced=False)
         if original['timer_active']:
@@ -798,10 +804,15 @@ class Host:
     def verify_complete(self, record, candidate):
         original = self._bound(record, candidate)
         self.ingress.verify(self.permit, fenced=False)
-        self._retry_ready(record, candidate, 'verify-ready')
+        self._retry_ready(record, candidate, 'verify-ready', expected=self.ready_identity)
         self.frontend.verify(candidate)
         if self.rolling:
             self._require_retired_helper()
+        self.gate.verify_released(self.permit, self.systemd.conditions,
+                                  rolling=self.rolling, job_released=True)
+        self.startup.verify(JOB)
+        if self.systemd.show(JOB)['ActiveState'] == 'failed':
+            raise Rejected('scheduled reconciliation failed')
         timer = self.systemd.show(TIMER)
         if timer['ActiveState'] != ('active' if original['timer_active'] else 'inactive'):
             raise Rejected('original timer state not restored')

@@ -38,6 +38,9 @@ def canonical(value):
 class Journal:
     def __init__(self, paths, authority, transaction=None):
         self.paths, self.authority = paths, authority
+        self.transaction = transaction
+        self.current_path = paths.floor.parent / 'current-transaction.json'
+        self.binding_witness = paths.floor.parent / 'current-transaction-initialized.json'
         self.root = paths.floor.parent / 'migration'
         if transaction is not None:
             if type(transaction) is not str or not _LABEL.fullmatch(transaction):
@@ -63,7 +66,7 @@ class Journal:
             raise Rejected('oversized migration journal')
         return raw
 
-    def _atomic(self, path, raw):
+    def _atomic(self, path, raw, *, create_only=False):
         protected(path.parent, self.paths, directory=True)
         temporary = path.with_name('.migration-' + secrets.token_hex(16) + '.tmp')
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
@@ -72,7 +75,16 @@ class Journal:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, path)
+            if create_only:
+                # Link the fully synced file without replacing a concurrent
+                # publisher's entry. Drop the temporary name before readback.
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    raise Rejected('migration binding already exists') from None
+                temporary.unlink()
+            else:
+                os.replace(temporary, path)
             if os.name == 'posix':
                 dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
@@ -107,12 +119,100 @@ class Journal:
             raise Rejected('invalid migration mode')
         if witness != {'schema': 'zhihui.migration-initialized', 'transaction': value['transaction']}:
             raise Rejected('migration initialization identity mismatch')
+        if self.transaction is not None and value['transaction'] != self.transaction:
+            raise Rejected('migration transaction differs from directory')
         return value
 
-    def create(self, permit, transaction, candidate, predecessor, *, mode='fenced'):
+    def _binding(self, record):
+        return {'schema': 'zhihui.current-migration', 'transaction': record['transaction'],
+                'journal': 'first' if self.transaction is None else 'named',
+                'candidate': record['candidate'], 'candidate_sha256': record['candidate_sha256'],
+                'mode': record.get('mode', 'fenced')}
+
+    def _check_witness(self, permit, *, absent=False):
         self._authorized(permit)
-        if type(transaction) is not str or not _LABEL.fullmatch(transaction):
+        if absent:
+            try:
+                self.binding_witness.lstat()
+            except FileNotFoundError:
+                return
+            raise Rejected('current migration binding is missing after initialization')
+        if self._read(self.binding_witness) != canonical({'schema': 'zhihui.current-migration-initialized'}):
+            raise Rejected('invalid current migration witness')
+
+    def initialize_binding(self, permit, record):
+        # A crash between these two durable writes requires inspection. Never
+        # mistake loss of a modern pointer for an unbound legacy installation.
+        self._check_witness(permit, absent=True)
+        self._atomic(self.binding_witness, canonical({'schema': 'zhihui.current-migration-initialized'}),
+                     create_only=True)
+        self._check_witness(permit)
+        self._atomic(self.current_path, canonical(self._binding(record)), create_only=True)
+
+    def require_current(self, permit, record):
+        self._authorized(permit)
+        self._check_witness(permit)
+        if _json(self._read(self.current_path), 'current migration') != self._binding(record):
+            raise Rejected('migration has been superseded')
+
+    def _history(self):
+        """Yield initialized migration directories, including partial writes."""
+        state = self.paths.floor.parent
+        protected(state, self.paths, directory=True)
+        first = Journal(self.paths, self.authority)
+        if first.root.exists() or first.root.is_symlink():
+            protected(first.root, self.paths, directory=True)
+            if first.path.exists() or (first.root / 'initialized.json').exists():
+                yield first
+        named = state / 'transactions'
+        if not named.exists() and not named.is_symlink():
+            return
+        protected(named, self.paths, directory=True)
+        for directory in named.iterdir():
+            protected(directory, self.paths, directory=True)
+            if any((directory / name).exists() or (directory / name).is_symlink()
+                   for name in ('active.json', 'initialized.json')):
+                yield Journal(self.paths, self.authority, directory.name)
+
+    def previous_completion(self, permit, *, preparing=False):
+        """Only a completed first install or named migration can be superseded."""
+        self._authorized(permit)
+        try:
+            self.current_path.lstat()
+        except FileNotFoundError:
+            self._check_witness(permit, absent=True)
+            if any(not preparing or item.root != self.root for item in self._history()):
+                raise Rejected('migration history requires explicit adoption')
+            return None
+        self._check_witness(permit)
+        binding = _json(self._read(self.current_path), 'current migration')
+        if type(binding) is not dict or type(binding.get('transaction')) is not str:
+            raise Rejected('invalid current transaction binding')
+        if binding.get('journal') not in ('first', 'named'):
+            raise Rejected('current migration journal identity is missing')
+        previous = Journal(self.paths, self.authority,
+                           binding['transaction'] if binding['journal'] == 'named' else None)
+        record = previous.load(permit)
+        if (binding != previous._binding(record) or record['phase'] != 'complete'
+                or record['failure'] is not None or record['compensation_confirmed']):
+            raise Rejected('current migration must be recovered before preparation')
+        return binding
+
+    def check_prepare(self, permit, transaction):
+        """Reserve names across both stores before gate installation or preflight."""
+        self._authorized(permit)
+        if (type(transaction) is not str or not _LABEL.fullmatch(transaction)
+                or self.transaction is not None and self.transaction != transaction):
             raise Rejected('invalid migration transaction')
+        previous = self.previous_completion(permit)
+        for item in self._history():
+            if item.transaction == transaction or (item.transaction is None and (
+                    self.transaction is None or item.load(permit)['transaction'] == transaction)):
+                raise Rejected('migration transaction name already used')
+        return previous
+
+    def create(self, permit, transaction, candidate, predecessor, *, mode='fenced'):
+        previous = self.check_prepare(permit, transaction)
         protected(self.paths.floor.parent, self.paths, directory=True)
         if self.root.parent != self.paths.floor.parent:
             if not self.root.parent.exists():
@@ -139,7 +239,15 @@ class Journal:
                  'predecessor_sha256': predecessor.manifest_sha256,
                  'failure': None, 'compensation_confirmed': False, 'mode': mode}
         self._atomic(self.path, canonical(value))
-        return self.load(permit)
+        prepared = self.load(permit)
+        if self.previous_completion(permit, preparing=True) != previous:
+            raise Rejected('current migration changed during preparation')
+        if previous is None:
+            self.initialize_binding(permit, prepared)
+        else:
+            self._atomic(self.current_path, canonical(self._binding(prepared)))
+        self.require_current(permit, prepared)
+        return prepared
 
     def save(self, permit, expected, phase, **changes):
         self._authorized(permit)
@@ -189,10 +297,21 @@ class Controller:
             raise Rejected('bound release identity drift')
         return release
 
+    def check_predecessor(self, authority, transaction):
+        previous = self.journal.check_prepare(authority, transaction)
+        selected = self.host.current_release()
+        predecessor = self.guard.inspect_release(selected)
+        if previous is not None and (
+                selected != self.guard.paths.releases / previous['candidate']
+                or predecessor.root != selected
+                or predecessor.release_id != previous['candidate']
+                or predecessor.manifest_sha256 != previous['candidate_sha256']):
+            raise Rejected('selected predecessor differs from completed migration')
+        return predecessor
+
     def prepare(self, authority, transaction, candidate_root):
-        self.journal._authorized(authority)
+        predecessor = self.check_predecessor(authority, transaction)
         candidate = self.guard.inspect_release(candidate_root)
-        predecessor = self.guard.inspect_release(self.host.current_release())
         if self.first_install is None:
             floor = self.guard.load_floor()
             if not candidate.capabilities.covers(floor.capabilities):
@@ -361,12 +480,67 @@ class Controller:
                 pass
             raise
 
+    def adopt_complete(self, authority):
+        """Bind an explicitly selected, verified legacy release once under both locks."""
+        journal = self.journal
+        journal._authorized(authority)
+        if journal.transaction is None:
+            raise Rejected('explicit named transaction required')
+
+        def check_history():
+            journal._authorized(authority)
+            journal._check_witness(authority, absent=True)
+            if journal.current_path.exists() or journal.current_path.is_symlink():
+                raise Rejected('current migration already bound')
+            records = {}
+            for item in journal._history():
+                value = item.load(authority)
+                completed = (value['phase'] == 'complete' and value['failure'] is None
+                             and not value['compensation_confirmed'])
+                compensated = (value['phase'] == 'failed' and value['failure'] is not None
+                               and value['compensation_confirmed'])
+                if not (completed or compensated):
+                    raise Rejected('unfinished migration requires inspection')
+                records[item.root] = value
+            return records
+
+        records = check_history()
+        record = records.get(journal.root)
+        if (not record or record['phase'] != 'complete' or record['failure'] is not None
+                or record['compensation_confirmed']):
+            raise Rejected('successful named migration required')
+        candidate = self._release(record, 'candidate')
+        if self.host.current_release() != candidate.root:
+            raise Rejected('completed release is no longer selected')
+        self._effect(self.host.verify_complete, record, candidate)
+        if (check_history() != records or self._release(record, 'candidate').root != candidate.root
+                or self.host.current_release() != candidate.root):
+            raise Rejected('migration history changed during adoption')
+        journal.initialize_binding(authority, record)
+        journal.require_current(authority, record)
+        return record
+
+    def verify_complete(self, authority):
+        """Check the current transaction under the publication and backup locks."""
+        record = self.journal.load(authority)
+        if record['phase'] != 'complete' or record['failure'] or record['compensation_confirmed']:
+            raise Rejected('successful migration completion required')
+        self.journal.require_current(authority, record)
+        candidate = self._release(record, 'candidate')
+        if self.host.current_release() != candidate.root:
+            raise Rejected('completed release is no longer selected')
+        self._effect(self.host.verify_complete, record, candidate)
+        self.journal.require_current(authority, record)
+        if self.journal.load(authority) != record or self.host.current_release() != candidate.root:
+            raise Rejected('completed migration changed during verification')
+        return record
+
     def run(self, authority):
         record = self.journal.load(authority)
-        candidate = self._release(record, 'candidate')
         if record['phase'] == 'complete':
-            self._effect(self.host.verify_complete, record, candidate)
-            return record
+            return self.verify_complete(authority)
+        self.journal.require_current(authority, record)
+        candidate = self._release(record, 'candidate')
         if self.host.current_release() not in (
                 candidate.root, self.guard.paths.releases / record['predecessor']):
             raise Rejected('release pointer changed outside migration')
