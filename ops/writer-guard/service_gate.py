@@ -115,13 +115,56 @@ class ServiceGate:
         released = (UNITS[0], UNITS[2]) if job_released else (UNITS[0],)
         self._verify(permit, conditions, released=released)
 
+    def restore_legacy_helper(self, permit, conditions, guarded_start, *, before_write=None):
+        """Restore only the helper's start block, without a reload or a service command."""
+        self._authorized(permit)
+        if self.units != UNITS:
+            raise Rejected('legacy helper restoration requires all writer gates')
+        for unit in self.units:
+            if guarded_start.verify(unit) is not None:
+                raise Rejected('guarded startup verifier must raise on failure')
+        marker = self.marker(UNITS[1])
+        raw = b'zhihui.writer-start-blocked\n'
+        try:
+            existing = marker.lstat()
+        except FileNotFoundError:
+            existing = None
+        # A missing helper marker is the only permitted difference from the
+        # completed state. MAIN and JOB must already be released.
+        self._verify(permit, conditions, released=UNITS if existing is None else (UNITS[0], UNITS[2]))
+        if before_write is not None and before_write() is not None:
+            raise Rejected('legacy helper precondition was not confirmed')
+        self._authorized(permit)
+        if existing is None:
+            self._exclusive(marker, raw, 0o600)
+        else:
+            # A prior attempt may have written all bytes but failed to sync.
+            # Recheck and sync the same inode without rewriting it.
+            flags = os.O_RDONLY if os.name == 'posix' else os.O_RDWR | os.O_BINARY
+            flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+            with os.fdopen(os.open(marker, flags), 'rb') as handle:
+                info = os.fstat(handle.fileno())
+                if (not os.path.samestat(info, existing) or not stat.S_ISREG(info.st_mode)
+                        or info.st_nlink != 1 or info.st_uid != self.paths.root_uid
+                        or os.name == 'posix' and stat.S_IMODE(info.st_mode) != 0o600
+                        or info.st_size != len(raw) or handle.read(len(raw) + 1) != raw):
+                    raise Rejected('legacy helper marker changed during verification')
+                os.fsync(handle.fileno())
+                self._sync(self.state)
+                if not os.path.samestat(info, marker.lstat()):
+                    raise Rejected('legacy helper marker replaced during sync')
+        self.verify_released(permit, conditions, rolling=True, job_released=True)
+
     def _verify(self, permit, conditions, *, released):
         self._authorized(permit)
         protected(self.state, self.paths, directory=True)
         for unit in self.units:
             path, marker = self.dropin(unit), self.marker(unit)
             protected(path, self.paths)
-            if path.read_bytes() != gate_bytes(marker):
+            config = path.lstat()
+            if (not stat.S_ISREG(config.st_mode) or config.st_nlink != 1
+                    or os.name == 'posix' and stat.S_IMODE(config.st_mode) != 0o644
+                    or config.st_size != len(gate_bytes(marker)) or path.read_bytes() != gate_bytes(marker)):
                 raise Rejected('writer start gate changed')
             if unit in released:
                 try:
@@ -135,6 +178,7 @@ class ServiceGate:
                 info = marker.lstat()
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                         or os.name == 'posix' and stat.S_IMODE(info.st_mode) != 0o600
+                        or info.st_size != len(b'zhihui.writer-start-blocked\n')
                         or marker.read_bytes() != b'zhihui.writer-start-blocked\n'):
                     raise Rejected('writer start gate changed')
             # `conditions` comes from a trusted systemctl adapter, not caller

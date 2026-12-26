@@ -5,6 +5,7 @@ command lines, environments, database contents or open-file contents.
 """
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 
@@ -19,6 +20,14 @@ DATA = '/opt/workbuddy-manager/data'
 RELEASES = '/opt/workbuddy-manager/releases/'
 SCRIPTS = (b'/usr/local/sbin/wb-budget-autoreconcile.py', b'backup_application.py')
 WRITER_MARKERS = (b'server.main:app', b'server.serve')
+_TCP_HEADERS = tuple(
+    f'sl local_address {remote} st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode'.split()
+    for remote in ('rem_address', 'remote_address')
+)
+_TCP_ENDPOINTS = {'tcp': re.compile(r'[0-9A-F]{8}:[0-9A-F]{4}'),
+                  'tcp6': re.compile(r'[0-9A-F]{32}:[0-9A-F]{4}')}
+# Linux TCP_ESTABLISHED through TCP_NEW_SYN_RECV. Unknown states cannot prove idleness.
+_TCP_STATES = frozenset(f'{state:02X}' for state in range(1, 13))
 
 
 def process_identity(proc, pid):
@@ -152,14 +161,22 @@ class LinuxInventory:
 
     def listeners(self):
         ports = set()
-        for name in ('tcp', 'tcp6'):
-            text = (self.proc / 'net' / name).read_text()
-            for line in text.splitlines()[1:]:
-                fields = line.split()
-                if len(fields) < 4 or ':' not in fields[1]:
-                    raise Rejected('unreadable kernel socket table')
-                if fields[3] == '0A':
-                    ports.add(int(fields[1].rsplit(':', 1)[1], 16))
+        for name, endpoint in _TCP_ENDPOINTS.items():
+            try:
+                with (self.proc / 'net' / name).open(encoding='ascii') as table:
+                    if table.readline().split() not in _TCP_HEADERS:
+                        raise Rejected('unreadable kernel socket table')
+                    for line in table:
+                        fields = line.split()
+                        # Fields through inode are common even to shorter TIME_WAIT rows.
+                        if (len(fields) < 10 or not re.fullmatch(r'[0-9]+:', fields[0])
+                                or not endpoint.fullmatch(fields[1]) or not endpoint.fullmatch(fields[2])
+                                or fields[3] not in _TCP_STATES):
+                            raise Rejected('unreadable kernel socket table')
+                        if fields[3] == '0A':
+                            ports.add(int(fields[1][-4:], 16))
+            except (OSError, UnicodeError):
+                raise Rejected('unreadable kernel socket table') from None
         return sorted(ports & {7865, 7866})
 
     def processes(self):

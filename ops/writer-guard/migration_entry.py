@@ -24,7 +24,8 @@ def arguments(argv):
     if (len(argv) == 3 and argv[0] == 'prepare'
             and all(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', v) for v in argv[1:])):
         return argv
-    if (len(argv) == 2 and argv[0] in ('run', 'status', 'verify-complete', 'adopt-complete')
+    if (len(argv) == 2 and argv[0] in ('run', 'status', 'verify-complete', 'adopt-complete',
+                                      'adopt-complete-restore-helper')
             and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', argv[1])):
         return argv
     raise ValueError('finite first-migration command required')
@@ -113,6 +114,8 @@ def main(argv=None):
             result = controller.verify_complete(permit)
         elif argv[0] == 'adopt-complete':
             result = controller.adopt_complete(permit)
+        elif argv[0] == 'adopt-complete-restore-helper':
+            result = controller.adopt_complete(permit, restore_helper=True)
         else:
             result = journal.load(permit)
         import json
