@@ -46,11 +46,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'deploy' / 'rollout-rolling.sh'
@@ -116,7 +118,7 @@ curl() {
     if [ "$value" = 0 ]; then
         : > "$PWD/zero_seen"
     fi
-    printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{},"draining":false}\n200' "$value"
+    printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{"inference_stream":%s},"draining":false}\n200' "$value" "$value"
 }
 sleep() { :; }
 retire_candidate
@@ -129,6 +131,60 @@ def function(name: str) -> str:
     if not match:
         raise AssertionError(f'缺少 shell 函数 {name}')
     return match.group()
+
+
+class MainProcessIdentityTests(unittest.TestCase):
+    """Run the embedded signal guard using only a synthetic proc tree and fake pidfds."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.proc = root / '42'
+        (self.proc / 'net').mkdir(parents=True)
+        (self.proc / 'fd').mkdir()
+        (self.proc / 'fd' / '7').touch()
+        (self.proc / 'stat').write_text('42 (a ) b) S ' + '0 ' * 18 + '33 0')
+        (self.proc / 'status').write_text('SigCgt:\t0000000000000a00\n')
+        (self.proc / 'cmdline').write_bytes(b'\0'.join([
+            b'/opt/workbuddy-manager/venv/bin/python', b'-P', b'-m', b'server.serve',
+            b'--host', b'127.0.0.1', b'--port', b'7866', b'']))
+        (self.proc / 'net/tcp').write_text('header\n0: 0100007F:1EBA 0 0A 0 0 0 0 0 77\n')
+        script = function('gateway_process').split("<<'PY'\n")[1].split('\nPY\n')[0]
+        self.assertIn('Path("/proc")', script)
+        self.script = script.replace('Path("/proc")', f'Path({str(root)!r})')
+
+    def invoke(self, action, expected, *, socket='socket:[77]', success=True):
+        with (mock.patch.object(sys, 'argv', ['-', '42', action, expected]),
+              mock.patch.object(os, 'pidfd_open', create=True, return_value=1234) as opened,
+              mock.patch.object(os, 'readlink', return_value=socket),
+              mock.patch.object(signal, 'SIGUSR1', create=True, new=10),
+              mock.patch.object(signal, 'SIGUSR2', create=True, new=12),
+              mock.patch.object(signal, 'pidfd_send_signal', create=True) as sent):
+            if success:
+                exec(self.script, {})
+                sent.assert_called_once_with(1234, 10 if action == 'begin' else 12)
+            else:
+                with self.assertRaises(SystemExit):
+                    exec(self.script, {})
+                sent.assert_not_called()
+            opened.assert_called_once_with(42)
+
+    def test_signal_and_resume_are_bound_to_the_verified_listener_generation(self):
+        for action in ('begin', 'resume'):
+            self.invoke(action, '42:33')
+            self.invoke(action, '42:32', success=False)
+            self.invoke(action, '42:33', socket='socket:[78]', success=False)
+
+    def test_unknown_launcher_or_missing_signal_handlers_never_receive_a_signal(self):
+        for name, invalid in (('cmdline', b'python\0-m\0uvicorn\0'), ('status', b'SigCgt:\t200\n'),
+                              ('status', b'SigCgt:\t800\n'), ('net/tcp', b'header\n')):
+            path = self.proc / name
+            original = path.read_bytes()
+            path.write_bytes(invalid)
+            with self.subTest(name=name, invalid=invalid):
+                self.invoke('begin', '42:33', success=False)
+            path.write_bytes(original)
 
 
 class _DriverCase(unittest.TestCase):
@@ -203,7 +259,7 @@ class RetireCandidateTests(_DriverCase):
         self.assertEqual(self.calls(tmp, 'systemctl.log'), [])
 
     def test_a_zero_count_requires_complete_successful_unambiguous_evidence(self):
-        good = '{"service":"zhihui-gateway","in_flight":{},"total_in_flight":0}'
+        good = '{"service":"zhihui-gateway","draining":false,"in_flight":{},"total_in_flight":0}'
         for options in (
             {'TEST_HTTP_STATUS': '503'}, {'TEST_CURL_EXIT': '28'},
             {'TEST_RAW_PROBE': good[:-1]},
@@ -291,7 +347,7 @@ curl() {
     else
         value=1
     fi
-    printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{}}\n200' "$value"
+    printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{"inference_stream":%s},"draining":false}\n200' "$value" "$value"
 }
 started=$(date +%s)
 retire_candidate
@@ -366,6 +422,7 @@ seq() { printf 1; }
 systemctl() { printf '%s\n' "$*" >> systemctl.log; }
 prestart_candidate() { :; }
 route_switch() { :; }
+restart_drained_gateway() { systemctl stop "$GATEWAY" && systemctl start "$GATEWAY"; }
 retire_candidate() { printf '在途未排空\n' >&2; return 1; }
 db_scalar() {
     case "$1" in
@@ -439,16 +496,16 @@ curl() {
     case "$*" in
         *'/readyz')
             echo ready >> events
-            if [ "$TEST_FAILURE" = ready ]; then printf 503; else printf 200; fi ;;
+            if [ "$TEST_FAILURE" = ready ]; then printf 503; else printf '{"ok":true}\n200'; fi ;;
         *'/api/release')
             echo version >> events
-            printf '{"service":"zhihui-gateway","version":"%s"}\n200' "$TEST_VERSION" ;;
+            printf '{"service":"zhihui-gateway","version":"%s","release_id":"v%s"}\n200' "$TEST_VERSION" "$TEST_VERSION" ;;
         *'/api/health/inflight')
             echo probe >> events
             if [ "$TEST_FAILURE" = route ]; then
                 printf '{"epoch":2,"target":"new"}' > "$ROUTE_FILE"
             fi
-            printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{}}\n200' "$TEST_COUNT"
+            printf '{"service":"zhihui-gateway","total_in_flight":%s,"in_flight":{"read":%s},"draining":false}\n200' "$TEST_COUNT" "$TEST_COUNT"
             [ "$TEST_FAILURE" != probe ] ;;
         *) echo "unexpected $*" >> events; return 98 ;;
     esac
