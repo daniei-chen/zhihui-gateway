@@ -465,6 +465,48 @@ class StartupRetryTest(unittest.IsolatedAsyncioTestCase):
                 await self.relay._wait_for_drain_route(current, 0.08)
                 self.assertGreaterEqual(loop.time() - start, 0.08)
 
+    async def test_early_timer_after_bad_route_keeps_the_original_deadline(self):
+        current = self.relay.backends[self.relay.route()]
+        self.route.write_text('{', encoding='utf-8')
+        now = 10.0
+        sleeps = []
+
+        async def early_sleep(delay):
+            nonlocal now
+            sleeps.append(delay)
+            self.assertLessEqual(len(sleeps), 2)
+            now += delay - (0.015625 if len(sleeps) == 1 else 0.0)
+
+        with mock.patch.object(rollingrelay, 'asyncio') as scheduler, \
+                mock.patch.object(self.relay, 'route', wraps=self.relay.route) as probe:
+            scheduler.get_running_loop.return_value.time.side_effect = lambda: now
+            scheduler.sleep = early_sleep
+            self.assertEqual(await self.relay._wait_for_drain_route(current, 0.125), 0.0)
+        self.assertEqual(sleeps, [0.125, 0.015625])
+        self.assertEqual(now, 10.125)
+        self.assertEqual(probe.call_count, 1)
+
+    async def test_bad_route_during_retry_is_not_an_uncertain_upstream_failure(self):
+        calls = []
+        body = BytesBody(DRAIN_BODY)
+
+        async def provider(request):
+            calls.append(request.url.port)
+            self.route.write_text('{', encoding='utf-8')
+            return httpx.Response(503, stream=body,
+                                  headers={'retry-after': '1', 'content-type': 'application/json'})
+
+        self._use(provider)
+        with mock.patch.object(rollingrelay, 'STARTUP_RETRY_DELAY', 0):
+            response = await self._post()
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['error']['code'], 'deployment_route_unavailable')
+        self.assertEqual(calls, [7866])
+        self.assertEqual(body.closed, 1)
+        self.assertEqual(self.relay.transport_errors, 0)
+        self.assertFalse(any(self.relay.active.values()))
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+
     async def test_waiters_share_the_route_probe_and_cancel_without_retrying(self):
         current = self.relay.backends[self.relay.route()]
         with mock.patch.object(rollingrelay, 'DRAIN_ROUTE_INTERVAL', 30), \

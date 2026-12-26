@@ -158,8 +158,20 @@ class RouteError(RuntimeError):
     pass
 
 
+class DispatchRouteUnavailable(RouteError):
+    """Local route selection failed before sending this attempt."""
+
+
 class BodyCapacityExceeded(RuntimeError):
     pass
+
+
+async def _sleep_until(deadline):
+    # Timers can fire up to one clock tick early. Never spend the remaining
+    # retry budget unless a validated change actually advanced the retry.
+    loop = asyncio.get_running_loop()
+    while (remaining := deadline - loop.time()) > 0:
+        await asyncio.sleep(remaining)
 
 
 class StreamingRelay:
@@ -219,8 +231,9 @@ class StreamingRelay:
                 data = json.loads(stream.read(4097))
         finally:
             os.close(fd)
-        if (set(data) != {'epoch', 'target'} or type(data['epoch']) is not int
-                or data['epoch'] < 1 or data['target'] not in self.backends
+        if (not isinstance(data, dict) or set(data) != {'epoch', 'target'}
+                or type(data['epoch']) is not int or data['epoch'] < 1
+                or not isinstance(data['target'], str) or data['target'] not in self.backends
                 or data['epoch'] < self.epoch
                 or data['epoch'] == self.epoch and data['target'] != self.target):
             raise RouteError('invalid_or_stale_route')
@@ -259,11 +272,14 @@ class StreamingRelay:
         read leaves the original retry deadline and route validation in place.
         No background task outlives the waiting request.
         """
-        if delay <= 0 or len(self.backends) == 1:
+        if delay <= 0:
             await asyncio.sleep(delay)
             return 0.0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + delay
+        if len(self.backends) == 1:
+            await _sleep_until(deadline)
+            return 0.0
         while (now := loop.time()) < deadline:
             if now >= self._next_drain_probe:
                 self._next_drain_probe = now + DRAIN_ROUTE_INTERVAL
@@ -271,7 +287,7 @@ class StreamingRelay:
                     self.route()
                 except (OSError, RouteError, ValueError, TypeError, RecursionError):
                     # Never use a malformed document to shorten the backoff.
-                    await asyncio.sleep(max(0, deadline - loop.time()))
+                    await _sleep_until(deadline)
                     return 0.0
             if self.backends.get(self.target) != previous:
                 return max(0.0, deadline - loop.time())
@@ -333,7 +349,7 @@ class StreamingRelay:
                     unused_delay = await self._wait_for_drain_route(backend, delay)
                     advanced = unused_delay > 0
                 else:
-                    await asyncio.sleep(delay + unused_delay)
+                    await _sleep_until(asyncio.get_running_loop().time() + delay + unused_delay)
                     unused_delay = 0.0
         except BaseException:
             # 预读失败（截断、超时）会从这里抛出去交给调用方回 502，但手里这两条
@@ -430,7 +446,10 @@ class StreamingRelay:
             self.accepted += 1
             def select_target():
                 nonlocal target
-                selected = self.route()
+                try:
+                    selected = self.route()
+                except (OSError, RouteError, ValueError, TypeError, RecursionError) as exc:
+                    raise DispatchRouteUnavailable() from exc
                 if selected != target:
                     self.active[target] -= 1
                     self.active[selected] += 1
@@ -469,6 +488,11 @@ class StreamingRelay:
                 await send({'type': 'http.response.body', 'body': b'', 'more_body': False})
             except asyncio.CancelledError:
                 raise
+            except DispatchRouteUnavailable:
+                if response_started:
+                    raise
+                if not disconnected:
+                    await json_response(send, 503, 'deployment_route_unavailable')
             except Exception:
                 self.transport_errors += 1
                 if response_started:
