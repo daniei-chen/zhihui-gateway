@@ -650,6 +650,14 @@ class BackupProducerBoundsTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'write budget'):
                     archive.addfile(member, mock.Mock(read=mock.Mock(side_effect=AssertionError('must not read'))))
 
+    def test_short_metadata_read_must_not_be_archived_as_a_complete_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'fixture.conf'
+            source.write_bytes(b'complete config')
+            with mock.patch.object(Path, 'open', return_value=io.BytesIO(b'complete')):
+                with self.assertRaisesRegex(RuntimeError, 'short|shrank|changed'):
+                    backup_application.bounded_bytes(source)
+
     def test_oversized_json_is_rejected_before_parsing(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / 'metadata.json'

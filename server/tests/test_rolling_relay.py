@@ -211,6 +211,30 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code, 200)
         self.assertEqual(self.relay.snapshot()['active'], {'old': 0, 'new': 0})
 
+    async def test_switch_during_upload_transfers_owner_before_a_failed_send(self):
+        observed = []
+
+        async def body():
+            yield b'first'
+            observed.append((self.relay.active.copy(), self.relay.buffered_body_bytes))
+            atomic_json(self.path, {'epoch': 2, 'target': 'new'})
+            yield b'last'
+
+        async def fail(request):
+            observed.append((self.relay.active.copy(), self.relay.buffered_body_bytes))
+            self.calls.append((request.url.port, await request.aread()))
+            raise httpx.ReadError('response interrupted', request=request)
+
+        await self.client.aclose()
+        self.relay.client = httpx.AsyncClient(transport=httpx.MockTransport(fail))
+        response = await self.request(body=body())
+        self.assertEqual(observed, [({'old': 1, 'new': 0}, 5), ({'old': 0, 'new': 1}, 9)])
+        self.assertEqual(self.calls, [(10002, b'firstlast')])
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(self.relay.transport_errors, 1)
+        self.assertEqual(self.relay.active, {'old': 0, 'new': 0})
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+
     async def test_incomplete_upload_times_out_and_releases_admission_and_memory(self):
         async def body():
             yield b'partial'

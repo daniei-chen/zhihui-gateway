@@ -474,17 +474,57 @@ class StartupRetryTest(unittest.IsolatedAsyncioTestCase):
         async def early_sleep(delay):
             nonlocal now
             sleeps.append(delay)
-            self.assertLessEqual(len(sleeps), 2)
-            now += delay - (0.015625 if len(sleeps) == 1 else 0.0)
+            self.assertLessEqual(len(sleeps), 3)
+            now += delay - (1 / 64, 1 / 128, 0)[len(sleeps) - 1]
 
         with mock.patch.object(rollingrelay, 'asyncio') as scheduler, \
                 mock.patch.object(self.relay, 'route', wraps=self.relay.route) as probe:
             scheduler.get_running_loop.return_value.time.side_effect = lambda: now
             scheduler.sleep = early_sleep
             self.assertEqual(await self.relay._wait_for_drain_route(current, 0.125), 0.0)
-        self.assertEqual(sleeps, [0.125, 0.015625])
+        self.assertEqual(sleeps, [0.125, 1 / 64, 1 / 128])
         self.assertEqual(now, 10.125)
         self.assertEqual(probe.call_count, 1)
+
+    async def test_connect_error_after_advanced_drain_repays_time_exactly_once(self):
+        now = 10.0
+        attempts = []
+        bodies = []
+
+        async def advance(delay):
+            nonlocal now
+            self.assertGreater(delay, 0)
+            now += delay
+
+        async def provider(request):
+            attempts.append((request.url.port, now))
+            if len(attempts) == 1:
+                self.route.write_text(json.dumps({'epoch': 2, 'target': 'new'}), encoding='utf-8')
+            elif len(attempts) == 2:
+                raise httpx.ConnectError('candidate not listening yet', request=request)
+            elif len(attempts) == 3:
+                self.route.write_text(json.dumps({'epoch': 3, 'target': 'old'}), encoding='utf-8')
+            else:
+                return httpx.Response(200, stream=BytesBody())
+            bodies.append(BytesBody(DRAIN_BODY))
+            return httpx.Response(503, stream=bodies[-1],
+                                  headers={'retry-after': '1', 'content-type': 'application/json'})
+
+        self._use(provider)
+        with (mock.patch.object(rollingrelay, 'asyncio', wraps=asyncio) as scheduler,
+              mock.patch.object(rollingrelay, 'STARTUP_RETRY_DELAY', 1),
+              mock.patch.object(self.relay, '_wait_for_drain_route',
+                                wraps=self.relay._wait_for_drain_route) as probe):
+            scheduler.get_running_loop.return_value = mock.Mock(time=lambda: now)
+            scheduler.sleep = advance
+            scheduler.CancelledError = asyncio.CancelledError
+            response = await self._post()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(attempts, [(7866, 10), (7865, 10), (7865, 13), (7866, 16)])
+        self.assertEqual(probe.await_count, 1)
+        self.assertEqual([body.closed for body in bodies], [1, 1])
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+        self.assertFalse(any(self.relay.active.values()))
 
     async def test_bad_route_during_retry_is_not_an_uncertain_upstream_failure(self):
         calls = []

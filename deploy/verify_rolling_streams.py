@@ -37,6 +37,7 @@ from server.rollingrelay import RouteError, StreamingRelay
 SCOPE = 'synthetic-loopback-relay-cutover/v1'
 FRAMES = 8
 MAX_BODY = 64 * 1024
+INVALID_SEQUENCE_DRAIN_SECONDS = 0.5
 MAX_REPORT = 1024 * 1024
 MAX_PROBES = 256
 MAX_EVIDENCE_AGE = 3600
@@ -158,7 +159,8 @@ async def _observe(client, url, request_id, generation, long, started=None):
         if generation is not None and actual_generation != generation:
             raise EvidenceError('wrong_generation')
         record['generation'] = actual_generation
-        async for chunk in response.aiter_bytes():
+        chunks = response.aiter_bytes()
+        async for chunk in chunks:
             record['bytes'] += len(chunk)
             if record['bytes'] > MAX_BODY:
                 raise EvidenceError('stream_byte_limit')
@@ -177,6 +179,19 @@ async def _observe(client, url, request_id, generation, long, started=None):
                 frame = json.loads(raw[6:])
                 if frame != {'id': request_id, 'generation': actual_generation,
                              'sequence': len(sequences)}:
+                    # The local fixture may still be sending. Bound the discarded
+                    # tail and keep the first error even if cleanup times out.
+                    remaining = MAX_BODY - record['bytes']
+                    if remaining <= 0:
+                        raise EvidenceError('invalid_stream_sequence')
+                    try:
+                        async with asyncio.timeout(INVALID_SEQUENCE_DRAIN_SECONDS):
+                            async for tail in chunks:
+                                remaining -= len(tail)
+                                if remaining <= 0:
+                                    break
+                    except (TimeoutError, httpx.HTTPError):
+                        pass
                     raise EvidenceError('invalid_stream_sequence')
                 sequences.append(frame['sequence'])
                 if len(sequences) > FRAMES:
@@ -266,20 +281,37 @@ def validate_evidence(report, *, now=None):
             require(stream['long'] and stream['generation'] == generation)
             require(stream['first_ns'] < cuts[index]['at_ns'] < stream['last_ns'])
             require(stream['last_ns'] > cuts[-1]['at_ns'])
-        by_phase = {probe.get('phase'): probe for probe in probes if probe.get('phase')}
-        require(set(by_phase) == {'before', 'after-first', 'after-second'} and
-                sum(bool(probe.get('phase')) for probe in probes) == 3)
+        phases = ('before', 'after-first', 'after-second')
+        require(all('phase' not in probe or probe['phase'] in phases for probe in probes))
+        labelled = [probe for probe in probes if 'phase' in probe]
+        by_phase = {probe['phase']: probe for probe in labelled}
+        require(len(labelled) == len(phases) and set(by_phase) == set(phases))
         require(by_phase['before']['generation'] == 'old' and by_phase['before']['end_ns'] < cuts[0]['at_ns'])
         require(by_phase['after-first']['generation'] == 'new')
         require(cuts[0]['at_ns'] < by_phase['after-first']['first_ns'] <= by_phase['after-first']['end_ns'] < cuts[1]['at_ns'])
         require(by_phase['after-second']['generation'] == 'old' and cuts[1]['at_ns'] < by_phase['after-second']['first_ns'])
-        require(any(not probe.get('phase') and cuts[1]['at_ns'] < probe['first_ns'] <
+        require(any('phase' not in probe and cuts[1]['at_ns'] < probe['first_ns'] <
                     max(stream['end_ns'] for stream in streams) for probe in probes))
         calls = report['upstream_calls']
         require(len(calls) == len(seen) and Counter(call['id'] for call in calls) == Counter(seen))
         observed = {record['id']: record for record in streams + probes}
-        require(all(call['generation'] == observed[call['id']]['generation'] and
-                   report['started_ns'] <= call['accepted_ns'] <= observed[call['id']]['first_ns'] for call in calls))
+        # The fixture issues requests sequentially around both route writes.
+        # Verify where each POST was accepted, independently of its response.
+        first_cut, second_cut = (cut['at_ns'] for cut in cuts)
+        for call in calls:
+            record = observed[call['id']]
+            accepted = call['accepted_ns']
+            require(type(accepted) is int and report['started_ns'] <= accepted <= record['first_ns'])
+            require(accepted not in (first_cut, second_cut))
+            expected_generation = 'new' if first_cut < accepted < second_cut else 'old'
+            require(call['generation'] == record['generation'] == expected_generation)
+        # Each short request awaits the previous response. The same backend
+        # serves before and after the round trip, so also check the sequence.
+        require(tuple(p.get('phase') for p in probes[:3]) == phases)
+        accepted_by_id = {call['id']: call['accepted_ns'] for call in calls}
+        require(accepted_by_id[probes[2]['id']] > second_cut)
+        for previous, current in zip(probes, probes[1:]):
+            require(accepted_by_id[current['id']] > previous['end_ns'])
         require(report['relay_accepted'] == len(calls))
         return True
     except (EvidenceError, KeyError, TypeError, ValueError, OverflowError, AttributeError):
@@ -332,10 +364,10 @@ async def _exercise(report, directory, *, hold_seconds, timeout, fault):
                     raise EvidenceError('closed_relay_with_live_streams')
                 # Causal liveness evidence while both original streams are
                 # still held; do not depend on scheduler/TCP coalescing timing.
-                await probe()
+                await probe(target='old')
                 release.set()
                 while not all(task.done() for task in tasks):
-                    await probe()
+                    await probe(target='old')
                     await asyncio.sleep(max(0.01, hold_seconds / 100))
                 report['streams'] = await asyncio.gather(*tasks)
                 for _ in range(100):
