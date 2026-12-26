@@ -51,7 +51,94 @@ class RealLoopbackCutoverTests(unittest.IsolatedAsyncioTestCase):
     async def test_out_of_order_data_is_failure_even_with_200_status(self):
         result = await proof.run_probe(hold_seconds=0.01, timeout=1, fault='sequence')
         self.assertEqual(result['result'], 'failed')
+        self.assertEqual(result['error_type'], 'EvidenceError')
         self.assertFalse(result['synthetic_cutover_verified'])
+
+    async def test_invalid_sequence_drains_bounded_response_and_still_fails(self):
+        drained = asyncio.Event()
+        closed = asyncio.Event()
+
+        class OutOfOrder(proof.httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for index in (0, 2, 1):
+                    yield proof._frame('bad-order', 'old', index)
+                yield b'data: [DONE]\n\n'
+                drained.set()
+
+            async def aclose(self):
+                closed.set()
+
+        def respond(request):
+            return proof.httpx.Response(200, headers={'x-synthetic-generation': 'old'},
+                                        stream=OutOfOrder())
+
+        async with proof.httpx.AsyncClient(transport=proof.httpx.MockTransport(respond)) as client:
+            with self.assertRaisesRegex(proof.EvidenceError, 'invalid_stream_sequence'):
+                await asyncio.wait_for(proof._observe(client, 'http://127.0.0.1',
+                                                       'bad-order', 'old', True), 2)
+        self.assertTrue(closed.is_set())
+        self.assertTrue(drained.is_set())
+
+    async def test_invalid_sequence_at_byte_limit_does_not_request_another_chunk(self):
+        first = proof._frame('bad-order', 'old', 1)
+
+        class AtLimit(proof.httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield first
+                raise AssertionError('no byte budget left to drain')
+
+        def respond(request):
+            return proof.httpx.Response(200, headers={'x-synthetic-generation': 'old'}, stream=AtLimit())
+
+        with mock.patch.object(proof, 'MAX_BODY', len(first)):
+            async with proof.httpx.AsyncClient(transport=proof.httpx.MockTransport(respond)) as client:
+                with self.assertRaisesRegex(proof.EvidenceError, 'invalid_stream_sequence'):
+                    await proof._observe(client, 'http://127.0.0.1', 'bad-order', 'old', True)
+
+    async def test_invalid_sequence_cleanup_bounds_and_cancellation(self):
+        for mode in ('limit', 'timeout', 'transport', 'cancel'):
+            with self.subTest(mode=mode):
+                tail_started = asyncio.Event()
+                closed = asyncio.Event()
+                first = proof._frame('bad-order', 'old', 1)
+
+                class Tail(proof.httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        yield first
+                        tail_started.set()
+                        if mode == 'limit':
+                            yield b'x' * (proof.MAX_BODY - len(first))
+                            raise AssertionError('read beyond the remaining byte budget')
+                        if mode == 'transport':
+                            raise proof.httpx.ReadError('broken fixture')
+                        await asyncio.Event().wait()
+
+                    async def aclose(self):
+                        closed.set()
+
+                def respond(request):
+                    return proof.httpx.Response(200, headers={'x-synthetic-generation': 'old'},
+                                                stream=Tail())
+
+                transport = proof.httpx.MockTransport(respond)
+                with mock.patch.object(proof, 'INVALID_SEQUENCE_DRAIN_SECONDS',
+                                       0.02 if mode == 'timeout' else 5):
+                    async with proof.httpx.AsyncClient(transport=transport) as client:
+                        task = asyncio.create_task(proof._observe(
+                            client, 'http://127.0.0.1', 'bad-order', 'old', True))
+                        try:
+                            await asyncio.wait_for(tail_started.wait(), 1)
+                            if mode == 'cancel':
+                                task.cancel()
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await asyncio.wait_for(task, 1)
+                            else:
+                                with self.assertRaisesRegex(proof.EvidenceError, 'invalid_stream_sequence'):
+                                    await asyncio.wait_for(task, 1)
+                        finally:
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                    self.assertTrue(closed.is_set())
 
     async def test_stalled_stream_is_bounded_and_does_not_claim_success(self):
         result = await asyncio.wait_for(

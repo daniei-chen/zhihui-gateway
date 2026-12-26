@@ -37,6 +37,7 @@ from server.rollingrelay import RouteError, StreamingRelay
 SCOPE = 'synthetic-loopback-relay-cutover/v1'
 FRAMES = 8
 MAX_BODY = 64 * 1024
+INVALID_SEQUENCE_DRAIN_SECONDS = 0.5
 MAX_REPORT = 1024 * 1024
 MAX_PROBES = 256
 MAX_EVIDENCE_AGE = 3600
@@ -158,7 +159,8 @@ async def _observe(client, url, request_id, generation, long, started=None):
         if generation is not None and actual_generation != generation:
             raise EvidenceError('wrong_generation')
         record['generation'] = actual_generation
-        async for chunk in response.aiter_bytes():
+        chunks = response.aiter_bytes()
+        async for chunk in chunks:
             record['bytes'] += len(chunk)
             if record['bytes'] > MAX_BODY:
                 raise EvidenceError('stream_byte_limit')
@@ -177,6 +179,19 @@ async def _observe(client, url, request_id, generation, long, started=None):
                 frame = json.loads(raw[6:])
                 if frame != {'id': request_id, 'generation': actual_generation,
                              'sequence': len(sequences)}:
+                    # The local fixture may still be sending. Bound the discarded
+                    # tail and keep the first error even if cleanup times out.
+                    remaining = MAX_BODY - record['bytes']
+                    if remaining <= 0:
+                        raise EvidenceError('invalid_stream_sequence')
+                    try:
+                        async with asyncio.timeout(INVALID_SEQUENCE_DRAIN_SECONDS):
+                            async for tail in chunks:
+                                remaining -= len(tail)
+                                if remaining <= 0:
+                                    break
+                    except (TimeoutError, httpx.HTTPError):
+                        pass
                     raise EvidenceError('invalid_stream_sequence')
                 sequences.append(frame['sequence'])
                 if len(sequences) > FRAMES:
