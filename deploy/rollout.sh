@@ -7,9 +7,10 @@
 #
 #   1. `prepare-retry.sh <ver> <txn>`   准备（首次常被乐观锁拒，需要重试）
 #   2. `migration_entry.py run <txn>`   真正切换
-#   3. `post-migration-cleanup.sh <txn>` 收尾（清门禁、恢复定时器）
+#   3. `post-migration-cleanup.sh <txn>` 持锁核验门禁和定时器已恢复
 #
-# 第 3 步漏掉的后果是静默的：门禁文件留着，对应单元下次**连启动都不会尝试**
+# 现在由 run 恢复门禁和定时器，第 3 步只核验。漏检的后果是静默的：
+# 门禁文件留着，对应单元下次**连启动都不会尝试**
 # （`ConditionPathExists=!` 不满足时 systemd 直接 skip，日志只有一句 skipped）。
 #
 # **一个必须靠人记住的步骤，等于没有这个步骤。** 这个脚本把它变成一条命令。
@@ -17,7 +18,7 @@
 # ## 为什么不用 `set -e`
 #
 # 三步的失败处理不一样：prepare 被拒要提示重试，run 失败要保留事务供排查，
-# 收尾失败**不该**让一次已经成功的发布变成失败。
+# 收尾核验失败要中止发布并保留新流量，供人工核对。
 # 统一 `set -e` 会把这三种情况压成同一个「退出 1」。
 #
 # ## 用法
@@ -49,32 +50,75 @@ ROOT="$RELEASES/$VERSION"
 [ -x "$ROOT/deploy/prepare-retry.sh" ] || die "缺 prepare-retry.sh"
 [ -x "$ROOT/deploy/post-migration-cleanup.sh" ] || die "缺 post-migration-cleanup.sh"
 [ -x "$ROOT/deploy/install-resource-budget.sh" ] || die "缺 install-resource-budget.sh"
-[ -f "$STATE/transactions/$TXN/active.json" ] || true   # 首次运行时还不存在，正常
 
 JOURNAL="$STATE/transactions/$TXN/active.json"
+RUN_LOG="/tmp/rollout-run-$TXN.log"
+if [[ -e $JOURNAL || -L $JOURNAL ]]; then
+    die "事务已存在，请检查原事务或使用新事务名：$TXN"
+fi
 
-# ── 等事务进入指定阶段 ────────────────────────────────────────────────
+# 先确认已安装的控制器能做收尾核验，再安装资源或创建事务。
+# pipefail 保留入口的失败状态。按字节检查，避免命令替换丢掉 NUL 或多余的换行。
+if ! "$PYTHON" -I -S -B -X pycache_prefix="$CACHE" \
+    "$GUARD/migration_entry.py" supports verify-complete | "$PYTHON" -I -S -B -c '
+import sys
+expected = b"verify-complete"
+reply = sys.stdin.buffer.read(len(expected) + 2)
+sys.exit(reply not in (expected, expected + b"\n"))
+'; then
+    die "已安装的控制器未确认支持 verify-complete，发布中止"
+fi
+
+# ── 启动 run 并等待本次进程和事务都成功 ──────────────────────────────
 #
-# `run` 是长任务（实测 20 秒到 2 分钟，取决于滚动重启用多久）。
-# 不能只看命令退出码：那要等到最后，期间什么都看不到。
-#
-# 判据用 journal 里的 phase，而不是猜时间。
+# run 写入 complete 时仍持有发布锁和备份锁，退出前也可能再报错。
+# verify-complete 非阻塞取锁，因此必须等到子进程成功退出，再复读 journal。
+# 独立会话与原来的 setsid 等效。超时或事务失败时不终止进程，让它能完成补偿。
 wait_phase() {
-    local want=$1 limit=${2:-360} waited=0
-    while [ "$waited" -lt "$limit" ]; do
-        if grep -q "\"phase\":\"$want\"" "$JOURNAL" 2>/dev/null; then
-            return 0
-        fi
-        # failure 非 null 说明事务已经失败，不必等满超时。
-        if grep -qE '"failure":"[^n]' "$JOURNAL" 2>/dev/null; then
-            say "事务报告失败，停止等待"
-            return 1
-        fi
-        sleep 3
-        waited=$((waited + 3))
-    done
-    say "等待 $want 超时（${limit}s）"
-    return 2
+    local want=$1 limit=$2
+    shift 2
+    "$PYTHON" -I -S -B - "$JOURNAL" "$TXN" "$VERSION" "$RUN_LOG" "$want" "$limit" "$@" <<'PY'
+import json
+import subprocess
+import sys
+import time
+
+journal, txn, version, log, want, limit, *command = sys.argv[1:]
+
+
+def read_phase():
+    with open(journal, 'rb') as stream:
+        record = json.load(stream)
+    if record['transaction'] != txn or record['candidate'] != version:
+        sys.exit('[rollout] 事务或候选版本不匹配')
+    if record['failure'] is not None or record['compensation_confirmed'] is not False or record['phase'] == 'failed':
+        sys.exit('[rollout] 事务报告失败，停止等待')
+    return record['phase']
+
+
+if read_phase() != 'prepared':
+    sys.exit('[rollout] 未看到本次 prepare 的初始阶段')
+
+deadline = time.monotonic() + int(limit)
+with open(log, 'wb') as output:
+    run = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                           stdout=output, stderr=subprocess.STDOUT)
+print(f'[rollout] run 已启动（pid={run.pid}），日志：{log}', flush=True)
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        print(f'[rollout] 等待 run 退出及 {want} 超时（{limit}s）', file=sys.stderr)
+        sys.exit(2)
+    try:
+        rc = run.wait(timeout=min(3, remaining))
+        break
+    except subprocess.TimeoutExpired:
+        read_phase()  # 可提前报告失败，不能提前宣告成功。
+if rc != 0:
+    sys.exit(f'[rollout] run 退出异常（rc={rc}）')
+if read_phase() != want:
+    sys.exit(f'[rollout] run 已退出但事务未达到 {want}')
+PY
 }
 
 # ── 1. prepare ────────────────────────────────────────────────────────
@@ -122,20 +166,16 @@ say "prepare 成功"
 
 # ── 2. run ────────────────────────────────────────────────────────────
 
-say "步骤 2/4 run（滚动切换，可能 1–2 分钟）"
-setsid "$PYTHON" -I -S -B -X pycache_prefix="$CACHE" \
-    "$GUARD/migration_entry.py" run "$TXN" \
-    > "/tmp/rollout-run-$TXN.log" 2>&1 < /dev/null &
-
-run_pid=$!
-say "run 已启动（pid=$run_pid），日志：/tmp/rollout-run-$TXN.log"
-
-if wait_phase complete 360; then
+# 两次排空各可等 120s，主辅进程启停、恢复对账和最终核验还各有独立等待窗口。
+# 共用一个 15 分钟观察上限，写出 complete 后不另起一轮等待。
+say "步骤 2/4 run（滚动切换）"
+if wait_phase complete 900 "$PYTHON" -I -S -B -X pycache_prefix="$CACHE" \
+    "$GUARD/migration_entry.py" run "$TXN"; then
     say "run 完成（phase=complete）"
 else
     rc=$?
     # 进程还在就别杀它 —— 事务可能有补偿步骤要跑完。
-    say "run 未在预期内完成（rc=$rc），进程仍在则保留，日志：/tmp/rollout-run-$TXN.log"
+    say "run 未在预期内完成（rc=$rc），进程仍在则保留，日志：$RUN_LOG"
     die "发布中止，事务保留供排查：$TXN"
 fi
 

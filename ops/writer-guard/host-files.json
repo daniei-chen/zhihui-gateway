@@ -18,7 +18,7 @@
     },
     "host_adapter.py": {
       "mode": 420,
-      "sha256": "4015e26883ab6e387c872559cd4afa25975d0d2502cd19f9747f6a3477f95688"
+      "sha256": "26303de24b180deca09e817a536024c2d3baf8b91b09da4a5ca4814ae444a9cf"
     },
     "ingress.py": {
       "mode": 420,
@@ -30,11 +30,11 @@
     },
     "migration.py": {
       "mode": 420,
-      "sha256": "15e511712ff126a091c231e696b95930e7d4bb4128698576871c18c0d2089244"
+      "sha256": "570ee9f8e3b9060115ec595a4bc6363a34f4b42520fcfa913ca28fc96a3aad5c"
     },
     "migration_entry.py": {
       "mode": 420,
-      "sha256": "2e2180b5d8f07e28b213a25126f6bf53e8716a1a4c3f7624e823a7045fc007d7"
+      "sha256": "e677fdfb7d56500b3fd055e3b388b0f7d75194c8eba54e5d3357ca3553748fbb"
     },
     "retire_legacy.py": {
       "mode": 420,
@@ -46,7 +46,7 @@
     },
     "service_gate.py": {
       "mode": 420,
-      "sha256": "ca9d144c6d547620205f41b5016f0e093d757486508bdedc46bf5dc1b0ec141e"
+      "sha256": "f677b6056171f9b9544749a44a18e7cc067b32effd079c3bca051510477499ae"
     },
     "startup.py": {
       "mode": 420,

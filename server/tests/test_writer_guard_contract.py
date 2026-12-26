@@ -212,7 +212,10 @@ class RollingRecoveryTests(unittest.TestCase):
     def controller(self):
         journal = migration.Journal(self.paths, self.authority, 'test')
         witness = {'schema': 'zhihui.migration-initialized', 'transaction': 'test'}
-        journal._read = lambda path: migration.canonical(self.record if path == journal.path else witness)
+        binding = journal._binding(self.record)
+        files = {journal.path: self.record, journal.root / 'initialized.json': witness,
+                 journal.current_path: binding}
+        journal._read = lambda path: migration.canonical(files[path])
         journal._atomic = lambda path, raw: self.record.update(migration._json(raw, 'test'))
         journal._timing = self.events.append
         host = host_adapter.Host.__new__(host_adapter.Host)
@@ -540,9 +543,11 @@ class RollingRecoveryTests(unittest.TestCase):
     def test_first_install_prepares_a_fenced_host_intent_even_with_a_relay(self):
         controller = self.controller()
         controller.first_install = mock.Mock()
+        controller.journal.previous_completion = mock.Mock(return_value=None)
         controller.host.preflight = mock.Mock(return_value=None)
         controller.journal.create = mock.Mock()
         controller.prepare(self.permit, 'bootstrap', self.candidate.root)
+        controller.journal.previous_completion.assert_called_once_with(self.permit)
         controller.host.preflight.assert_called_once_with(self.candidate, self.candidate, False)
         controller.journal.create.assert_called_once_with(
             self.permit, 'bootstrap', self.candidate, self.candidate, mode='fenced')
