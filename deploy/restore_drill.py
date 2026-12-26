@@ -8,6 +8,7 @@ check is explicitly different from an application/offsite recovery proof.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import gzip
 import hashlib
 import json
@@ -336,7 +337,7 @@ def _verify_data(archive: Path, metadata: dict, regular: dict, scratch: Path, ap
             restored[name] = target
     for path in restored.values():
         deadline = time.monotonic() + SQLITE_TIMEOUT
-        with sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True, timeout=1) as connection:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True, timeout=1)) as connection:
             connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 32 * 1024 * 1024)
             connection.execute('PRAGMA trusted_schema=OFF')
             connection.execute('PRAGMA query_only=ON')

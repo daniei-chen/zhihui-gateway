@@ -69,6 +69,91 @@ class OnlineSnapshotTest(unittest.TestCase):
 
 @unittest.skipUnless(os.name == 'posix', 'application backup requires the POSIX host lock')
 class ApplicationBackupTest(unittest.TestCase):
+    def setUp(self):
+        from server import backup_application as backup
+
+        private = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(backup, 'OFFSITE_CONFIG', private / 'offsite.json'))
+
+    def test_frozen_ledger_and_late_receipt_restore_exactly_once(self):
+        from server import backup_application as backup, providerevents
+
+        previous_umask = os.umask(0o077)
+        self.addCleanup(os.umask, previous_umask)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manager, gateway, output = root / 'manager', root / 'gateway', root / 'backups'
+        for subdir in ('data', 'deploy', 'server', 'releases/current'):
+            (manager / subdir).mkdir(parents=True)
+        source = b'# synthetic release\n'
+        (manager / 'server/synthetic.py').write_bytes(source)
+        (manager / 'server/synthetic.py').chmod(0o644)
+        manifest = {'release_id': 'v1.6.40', 'files': {'server/synthetic.py': {
+            'mode': 0o644, 'candidate_sha256': hashlib.sha256(source).hexdigest()}}}
+        (manager / 'deploy/managed-release.json').write_text(json.dumps(manifest))
+        (manager / 'releases/current/.version').write_text('v1.6.40')
+        (manager / 'data/users.json').write_text('{}')
+        inbox = gateway / 'data/provider-events-v2'
+        processed = inbox / 'processed/20261226'
+        rejected = inbox / 'rejected/20261226'
+        processed.mkdir(parents=True)
+        rejected.mkdir(parents=True)
+        (inbox / '.pending-741').write_bytes(b'{')
+        (rejected / 'bad.json').write_bytes(b'broken')
+        event = {'event': 'workbuddy_provider_attempt_v2', 'request_id': 'a' * 32,
+                 'dispatch_id': 'b' * 32, 'rotation': 1, 'provider_attempt': 1,
+                 'phase': 'sending', 'ts': 1700000000, 'account_uid': 'fixture',
+                 'model': 'example', 'realm': 'global', 'path': '/v2/chat/completions',
+                 'status': 0}
+        late = {**event, 'phase': 'headers', 'status': 200}
+        sent_name = event['dispatch_id'] + '-01-01-sending.json'
+        late_name = event['dispatch_id'] + '-01-01-headers.json'
+        (processed / sent_name).write_bytes(json.dumps(event).encode())
+        (inbox / late_name).write_bytes(json.dumps(late).encode())
+        live = self.enterContext(closing(sqlite3.connect(manager / 'data/manager.db')))
+        live.row_factory = sqlite3.Row
+        live.executescript('CREATE TABLE request_logs(id INTEGER PRIMARY KEY);' + providerevents.SCHEMA)
+        with mock.patch('server.db.transaction', return_value=live):
+            self.assertTrue(providerevents.record(event))
+
+        def after_snapshot(*args, **kwargs):
+            recoverystate.snapshot_database(*args, **kwargs)
+            with mock.patch('server.db.transaction', return_value=live):
+                self.assertTrue(providerevents.record(late))
+            (inbox / late_name).rename(processed / late_name)
+
+        self.enterContext(mock.patch.multiple(backup, BASE=output, MANAGER=manager, GATEWAY=gateway))
+        self.enterContext(mock.patch.object(backup, 'recovery_host_metadata', return_value={}))
+        self.enterContext(mock.patch.dict(os.environ, {'WB_BACKUP_STATUS_FILE': str(root / 'public.json')}))
+        with mock.patch('builtins.print'), mock.patch.object(backup, 'snapshot_database', after_snapshot):
+            backup.main()
+        marker = (output / 'latest.json').read_bytes()
+        receipt = json.loads(marker)
+        counts = receipt['state_coverage']['provider_receipts']
+        self.assertEqual((counts['in_snapshot'], counts['staged'], counts['rejected'], counts['temporary']),
+                         (1, 1, 1, 1))
+        restored = root / 'restored.db'
+        prefix = 'gateway/data/provider-events-v2/'
+        with tarfile.open(receipt['path']) as archive:
+            self.assertEqual(sorted(n for n in archive.getnames() if n.startswith(prefix)),
+                             sorted([prefix + late_name, prefix + 'rejected/20261226/bad.json']))
+            self.assertEqual(archive.extractfile(prefix + 'rejected/20261226/bad.json').read(), b'broken')
+            payload = archive.extractfile(prefix + late_name).read()
+            self.assertEqual(payload, json.dumps(late).encode())
+            restored.write_bytes(archive.extractfile('manager/data/manager.db').read())
+        with closing(sqlite3.connect(restored)) as db, mock.patch('server.db.transaction', return_value=db):
+            db.row_factory = sqlite3.Row
+            query = 'SELECT * FROM provider_attempt_events_v2 ORDER BY phase'
+            self.assertEqual(len(db.execute(query).fetchall()), 1)
+            for _ in range(2):
+                self.assertTrue(providerevents.record(json.loads(payload)))
+            self.assertEqual(db.execute(query).fetchall(), live.execute(query).fetchall())
+        (processed / sent_name).write_text(json.dumps({**event, 'status': 503}))
+        with self.assertRaisesRegex(RuntimeError, 'conflict'):
+            backup.main()
+        self.assertEqual((output / 'latest.json').read_bytes(), marker)
+        self.assertEqual(hashlib.sha256(Path(receipt['path']).read_bytes()).hexdigest(), receipt['sha256'])
+        self.assertEqual(list(output.glob('snapshot-*')), [])
+
     def test_normal_entry_restores_engine_wal_and_does_not_archive_sidecars(self):
         from server import backup_application as backup
         previous_umask = os.umask(0o077)

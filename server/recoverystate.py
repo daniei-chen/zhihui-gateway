@@ -15,6 +15,9 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
+import re
 from contextlib import closing
 import os
 from pathlib import Path
@@ -121,7 +124,172 @@ def file_kind(mode):
     return 'unknown'
 
 
-def collect_state_entries(manager_root, gateway_root, paired):
+_RECEIPT_ROOT = 'provider-events-v2'
+_RECEIPT_NAME = re.compile(r'[A-Za-z0-9_.:-]{1,128}-[0-9]{2}-[0-9]{2}-(?:sending|headers|transport_unknown)\.json')
+_RECEIPT_FIELDS = ('request_id', 'dispatch_id', 'rotation', 'provider_attempt', 'phase',
+                   'ts', 'account_uid', 'model', 'realm', 'path', 'status')
+
+
+def _in_snapshot(db, name, raw):
+    """Only a matching immutable row in the copy being archived covers a receipt."""
+    event = json.loads(raw)
+    if (not isinstance(event, dict) or event.get('event') != 'workbuddy_provider_attempt_v2'
+            or set(event) != {'event', *_RECEIPT_FIELDS}
+            or not all(type(event[k]) is int for k in ('rotation', 'provider_attempt', 'ts', 'status'))
+            or not all(isinstance(event[k], str) for k in ('request_id', 'dispatch_id', 'phase',
+                                                           'account_uid', 'model', 'realm', 'path'))
+            or name != '{dispatch_id}-{rotation:02d}-{provider_attempt:02d}-{phase}.json'.format(**event)):
+        raise RuntimeError('invalid provider receipt')
+    row = db.execute('SELECT ts, account_uid, model, realm, path, status, event_sha256 '
+                     'FROM provider_attempt_events_v2 WHERE request_id=? AND dispatch_id=? '
+                     'AND rotation=? AND provider_attempt=? AND phase=?',
+                     tuple(event[k] for k in _RECEIPT_FIELDS[:5])).fetchone()
+    if row is None:
+        return False
+    canonical = json.dumps(event, sort_keys=True, separators=(',', ':')).encode()
+    if row != (*[event[k] for k in _RECEIPT_FIELDS[5:]], hashlib.sha256(canonical).hexdigest()):
+        raise RuntimeError('provider receipt conflicts with snapshot')
+    return True
+
+
+def _receipt_files(folder):
+    """Stream one directory. Do not follow links into an unrelated state tree."""
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or folder.is_symlink():
+        raise RuntimeError('unsafe provider receipt directory')
+    with os.scandir(folder) as children:
+        for child in children:
+            yield Path(child.path)
+
+
+def _receipt_bytes(path):
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    original = path.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise RuntimeError('unsafe provider receipt file')
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(original, info)
+                or info.st_size > 8192 or info.st_nlink > 2):
+            raise RuntimeError('unsafe provider receipt file')
+        raw = stream.read(8193)
+        after = os.fstat(stream.fileno())
+        if len(raw) != info.st_size or (info.st_size, info.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise RuntimeError('provider receipt changed while reading')
+        return raw, (info.st_uid, info.st_gid)
+
+
+def capture_receipts(gateway_root, snapshot, staging):
+    """Stage only receipts absent from the frozen ledger. Never change the live spool.
+
+    Read the inbox before the processed tree. If a rename races an open, the
+    destination must account for that exact name before the backup can succeed.
+    Rejected bytes are preserved separately and never become retry inputs.
+    """
+    counts = {'temporary': 0, 'in_snapshot': 0, 'staged': 0, 'rejected': 0, 'duplicates': 0}
+    data = Path(gateway_root) / 'data'
+    root = data / _RECEIPT_ROOT
+    if data.is_symlink() or root.is_symlink():
+        raise RuntimeError('unsafe provider receipt directory')
+    if not root.exists():
+        return [], counts
+    staging = Path(staging)
+    staging.mkdir(mode=0o700)
+    staged, missing = [], set()
+    prefix = 'gateway/data/' + _RECEIPT_ROOT + '/'
+
+    def keep(path, raw, owners, rejected=False):
+        relative = path.relative_to(root).as_posix() if rejected else path.name
+        if len(staged) >= 100000:
+            raise RuntimeError('provider receipt staging limit exceeded')
+        target = staging / str(len(staged))
+        with target.open('xb') as output:
+            output.write(raw)
+        staged.append((prefix + relative, target, owners))
+        counts['rejected' if rejected else 'staged'] += 1
+
+    def capture(path, inbox=False):
+        if not _RECEIPT_NAME.fullmatch(path.name):
+            raise RuntimeError('unexpected provider receipt filename')
+        try:
+            raw, owners = _receipt_bytes(path)
+        except FileNotFoundError:
+            if not inbox:
+                raise
+            missing.add(path.name)
+            return
+        missing.discard(path.name)
+        # The filename contains the dispatch but not the request ID. Compare
+        # copies before allowing the frozen ledger to cover either of them.
+        digest = hashlib.sha256(raw).digest()
+        inserted = seen.execute('INSERT INTO receipts VALUES (?, ?) ON CONFLICT(name) DO NOTHING',
+                                (path.name, digest))
+        if not inserted.rowcount:
+            if seen.execute('SELECT digest FROM receipts WHERE name=?', (path.name,)).fetchone() != (digest,):
+                raise RuntimeError('provider receipt conflict')
+            counts['duplicates'] += 1
+            return
+        if _in_snapshot(db, path.name, raw):
+            counts['in_snapshot'] += 1
+            return
+        keep(path, raw, owners)
+
+    uri = Path(snapshot).resolve(strict=True).as_uri() + '?mode=ro'
+    # Historical receipts can outnumber the files in the archive by orders of
+    # magnitude. Keep the comparison index in private scratch, outside both
+    # the read-only ledger and the archive. One transaction, discarded on close.
+    with closing(sqlite3.connect(uri, uri=True)) as db, closing(sqlite3.connect(staging / 'seen.db')) as seen:
+        db.execute('PRAGMA query_only=ON')
+        seen.execute('PRAGMA cache_size=-1024')
+        seen.execute('CREATE TABLE receipts(name TEXT PRIMARY KEY, digest BLOB NOT NULL) WITHOUT ROWID')
+        seen.execute('BEGIN')
+        for path in _receipt_files(root):
+            if path.name in ('processed', 'rejected'):
+                continue
+            if re.fullmatch(r'\.pending-[0-9]+', path.name):
+                try:
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        raise RuntimeError('unsafe temporary receipt')
+                except FileNotFoundError:
+                    pass
+                counts['temporary'] += 1
+                continue
+            capture(path, inbox=True)
+        for kind in ('processed', 'rejected'):
+            folder = root / kind
+            if not folder.exists() and not folder.is_symlink():
+                continue
+            for day in _receipt_files(folder):
+                if not re.fullmatch('[0-9]{8}', day.name):
+                    raise RuntimeError('unexpected provider receipt partition')
+                for path in _receipt_files(day):
+                    if kind == 'processed':
+                        capture(path)
+                    else:
+                        if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,180}\.json', path.name):
+                            raise RuntimeError('unexpected rejected receipt filename')
+                        raw, owners = _receipt_bytes(path)
+                        keep(path, raw, owners, rejected=True)
+                        missing.discard(path.name)
+    if missing:
+        raise RuntimeError('provider receipt disappeared during backup')
+    return staged, counts
+
+
+def _ordinary_state_paths(root, skip_receipts):
+    # Prune at the root before traversal. A sorted recursive glob would retain
+    # every historical receipt in memory and race the live importer again.
+    for child in sorted(root.iterdir()):
+        if skip_receipts and child.name == _RECEIPT_ROOT:
+            if not stat.S_ISDIR(child.lstat().st_mode) or child.is_symlink():
+                raise RuntimeError('unsafe provider receipt directory')
+            continue
+        yield child
+        if not child.is_symlink() and child.is_dir():
+            yield from sorted(child.rglob('*'))
+
+
+def collect_state_entries(manager_root, gateway_root, paired, *, receipts_captured=False):
     """把每个数据根解析成「进包 / 带理由排除 / 无法归类」。
 
     返回 `(entries, excluded, unexpected)`：
@@ -140,7 +308,8 @@ def collect_state_entries(manager_root, gateway_root, paired):
             continue
         if not root.is_dir():
             continue
-        for path in sorted(root.rglob('*')):
+        skip_receipts = receipts_captured and (family, directory) == ('gateway', 'data')
+        for path in _ordinary_state_paths(root, skip_receipts):
             relative = path.relative_to(root).as_posix()
             name = family + '/' + directory + '/' + relative
             if path.is_symlink():

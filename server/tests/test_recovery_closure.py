@@ -95,6 +95,24 @@ class OfflineRecoveryBoundsTest(unittest.TestCase):
         self.assertEqual((self.root / 'original.db').read_bytes(), before)
         self.assertEqual(report['steps'][-1]['sqlite_verified'], 1)
 
+    def test_drill_closes_restored_database_on_success_and_failure(self):
+        connect = sqlite3.connect
+        for payload in (real_database(self.root), b'not a database'):
+            with self.subTest(valid=payload.startswith(b'SQLite')):
+                connections = []
+
+                def track(*args, **kwargs):
+                    connection = connect(*args, **kwargs)
+                    connections.append(connection)
+                    return connection
+
+                with mock.patch.object(drill.sqlite3, 'connect', side_effect=track):
+                    result, _report = self.run_archive(archive_bytes({'manager/data/manager.db': payload}))
+                self.assertEqual(result == 0, payload.startswith(b'SQLite'))
+                self.assertEqual(len(connections), 1)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connections[0].execute('SELECT 1')
+
     def test_corrupt_database_cannot_produce_data_evidence(self):
         result, report = self.run_archive(archive_bytes({'manager/data/manager.db': b'not sqlite'}))
         self.assertEqual(result, 5)
