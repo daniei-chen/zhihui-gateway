@@ -22,7 +22,6 @@ anthropic 层早就修掉了同一个写法（见其注释：「早先要等到 
 from __future__ import annotations
 
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,7 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from server import config, db, keysvc, security  # noqa: E402
+from server import budgetowner, config, db, keysvc, security  # noqa: E402
+from server.tests.authorization_test_support import isolated_data  # noqa: E402
 
 # 真实上游 503 的错误体大小量级（约 111 字节），刻意远小于 4000
 UPSTREAM_ERROR = (
@@ -87,12 +87,17 @@ class _Client:
 
 class StreamErrorLoggingTest(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self._orig_db = config.DB_PATH
-        self._orig_users = config.USERS_FILE
-        config.DB_PATH = Path(self._tmp.name) / 's.db'
-        config.USERS_FILE = Path(self._tmp.name) / 'users.json'
-        db._conn = None
+        self.enterContext(isolated_data())
+        # identity() 切库时会关掉旧锁，先隔离外层 owner，再按夹具路径清理。
+        self.enterContext(mock.patch.multiple(
+            budgetowner, _owner=None, _pid=None, _file=None, _database=None))
+        fixture_db = str(config.DB_PATH)
+
+        def close_fixture_owner():
+            if budgetowner._database == fixture_db:
+                budgetowner.close()
+
+        self.addCleanup(close_fixture_owner)
         db.connect()
         security.save_users({
             'secret': 'S',
@@ -101,18 +106,8 @@ class StreamErrorLoggingTest(unittest.TestCase):
         })
         from server.main import app
         self.client = TestClient(app)
+        self.addCleanup(self.client.close)
         self.token = keysvc.create_key('t')['key']
-
-    def tearDown(self) -> None:
-        if db._conn is not None:
-            db._conn.close()
-        db._conn = None
-        config.DB_PATH = self._orig_db
-        config.USERS_FILE = self._orig_users
-        try:
-            self._tmp.cleanup()
-        except PermissionError:
-            pass
 
     def _chat(self, *, stream: bool):
         with mock.patch.object(config, 'http_client', lambda *a, **k: _Client()):

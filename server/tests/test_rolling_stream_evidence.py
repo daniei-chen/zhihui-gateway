@@ -287,7 +287,7 @@ class ProofCliTests(unittest.TestCase):
             output = Path(temporary) / 'proof.json'
             result = subprocess.run([sys.executable, '-B', '-I', str(tool),
                 '--hold-seconds', '0.02', '--timeout', '2', '--output', str(output)],
-                capture_output=True, timeout=15)
+                capture_output=True, timeout=15, env=os.environ.copy())
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads(output.read_text())
             self.assertTrue(proof.validate_evidence(report))

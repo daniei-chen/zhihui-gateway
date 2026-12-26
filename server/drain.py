@@ -11,6 +11,7 @@ Manager 是三平台共同的公开数据面，发布时不能用"进程 3 秒�
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import time
 from threading import RLock
 
@@ -18,6 +19,7 @@ _started_at: float | None = None
 _counts: dict[str, int] = {}
 _shutdown_started = False
 _lock = RLock()
+_request_slot = ContextVar('drain_request_slot', default=None)
 
 
 def begin(*, shutdown: bool = False, persist: bool = True) -> None:
@@ -73,9 +75,23 @@ def track(kind: str = 'http'):
         def __enter__(self):
             self.kind = kind
             self.active = True
+            self.holders = 1
             with _lock:
                 _counts[self.kind] = _counts.get(self.kind, 0) + 1
             return self
+
+        def retain(self):
+            with _lock:
+                if not self.holders:
+                    return None
+                self.holders += 1
+            return self.release
+
+        def release(self):
+            with _lock:
+                self.holders -= 1
+                if not self.holders:
+                    _counts[self.kind] = max(0, _counts.get(self.kind, 0) - 1)
 
         def set_kind(self, new_kind):
             with _lock:
@@ -87,11 +103,23 @@ def track(kind: str = 'http'):
         def __exit__(self, *exc):
             with _lock:
                 if self.active:
-                    _counts[self.kind] = max(0, _counts.get(self.kind, 0) - 1)
                     self.active = False
+                    self.release()
             return False
 
     return _Tracker()
+
+
+def retain_stream():
+    """Keep this request in the drain count until its last cleanup finishes."""
+    tracker = _request_slot.get()
+    if tracker is not None:
+        release = tracker.retain()
+        if release is not None:
+            return release
+    # Direct iterator users have no ASGI middleware slot.
+    slot = track('inference_stream').__enter__()
+    return slot.release
 
 
 def in_flight() -> dict[str, int]:
@@ -225,4 +253,8 @@ class DrainMiddleware:
                     if content_type.lower().startswith(b'text/event-stream'):
                         tracker.set_kind('inference_stream')
                 await send(message)
-            await self.app(scope, receive, counted_send)
+            token = _request_slot.set(tracker)
+            try:
+                await self.app(scope, receive, counted_send)
+            finally:
+                _request_slot.reset(token)
