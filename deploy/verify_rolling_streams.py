@@ -290,10 +290,13 @@ def validate_evidence(report, *, now=None):
             require(accepted not in (first_cut, second_cut))
             expected_generation = 'new' if first_cut < accepted < second_cut else 'old'
             require(call['generation'] == record['generation'] == expected_generation)
-            # Both the rollback marker and subsequent unlabelled probes are
-            # issued after the second write. 'old' alone is ambiguous here.
-            if not record['long'] and record.get('phase') in (None, 'after-second'):
-                require(accepted > second_cut)
+        # Each short request awaits the previous response. The same backend
+        # serves before and after the round trip, so also check the sequence.
+        require(tuple(p.get('phase') for p in probes[:3]) == phases)
+        accepted_by_id = {call['id']: call['accepted_ns'] for call in calls}
+        require(accepted_by_id[probes[2]['id']] > second_cut)
+        for previous, current in zip(probes, probes[1:]):
+            require(accepted_by_id[current['id']] > previous['end_ns'])
         require(report['relay_accepted'] == len(calls))
         return True
     except (EvidenceError, KeyError, TypeError, ValueError, OverflowError, AttributeError):

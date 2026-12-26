@@ -146,6 +146,16 @@ class EvidenceValidationTests(unittest.TestCase):
                 probe['phase'] = phase
                 self.assertFalse(proof.validate_evidence(altered))
 
+    def test_background_probe_cannot_precede_the_rollback_marker_response(self):
+        altered = copy.deepcopy(self.report)
+        bg = next(p for p in altered['probes'] if 'phase' not in p)
+        marker = next(p for p in altered['probes'] if p.get('phase') == 'after-second')
+        call = next(c for c in altered['upstream_calls'] if c['id'] == bg['id'])
+        for accepted in (altered['cutovers'][1]['at_ns'] + 1, marker['end_ns'] - 1):
+            with self.subTest(accepted=accepted):
+                call['accepted_ns'] = accepted
+                self.assertFalse(proof.validate_evidence(altered))
+
     def test_stream_finished_before_cutover_is_not_cross_cutover_evidence(self):
         altered = copy.deepcopy(self.report)
         altered['streams'][0]['last_ns'] = altered['cutovers'][0]['at_ns'] - 1
