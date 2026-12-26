@@ -8,7 +8,10 @@
 这里验的是新不变量：**根下每个普通文件要么进包、要么在排除表里带理由**，
 新增文件默认进包；空壳目录算失败；覆盖不完整时状态与告警必须说出来。
 """
+from contextlib import closing
+import hashlib
 import json
+import sqlite3
 import os
 import signal
 from pathlib import Path
@@ -25,6 +28,94 @@ def _write(path, text='{}'):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding='utf-8')
     return path
+
+
+class ReceiptSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.manager = self.root / 'manager'
+        self.gateway = self.root / 'gateway'
+        self.inbox = self.gateway / 'data/provider-events-v2'
+        self.done = self.inbox / 'processed/20261226'
+        self.done.mkdir(parents=True)
+        self.name = 'a' * 32 + '-01-01-headers.json'
+        self.snapshot = self.root / 'snapshot.db'
+        from server import providerevents
+        with closing(sqlite3.connect(self.snapshot)) as db:
+            db.executescript(providerevents.SCHEMA)
+        self.event = {'event': 'workbuddy_provider_attempt_v2', 'request_id': 'b' * 32,
+                      'dispatch_id': 'a' * 32, 'rotation': 1, 'provider_attempt': 1,
+                      'phase': 'headers', 'ts': 1798223122, 'account_uid': 'synthetic',
+                      'model': 'example', 'realm': 'global', 'path': '/v2/chat/completions',
+                      'status': 200}
+        self.raw = json.dumps(self.event).encode()
+
+    def capture(self):
+        return recoverystate.capture_receipts(self.gateway, self.snapshot, self.root / 'staged')
+
+    def test_move_after_database_snapshot_keeps_unrecorded_receipt(self):
+        pending = self.inbox / self.name
+        pending.write_bytes(self.raw)
+        pending.rename(self.done / self.name)
+        receipts, counts = self.capture()
+        self.assertEqual(counts['in_snapshot'], 0)
+        self.assertEqual(len(receipts), 1)
+        name, staged, _owners = receipts[0]
+        self.assertEqual(name, 'gateway/data/provider-events-v2/' + self.name)
+        self.assertEqual(staged.read_bytes(), self.raw)
+        self.assertTrue((self.done / self.name).exists())
+
+    def test_importer_moves_receipt_between_listing_and_open(self):
+        pending = self.inbox / self.name
+        pending.write_bytes(self.raw)
+        read = recoverystate._receipt_bytes
+
+        def move_before_open(path):
+            if path == pending:
+                pending.rename(self.done / self.name)
+            return read(path)
+
+        with patch.object(recoverystate, '_receipt_bytes', side_effect=move_before_open):
+            receipts, counts = self.capture()
+        self.assertEqual(counts['staged'], 1)
+        self.assertEqual([item[1].read_bytes() for item in receipts], [self.raw])
+        self.assertTrue((self.done / self.name).is_file())
+
+    def test_unresolved_move_cannot_publish_a_partial_backup(self):
+        (self.inbox / self.name).write_bytes(self.raw)
+        with patch.object(recoverystate, '_receipt_bytes', side_effect=FileNotFoundError), \
+                self.assertRaisesRegex(RuntimeError, 'disappeared'):
+            self.capture()
+
+    def test_published_receipt_survives_unlink_of_temporary_name(self):
+        tmp = self.inbox / '.pending-3420734'
+        tmp.write_bytes(self.raw)
+        os.link(tmp, self.inbox / self.name)
+        receipts, counts = self.capture()
+        tmp.unlink()
+        self.assertEqual(counts['temporary'], 1)
+        self.assertEqual([item[1].read_bytes() for item in receipts], [self.raw])
+
+    def test_conflicting_copies_cannot_overwrite_each_other(self):
+        (self.inbox / self.name).write_bytes(self.raw)
+        (self.done / self.name).write_bytes(json.dumps({**self.event, 'status': 502}).encode())
+        with self.assertRaisesRegex(RuntimeError, 'conflict'):
+            self.capture()
+
+    def test_snapshot_coverage_cannot_hide_a_same_name_conflict(self):
+        other = json.dumps({**self.event, 'request_id': 'c' * 32}).encode()
+        canonical = json.dumps(self.event, sort_keys=True, separators=(',', ':')).encode()
+        row = tuple(self.event[key] for key in recoverystate._RECEIPT_FIELDS)
+        with closing(sqlite3.connect(self.snapshot)) as db:
+            db.execute('INSERT INTO provider_attempt_events_v2 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (*row, hashlib.sha256(canonical).hexdigest()))
+            db.commit()
+        for index, pair in enumerate(((self.raw, other), (other, self.raw))):
+            with self.subTest(snapshot_first=index == 0):
+                (self.inbox / self.name).write_bytes(pair[0])
+                (self.done / self.name).write_bytes(pair[1])
+                with self.assertRaisesRegex(RuntimeError, 'conflict'):
+                    recoverystate.capture_receipts(self.gateway, self.snapshot, self.root / str(index))
 
 
 class StateRootInvariantTest(unittest.TestCase):

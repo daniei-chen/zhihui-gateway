@@ -19,15 +19,16 @@ if _SERVER_DIR not in sys.path:
 # 数据根不变量（G-09 / D-12）放在 `recoverystate.py`：本模块 import fcntl，
 # 在非 POSIX 上根本加载不了，而那套判据与平台无关，得能单独验证。
 if __package__:
-    from .recoverystate import (add_state_file, collect_state_entries,
+    from .recoverystate import (add_state_file, capture_receipts, collect_state_entries,
                                 empty_archive_directories, snapshot_database,
                                 sqlite_state, uncovered_roots)
 else:  # Standalone backup_application.py runs with isolated Python (-I).
-    from recoverystate import (add_state_file, collect_state_entries,
+    from recoverystate import (add_state_file, capture_receipts, collect_state_entries,
                                empty_archive_directories, snapshot_database,
                                sqlite_state, uncovered_roots)
 
 BASE=Path('/root/backups/workbuddy-daily')
+OFFSITE_CONFIG = Path('/root/backups/workbuddy-recovery/offsite.json')
 MANAGER=Path('/opt/workbuddy-manager')
 GATEWAY=Path('/opt/workbuddy2api')
 MAX_METADATA_BYTES = 16 * 1024 * 1024
@@ -386,9 +387,13 @@ def verify_paired_archive(archive, destination, receipt):
 def main():
     os.umask(0o077)
     BASE.mkdir(mode=0o700,parents=True,exist_ok=True); BASE.chmod(0o700)
-    lock=(BASE/'backup.lock').open('a')
-    try:fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-    except BlockingIOError:raise RuntimeError('backup already running')
+    with (BASE/'backup.lock').open('a') as lock:
+        try:fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise RuntimeError('backup already running') from None
+        return _backup_locked()
+
+
+def _backup_locked():
     # 清理上一次被中断留下的临时工作区。
     #
     # `TemporaryDirectory` 只在正常退出时删除自己；被 SIGKILL、OOM 或
@@ -434,7 +439,9 @@ def main():
             count=dest.execute('SELECT count(*) FROM request_logs').fetchone()[0]
         finally:
             dest.close()
-        entries, excluded, unexpected = collect_state_entries(MANAGER, GATEWAY, paired=pair is not None)
+        receipts, receipt_counts = capture_receipts(GATEWAY, database, Path(scratch)/'receipts')
+        entries, excluded, unexpected = collect_state_entries(MANAGER, GATEWAY, paired=pair is not None,
+                                                              receipts_captured=True)
         if unexpected:
             raise RuntimeError('state root has unaccounted entries: '
                                + json.dumps(unexpected, ensure_ascii=False)[:800])
@@ -455,7 +462,11 @@ def main():
             if pair:
                 archive.add(pair_root, arcname='paired-ledgers')
             for path,name in [(GATEWAY/'auths','gateway/auths'),(GATEWAY/'data','gateway/data'),(MANAGER/'data','manager/data'),(MANAGER/'engine/var','manager/engine/var')]:
-                if path.is_dir() and not path.is_symlink() and any(item.is_file() for item in path.rglob('*')):
+                if name == 'gateway/data':
+                    has_files = bool(receipts) or any(n.startswith('gateway/data/') for n, _ in entries)
+                else:
+                    has_files = path.is_dir() and not path.is_symlink() and any(item.is_file() for item in path.rglob('*'))
+                if has_files:
                     state_directories[name]=add_state_directory(archive,name,path)
             archive.add(database,arcname='manager/data/manager.db')
             gateway_config=GATEWAY/'config.json'
@@ -463,6 +474,9 @@ def main():
                 metadata=gateway_config.stat();state_owners['gateway/config.json']=(metadata.st_uid,metadata.st_gid)
                 add_bytes(archive,'gateway/config.json',stable_json(gateway_config),uid=metadata.st_uid,gid=metadata.st_gid)
             covered={}
+            for name, staged, owners in receipts:
+                state_owners[name] = add_state_file(archive, name, staged, owners=owners)
+                covered['gateway/data'] = covered.get('gateway/data', 0) + 1
             for name,path in entries:
                 if any(name == database_name + suffix for database_name in databases
                        for suffix in ('-wal', '-shm', '-journal')):
@@ -478,7 +492,7 @@ def main():
                 root='/'.join(name.split('/')[:2]);covered[root]=covered.get(root,0)+1
             uncovered=uncovered_roots()
             coverage={'roots':covered,'excluded':excluded,'uncovered':uncovered,
-                      'complete':not uncovered}
+                      'provider_receipts':receipt_counts, 'complete':not uncovered}
             for root,family in ((GATEWAY,'gateway'),(MANAGER,'manager')):
                 for path in root.rglob('*'):
                     relative=path.relative_to(root)
@@ -568,7 +582,7 @@ def main():
         os.replace(candidate, output); output.chmod(0o600)
         result={'path':str(output),'sha256':digest.hexdigest(),'bytes':output.stat().st_size,'verified_at':int(time.time()),'request_rows':count,'restore_check':'ok','sqlite_restore_checks':sqlite_checks,'paired_ledger_check':pair,'release_check':release_check,'state_owner_files_verified':len(state_owners),'state_owner_dirs_verified':len(state_directories),'state_coverage':coverage,'state_coverage_complete':coverage['complete'],'offsite':False,'retention':'retained pending offsite policy'}
         # The local verified recovery remains available if publication fails.
-        if Path('/root/backups/workbuddy-recovery/offsite.json').is_file():
+        if OFFSITE_CONFIG.is_file():
             sys.path.insert(0,str(Path(__file__).resolve().parent))
             import offsitebackup
             try:result['offsite']=offsitebackup.configured_publish(output)
