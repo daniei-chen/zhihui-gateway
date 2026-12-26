@@ -479,6 +479,84 @@ class StartupRetryTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(isinstance(r, asyncio.CancelledError) for r in results))
             self.assertEqual(probe.call_count, 1)
 
+    async def test_flapping_drain_routes_keep_the_full_startup_budget(self):
+        ports = []
+        replies = []
+
+        async def provider(request):
+            ports.append(request.url.port)
+            target = 'new' if request.url.port == 7866 else 'old'
+            self.route.write_text(json.dumps({'epoch': len(ports) + 1, 'target': target}),
+                                  encoding='utf-8')
+            body = BytesBody(DRAIN_BODY)
+            replies.append(body)
+            return httpx.Response(503, stream=body,
+                                  headers={'retry-after': '1', 'content-type': 'application/json'})
+
+        self._use(provider)
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        with mock.patch.object(rollingrelay, 'STARTUP_RETRY_DELAY', 0.04),                 mock.patch.object(rollingrelay, 'DRAIN_ROUTE_INTERVAL', 0.002),                 mock.patch.object(self.relay, '_wait_for_drain_route',
+                                  wraps=self.relay._wait_for_drain_route) as probe:
+            response = await asyncio.wait_for(self._post(), 5)
+        self.assertGreaterEqual(loop.time() - start, 0.58)
+        self.assertEqual(probe.await_count, 1)
+        self.assertEqual(ports, [7866, 7865] * 3)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['error']['code'], 'gateway_draining')
+        self.assertEqual(response.headers['retry-after'], '1')
+        self.assertTrue(all(reply.closed == 1 for reply in replies))
+        self.assertFalse(any(self.relay.active.values()))
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+
+    async def test_final_retry_waits_its_full_delay_even_after_switch(self):
+        ports = []
+
+        async def provider(request):
+            ports.append(request.url.port)
+            if len(ports) == 1:
+                self.route.write_text(json.dumps({'epoch': 2, 'target': 'new'}), encoding='utf-8')
+                return httpx.Response(503, stream=BytesBody(DRAIN_BODY),
+                                      headers={'retry-after': '1', 'content-type': 'application/json'})
+            return httpx.Response(200, stream=BytesBody())
+
+        self._use(provider)
+        with mock.patch.object(rollingrelay, 'STARTUP_RETRIES', 2),                 mock.patch.object(rollingrelay, 'STARTUP_RETRY_DELAY', 0.08),                 mock.patch.object(self.relay, '_wait_for_drain_route') as probe:
+            start = asyncio.get_running_loop().time()
+            response = await self._post()
+        self.assertGreaterEqual(asyncio.get_running_loop().time() - start, 0.07)
+        probe.assert_not_called()
+        self.assertEqual(ports, [7866, 7865])
+        self.assertEqual(response.status_code, 200)
+
+    async def test_cancel_during_drain_releases_response_and_body_reservation(self):
+        waiting = asyncio.Event()
+        body = BytesBody(DRAIN_BODY)
+        calls = []
+
+        async def provider(request):
+            calls.append(request.url.port)
+            return httpx.Response(503, stream=body,
+                                  headers={'retry-after': '1', 'content-type': 'application/json'})
+
+        original = self.relay._wait_for_drain_route
+
+        async def observe(backend, delay):
+            waiting.set()
+            return await original(backend, delay)
+
+        self._use(provider)
+        with mock.patch.object(self.relay, '_wait_for_drain_route', observe):
+            task = asyncio.create_task(self._post())
+            await asyncio.wait_for(waiting.wait(), 3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(calls, [7866])
+        self.assertEqual(body.closed, 1)
+        self.assertFalse(any(self.relay.active.values()))
+        self.assertEqual(self.relay.buffered_body_bytes, 0)
+
     async def test_connection_errors_do_not_poll_the_route(self):
         async def provider(request):
             raise httpx.ConnectError('synthetic connect failure', request=request)

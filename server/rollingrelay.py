@@ -253,7 +253,7 @@ class StreamingRelay:
                 return bytes(buffer)
 
     async def _wait_for_drain_route(self, previous, delay):
-        """End the backoff early only for a different validated backend.
+        """Return the unused delay on a validated backend change, otherwise zero.
 
         Normal requests still read the route at dispatch. A failed speculative
         read leaves the original retry deadline and route validation in place.
@@ -261,7 +261,7 @@ class StreamingRelay:
         """
         if delay <= 0 or len(self.backends) == 1:
             await asyncio.sleep(delay)
-            return
+            return 0.0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + delay
         while (now := loop.time()) < deadline:
@@ -272,10 +272,11 @@ class StreamingRelay:
                 except (OSError, RouteError, ValueError, TypeError, RecursionError):
                     # Never use a malformed document to shorten the backoff.
                     await asyncio.sleep(max(0, deadline - loop.time()))
-                    return
+                    return 0.0
             if self.backends.get(self.target) != previous:
-                return
+                return max(0.0, deadline - loop.time())
             await asyncio.sleep(max(0, min(deadline, self._next_drain_probe) - loop.time()))
+        return 0.0
 
     async def _send_with_startup_retry(self, build):
         """后端正在重启或排空时等它回来，而不是直接把失败甩给调用方。
@@ -296,6 +297,10 @@ class StreamingRelay:
         last = None
         draining = None
         response = None
+        # Advance at most one retry per request. If that backend also refuses,
+        # restore the unspent delay before retrying on the normal schedule.
+        advanced = False
+        unused_delay = 0.0
         try:
             for attempt in range(STARTUP_RETRIES):
                 request = build()
@@ -323,10 +328,13 @@ class StreamingRelay:
                 if attempt + 1 >= STARTUP_RETRIES:
                     break
                 delay = STARTUP_RETRY_DELAY * (attempt + 1)
-                if last is None:
-                    await self._wait_for_drain_route(backend, delay)
+                # The last attempt has no subsequent slot to repay an advance.
+                if last is None and not advanced and attempt + 2 < STARTUP_RETRIES:
+                    unused_delay = await self._wait_for_drain_route(backend, delay)
+                    advanced = unused_delay > 0
                 else:
-                    await asyncio.sleep(delay)
+                    await asyncio.sleep(delay + unused_delay)
+                    unused_delay = 0.0
         except BaseException:
             # 预读失败（截断、超时）会从这里抛出去交给调用方回 502，但手里这两条
             # 应答必须先还给连接池：池容量就是 `maximum`，每漏一条就少一个名额，
