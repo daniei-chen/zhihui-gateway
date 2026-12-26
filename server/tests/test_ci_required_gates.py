@@ -5,15 +5,66 @@ import contextlib
 import io
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import yaml
 
 from tools import ci_regression
+
+
+class EngineHandoffBuildTests(unittest.TestCase):
+    def setUp(self):
+        from tools import build_handoff_engines as builder
+        from tools.verify_engine_handoff import verify_builds
+
+        self.verify = verify_builds
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.manifest = {}
+        for name, (asset, _, sha) in [('old', builder.BASELINE), ('new', builder.candidate_pin())]:
+            binary = self.root / name
+            binary.write_bytes(name.encode('ascii'))
+            self.manifest[name] = {'asset': asset, 'source_sha256': sha,
+                                       'binary_sha256': builder.digest(binary)}
+        self.index = self.root / 'builds.json'
+        self.index.write_text(json.dumps(self.manifest), encoding='utf8')
+        self.assertEqual(self.verify(self.root), self.manifest)
+
+    def test_handoff_fixture_is_discoverable_by_auth_loader(self):
+        from tools.verify_engine_handoff import prepare
+
+        prepare(self.root)
+        files = list((self.root / 'auths').glob('workbuddy*.json'))
+        self.assertEqual(len(files), 1)
+        record = json.loads(files[0].read_bytes())
+        self.assertEqual((record['uid'], record['realm']), ('synthetic-user', 'global'))
+
+    def test_handoff_counts_only_final_usage_samples(self):
+        from tools.verify_engine_handoff import terminal_samples
+
+        self.assertEqual(terminal_samples({'success_count': 1}), 0)
+        entry = {'samples': 2}
+        self.assertEqual(terminal_samples({'model_costs': [entry]}), 2)
+        self.assertEqual(terminal_samples({'model_costs': {'glm-5.2': entry}}), 2)
+        for invalid in (None, False, True, 0, -1, 1.5, '1'):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                terminal_samples({'model_costs': [{'samples': invalid}]})
+        with self.assertRaises(RuntimeError):
+            terminal_samples({'model_costs': [entry, entry]})
+
+    def test_changed_source_cannot_enter_handoff(self):
+        self.manifest['new']['source_sha256'] = '0' * 64
+        self.index.write_text(json.dumps(self.manifest), encoding='utf8')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected source pin'):
+            self.verify(self.root)
+
+    def test_changed_binary_cannot_enter_handoff(self):
+        (self.root / 'old').write_bytes(b'changed')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected build'):
+            self.verify(self.root)
 
 
 class RequiredGateTests(unittest.TestCase):
@@ -32,7 +83,9 @@ class RequiredGateTests(unittest.TestCase):
                                         return_value={'ok': True, 'required': True} if historical is None else historical),
                       mock.patch.object(unittest, 'TextTestRunner') as runner,
                       mock.patch.object(sys, 'path', list(sys.path)),
-                      mock.patch.dict(os.environ, {'ZH_CI_NET_ISOLATED': '0'}),
+                      # Restoring the whole process environment on Windows can
+                      # drop inherited empty values used by later Git children.
+                      mock.patch.object(os, 'environ', dict(os.environ, ZH_CI_NET_ISOLATED='0')),
                       mock.patch('server.budgetowner.close'),
                       mock.patch('server.db._close_connection_locked'),
                       contextlib.redirect_stderr(io.StringIO())):

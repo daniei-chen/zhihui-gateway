@@ -4,6 +4,7 @@ import copy
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -162,13 +163,20 @@ class ProofCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads(output.read_text())
             self.assertTrue(proof.validate_evidence(report))
-            self.assertFalse(output.stat().st_mode & 0o077)
+            # Windows st_mode does not describe group/other access in a DACL.
+            # Check the actual POSIX permissions wherever the filesystem exposes them.
+            if os.name == 'posix':
+                self.assertFalse(output.stat().st_mode & 0o077)
             before = output.read_bytes()
             def completed_probe(coroutine):
                 coroutine.close()
                 return report
-            with mock.patch.object(proof.asyncio, 'run', side_effect=completed_probe), redirect_stdout(io.StringIO()):
+            with (mock.patch.object(proof.asyncio, 'run', side_effect=completed_probe),
+                  mock.patch.object(proof.os, 'open', wraps=os.open) as opened,
+                  redirect_stdout(io.StringIO())):
                 self.assertEqual(proof.main(['--output', str(output)]), 1)
+            opened.assert_called_once_with(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                                           getattr(os, 'O_NOFOLLOW', 0), 0o600)
             self.assertEqual(output.read_bytes(), before)
             with mock.patch.object(proof.socket, 'socket', side_effect=AssertionError('no listeners during validation')), redirect_stdout(io.StringIO()):
                 self.assertEqual(proof.main(['--verify-evidence', str(output)]), 0)
