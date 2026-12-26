@@ -29,6 +29,10 @@ else:  # Standalone backup_application.py runs with isolated Python (-I).
 
 BASE=Path('/root/backups/workbuddy-daily')
 OFFSITE_CONFIG = Path('/root/backups/workbuddy-recovery/offsite.json')
+NGINX_CONFIG_FILES = (
+    Path('/etc/nginx/sites-available/zhihui.kaogong.art'),
+    Path('/etc/nginx/conf.d/workbuddy-audit.conf'),
+)
 MANAGER=Path('/opt/workbuddy-manager')
 GATEWAY=Path('/opt/workbuddy2api')
 MAX_METADATA_BYTES = 16 * 1024 * 1024
@@ -48,6 +52,8 @@ def bounded_bytes(path, limit=MAX_METADATA_BYTES):
         raw = stream.read(size + 1)
     if len(raw) > size:
         raise RuntimeError('recovery metadata grew beyond byte limit')
+    if len(raw) < size:
+        raise RuntimeError('short read of recovery metadata')
     return raw
 
 
@@ -519,9 +525,9 @@ def _backup_locked():
                 add_bytes(archive,'manager/release-version.txt',
                           release_version.read_bytes(),uid=0,gid=0)
             add_bytes(archive,'snapshot.json',json.dumps({'ts':int(time.time()),'request_rows':count,'database_quick_check':'ok','auth_consistency':'per-file stable reads','state_coverage':coverage}).encode())
-            for path in (Path('/etc/nginx/sites-available/zhihui.kaogong.art'),Path('/etc/nginx/conf.d/workbuddy-audit.conf')):
+            for path in NGINX_CONFIG_FILES:
                 if path.is_file() and not path.is_symlink():
-                    add_bytes(archive,'nginx/'+path.name,path.read_bytes())
+                    add_bytes(archive,'nginx/'+path.name,bounded_bytes(path))
             for name,raw in recovery_host_metadata().items():
                 add_bytes(archive,'private-host/'+name,raw)
             archive.add_recovery_manifest()

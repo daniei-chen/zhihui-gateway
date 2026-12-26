@@ -266,20 +266,34 @@ def validate_evidence(report, *, now=None):
             require(stream['long'] and stream['generation'] == generation)
             require(stream['first_ns'] < cuts[index]['at_ns'] < stream['last_ns'])
             require(stream['last_ns'] > cuts[-1]['at_ns'])
-        by_phase = {probe.get('phase'): probe for probe in probes if probe.get('phase')}
-        require(set(by_phase) == {'before', 'after-first', 'after-second'} and
-                sum(bool(probe.get('phase')) for probe in probes) == 3)
+        phases = ('before', 'after-first', 'after-second')
+        require(all('phase' not in probe or probe['phase'] in phases for probe in probes))
+        labelled = [probe for probe in probes if 'phase' in probe]
+        by_phase = {probe['phase']: probe for probe in labelled}
+        require(len(labelled) == len(phases) and set(by_phase) == set(phases))
         require(by_phase['before']['generation'] == 'old' and by_phase['before']['end_ns'] < cuts[0]['at_ns'])
         require(by_phase['after-first']['generation'] == 'new')
         require(cuts[0]['at_ns'] < by_phase['after-first']['first_ns'] <= by_phase['after-first']['end_ns'] < cuts[1]['at_ns'])
         require(by_phase['after-second']['generation'] == 'old' and cuts[1]['at_ns'] < by_phase['after-second']['first_ns'])
-        require(any(not probe.get('phase') and cuts[1]['at_ns'] < probe['first_ns'] <
+        require(any('phase' not in probe and cuts[1]['at_ns'] < probe['first_ns'] <
                     max(stream['end_ns'] for stream in streams) for probe in probes))
         calls = report['upstream_calls']
         require(len(calls) == len(seen) and Counter(call['id'] for call in calls) == Counter(seen))
         observed = {record['id']: record for record in streams + probes}
-        require(all(call['generation'] == observed[call['id']]['generation'] and
-                   report['started_ns'] <= call['accepted_ns'] <= observed[call['id']]['first_ns'] for call in calls))
+        # The fixture issues requests sequentially around both route writes.
+        # Verify where each POST was accepted, independently of its response.
+        first_cut, second_cut = (cut['at_ns'] for cut in cuts)
+        for call in calls:
+            record = observed[call['id']]
+            accepted = call['accepted_ns']
+            require(type(accepted) is int and report['started_ns'] <= accepted <= record['first_ns'])
+            require(accepted not in (first_cut, second_cut))
+            expected_generation = 'new' if first_cut < accepted < second_cut else 'old'
+            require(call['generation'] == record['generation'] == expected_generation)
+            # Both the rollback marker and subsequent unlabelled probes are
+            # issued after the second write. 'old' alone is ambiguous here.
+            if not record['long'] and record.get('phase') in (None, 'after-second'):
+                require(accepted > second_cut)
         require(report['relay_accepted'] == len(calls))
         return True
     except (EvidenceError, KeyError, TypeError, ValueError, OverflowError, AttributeError):
@@ -332,10 +346,10 @@ async def _exercise(report, directory, *, hold_seconds, timeout, fault):
                     raise EvidenceError('closed_relay_with_live_streams')
                 # Causal liveness evidence while both original streams are
                 # still held; do not depend on scheduler/TCP coalescing timing.
-                await probe()
+                await probe(target='old')
                 release.set()
                 while not all(task.done() for task in tasks):
-                    await probe()
+                    await probe(target='old')
                     await asyncio.sleep(max(0.01, hold_seconds / 100))
                 report['streams'] = await asyncio.gather(*tasks)
                 for _ in range(100):

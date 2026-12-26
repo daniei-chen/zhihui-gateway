@@ -2,6 +2,7 @@
 import asyncio
 import copy
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -114,6 +115,36 @@ class EvidenceValidationTests(unittest.TestCase):
             altered = copy.deepcopy(self.report)
             mutation(altered)
             self.assertFalse(proof.validate_evidence(altered))
+
+    def test_consistent_but_misrouted_background_probe_after_rollback_is_rejected(self):
+        altered = copy.deepcopy(self.report)
+        probe = next(row for row in altered['probes'] if not row.get('phase'))
+        call = next(row for row in altered['upstream_calls'] if row['id'] == probe['id'])
+        self.assertGreater(call['accepted_ns'], altered['cutovers'][1]['at_ns'])
+        payload = proof._payload(probe['id'], 'new', 1)
+        probe.update(generation='new', bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+        call['generation'] = 'new'
+        self.assertFalse(proof.validate_evidence(altered))
+
+    def test_rollback_probe_must_be_accepted_after_rollback_even_if_old_serves_it(self):
+        altered = copy.deepcopy(self.report)
+        probe = next(p for p in altered['probes'] if p.get('phase') == 'after-second')
+        call = next(c for c in altered['upstream_calls'] if c['id'] == probe['id'])
+        first, second = (cut['at_ns'] for cut in altered['cutovers'])
+        for accepted in (first - 1, first, second - 1, second, float(second + 1)):
+            with self.subTest(accepted=accepted):
+                call['accepted_ns'] = accepted
+                self.assertFalse(proof.validate_evidence(altered))
+
+    def test_empty_phase_cannot_hide_an_early_background_probe(self):
+        altered = copy.deepcopy(self.report)
+        probe = next(p for p in altered['probes'] if 'phase' not in p)
+        call = next(c for c in altered['upstream_calls'] if c['id'] == probe['id'])
+        call['accepted_ns'] = altered['cutovers'][0]['at_ns'] - 1
+        for phase in ('', False, 0, [], None):
+            with self.subTest(phase=phase):
+                probe['phase'] = phase
+                self.assertFalse(proof.validate_evidence(altered))
 
     def test_stream_finished_before_cutover_is_not_cross_cutover_evidence(self):
         altered = copy.deepcopy(self.report)

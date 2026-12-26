@@ -74,6 +74,12 @@ class ApplicationBackupTest(unittest.TestCase):
 
         private = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(backup, 'OFFSITE_CONFIG', private / 'offsite.json'))
+        site = private / 'fixture-site.conf'
+        site.write_bytes(b'# synthetic site only\n')
+        link = private / 'fixture-link.conf'
+        link.symlink_to(site)
+        self.enterContext(mock.patch.object(backup, 'NGINX_CONFIG_FILES',
+                                            (site, link, private / 'absent.conf')))
 
     def test_frozen_ledger_and_late_receipt_restore_exactly_once(self):
         from server import backup_application as backup, providerevents
@@ -134,6 +140,10 @@ class ApplicationBackupTest(unittest.TestCase):
         restored = root / 'restored.db'
         prefix = 'gateway/data/provider-events-v2/'
         with tarfile.open(receipt['path']) as archive:
+            self.assertEqual([n for n in archive.getnames() if n.startswith('nginx/')],
+                             ['nginx/fixture-site.conf'])
+            self.assertEqual(archive.extractfile('nginx/fixture-site.conf').read(),
+                             b'# synthetic site only\n')
             self.assertEqual(sorted(n for n in archive.getnames() if n.startswith(prefix)),
                              sorted([prefix + late_name, prefix + 'rejected/20261226/bad.json']))
             self.assertEqual(archive.extractfile(prefix + 'rejected/20261226/bad.json').read(), b'broken')
