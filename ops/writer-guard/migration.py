@@ -286,8 +286,15 @@ class Controller:
             if record['phase'] in ('rolling-drained', 'rolling-stopping-primary'):
                 if record['phase'] == 'rolling-drained':
                     record = self.journal.save(authority, record, 'rolling-stopping-primary')
-                self._effect(self.host.stop_primary_rolling, record)
+                self._effect(self.host.stop_primary_rolling, record, candidate)
                 record = self.journal.save(authority, record, 'rolling-stopped-primary')
+
+            if record['phase'] in ('rolling-main-started', 'rolling-main-checking',
+                                   'rolling-main-ready', 'rolling-routing-main'):
+                # A newly constructed controller can find the previously
+                # started candidate gone. Never replay an in-progress start.
+                if self.host.primary_restart_required(record, candidate):
+                    record = self.journal.save(authority, record, 'rolling-main-starting')
 
             if record['phase'] in ('rolling-stopped-primary', 'rolling-main-starting'):
                 if record['phase'] == 'rolling-stopped-primary':
@@ -313,8 +320,11 @@ class Controller:
                 self._effect(self.host.stop_helper, record, candidate)
                 record = self.journal.save(authority, record, 'rolling-helper-stopped')
 
-            if record['phase'] not in ('rolling-helper-stopped', 'resuming'):
-                # Older failed records have lost their last confirmed phase.
+            if record['phase'] != 'rolling-helper-stopped':
+                # A previous resume may already have dispatched reconciliation.
+                # Recreating its start gate during compensation is not a receipt.
+                if record['phase'] == 'resuming':
+                    raise Rejected('scheduled reconciliation outcome requires inspection')
                 raise Rejected('rolling helper retirement has not been confirmed')
             record = self.journal.save(authority, record, 'resuming')
             self._effect(self.host.resume, record, candidate)
@@ -334,11 +344,14 @@ class Controller:
                 pass
             try:
                 latest = self.journal.load(authority)
-                # A timeout (or a rename followed by an fsync failure) must
-                # retry from the last durable retirement checkpoint. Do not
-                # replay earlier routing or launch actions on an unknown fault.
+                # A rename may have succeeded before a directory fsync failed.
+                # Resume only steps which revalidate both generations on entry.
                 phase = latest['phase']
-                if phase not in ('rolling-routed-main', 'rolling-helper-stopping',
+                if phase not in ('rolling-stopping-primary', 'rolling-stopped-primary',
+                                 'rolling-main-starting',
+                                 'rolling-main-started', 'rolling-main-checking',
+                                 'rolling-main-ready', 'rolling-routing-main',
+                                 'rolling-routed-main', 'rolling-helper-stopping',
                                  'rolling-helper-stopped'):
                     phase = 'failed'
                 self.journal.save(authority, latest, phase,
@@ -360,6 +373,10 @@ class Controller:
         if record.get('mode', 'fenced') == 'rolling':
             return self._run_rolling(authority, record, candidate)
         try:
+            if record['phase'] in ('resuming', 'failed'):
+                # Legacy failures do not say whether the one-shot ran. Never
+                # replay the full fenced migration on that evidence alone.
+                raise Rejected('scheduled reconciliation outcome requires inspection')
             # On recovery restart from fencing, not a possibly stale persisted
             # phase. Every effect must be idempotent against its bound intent.
             for pending, done, effect in (

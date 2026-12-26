@@ -7,6 +7,7 @@ import re
 from contextlib import contextmanager
 from types import SimpleNamespace
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -19,6 +20,7 @@ import host_adapter  # noqa: E402
 import launch_guard  # noqa: E402
 import migration  # noqa: E402
 import service_gate  # noqa: E402
+import state_guard  # noqa: E402
 import systemd_adapter  # noqa: E402
 from launch_guard import writer_command, writer_environment  # noqa: E402
 
@@ -229,13 +231,249 @@ class RollingRecoveryTests(unittest.TestCase):
         host.ingress.apply.side_effect = lambda _, variant: self.events.append(variant)
         host.systemd = mock.Mock()
         host.systemd.command.side_effect = self.events.append
+        self.main = {'MainPID': '41', 'ActiveState': 'active', 'SubState': 'running',
+                     'ControlGroup': '/system.slice/' + host_adapter.MAIN}
         host.systemd.show.side_effect = lambda unit: {
+            host_adapter.MAIN: self.main,
             host_adapter.HELPER: self.helper,
             host_adapter.JOB: {'ExecMainCode': '1', 'ExecMainStatus': '0', 'ExecMainPID': '10',
                                'ActiveState': 'inactive', 'MainPID': '0'},
             host_adapter.TIMER: {'ActiveState': 'active'},
         }[unit]
         return migration.Controller(self.guard, self.guard.lock, journal, host)
+
+    def primary_controller(self):
+        self.helper = {'MainPID': '42', 'ActiveState': 'active', 'SubState': 'running',
+                       'ControlGroup': '/system.slice/' + host_adapter.HELPER}
+        controller = self.controller()
+        effects = mock.Mock(spec=host_adapter.Host)
+        for name in ('stop_primary_rolling', 'start', 'ready', 'route_main', 'stop_helper',
+                     'resume', 'verify_complete'):
+            effect = getattr(effects, name)
+            effect.return_value = None
+            setattr(controller.host, name, effect)
+        return controller, effects
+
+    def assert_primary_pending(self, phase, *, confirmed=True):
+        self.assertEqual(self.record['phase'], phase)
+        self.assertEqual(self.record['failure'], 'effect-or-persistence-unconfirmed')
+        self.assertIs(self.record['compensation_confirmed'], confirmed)
+        self.assertNotIn('original', self.events)
+
+    def assert_primary_recovered(self, *, retry_start=False):
+        retry, effects = self.primary_controller()
+
+        def start(record, candidate):
+            self.assertIn('fenced', self.events)
+            self.assertTrue(self.record['compensation_confirmed'])
+            self.assertEqual(record, self.record)
+
+        if retry_start:
+            effects.start.side_effect = start
+        result = retry.run(self.permit)
+        self.assertEqual(result['phase'], 'complete')
+        self.assertIsNone(result['failure'])
+        self.assertFalse(result['compensation_confirmed'])
+        expected = ['ready', 'route_main', 'stop_helper', 'resume', 'verify_complete']
+        if retry_start:
+            expected.insert(0, 'start')
+        self.assertEqual([call[0] for call in effects.mock_calls], expected)
+
+    def test_primary_start_retries_only_after_confirmed_fence_without_replaying_stop(self):
+        self.record['phase'] = 'rolling-drained'
+        first, effects = self.primary_controller()
+        effects.start.side_effect = host_adapter.Rejected('start interrupted')
+        first.host.fence = mock.Mock(side_effect=host_adapter.Rejected('fence unavailable'))
+        with self.assertRaisesRegex(host_adapter.Rejected, 'start interrupted'):
+            first.run(self.permit)
+        self.assertEqual([call[0] for call in effects.mock_calls], ['stop_primary_rolling', 'start'])
+        first.host.fence.assert_called_once()
+        self.assert_primary_pending('rolling-main-starting', confirmed=False)
+
+        blocked, effects = self.primary_controller()
+        blocked.host.fence = mock.Mock(side_effect=host_adapter.Rejected('fence unavailable'))
+        with self.assertRaisesRegex(host_adapter.Rejected, 'fence unavailable'):
+            blocked.run(self.permit)
+        self.assertEqual(effects.mock_calls, [])
+        self.assert_primary_pending('rolling-main-starting', confirmed=False)
+        self.assert_primary_recovered(retry_start=True)
+
+    def test_primary_started_checkpoint_survives_error_after_atomic_write(self):
+        self.record['phase'] = 'rolling-stopped-primary'
+        first, effects = self.primary_controller()
+        atomic = first.journal._atomic
+
+        def persist_then_fail(path, raw):
+            atomic(path, raw)
+            if self.record['phase'] == 'rolling-main-started' and not self.record['failure']:
+                raise OSError('post-rename failure')
+
+        first.journal._atomic = persist_then_fail
+        with self.assertRaisesRegex(OSError, 'post-rename failure'):
+            first.run(self.permit)
+        self.assertEqual([call[0] for call in effects.mock_calls], ['start'])
+        self.assert_primary_pending('rolling-main-started')
+        self.assert_primary_recovered()
+
+    def test_primary_ready_retries_keep_helper_serving_until_success(self):
+        self.record['phase'] = 'rolling-main-started'
+        for _ in range(2):
+            controller, effects = self.primary_controller()
+            effects.ready.side_effect = host_adapter.Rejected('not ready')
+            with self.assertRaisesRegex(host_adapter.Rejected, 'not ready'):
+                controller.run(self.permit)
+            self.assertEqual([call[0] for call in effects.mock_calls], ['ready'])
+            self.assert_primary_pending('rolling-main-checking')
+        self.assert_primary_recovered()
+
+    def recovering_controller(self):
+        controller, effects = self.primary_controller()
+        host = controller.host
+        self.candidate.release_id = 'next'
+        host.rolling = False  # a new migration_entry process
+        del host.start, host.ready, host._bound
+        host._load = mock.Mock(return_value=dict(self.record, original_process={'pid': 11, 'starttime': 1}))
+        host.retirement = mock.Mock()
+        host._verify_primary_stopped = mock.Mock()
+        host._serving_helper = mock.Mock(return_value=(self.route.return_value, {'pid': 42, 'starttime': 2}))
+        self.main.update(ActiveState='inactive', SubState='dead', MainPID='0')
+
+        def command(argv):
+            self.events.append(argv)
+            if argv == ['start', host_adapter.MAIN]:
+                self.assertEqual(self.record['phase'], 'rolling-main-starting')
+                self.assertEqual(self.route.return_value['target'], 'new')
+                self.main.update(ActiveState='active', SubState='running', MainPID='41')
+
+        host.systemd.command.side_effect = command
+        return controller, effects
+
+    def test_exited_candidate_is_started_once_before_cutback_on_fresh_controller(self):
+        for phase in ('rolling-main-started', 'rolling-main-checking', 'rolling-main-ready',
+                      'rolling-routing-main'):
+            with self.subTest(phase=phase):
+                self.record.update(phase=phase, failure=None, compensation_confirmed=False)
+                self.route.return_value = {'epoch': 10, 'target': 'new'}
+                self.events.clear()
+                controller, effects = self.recovering_controller()
+                self.assertEqual(controller.run(self.permit)['phase'], 'complete')
+                self.assertEqual(self.events.count(['start', host_adapter.MAIN]), 1)
+                controller.host._verify_primary_stopped.assert_called()
+                controller.host._serving_helper.assert_called()
+                effects.stop_primary_rolling.assert_not_called()
+                effects.route_main.assert_called_once()
+                self.assertLess(self.events.index('rolling-main-starting'),
+                                self.events.index(['start', host_adapter.MAIN]))
+
+    def test_activating_candidate_only_rechecks_readiness_with_helper(self):
+        self.record.update(phase='rolling-main-checking')
+        self.route.return_value = {'epoch': 10, 'target': 'new'}
+        controller, effects = self.recovering_controller()
+        self.main.update(ActiveState='activating', SubState='start')
+        self.assertEqual(controller.run(self.permit)['phase'], 'complete')
+        controller.host._serving_helper.assert_called()
+        controller.host._ready.assert_called()
+        controller.host.systemd.command.assert_not_called()
+        effects.stop_primary_rolling.assert_not_called()
+
+    def test_crash_after_unblock_reinstalls_real_gate_before_restart(self):
+        self.record.update(phase='rolling-main-started')
+        self.route.return_value = {'epoch': 10, 'target': 'new'}
+        controller, effects = self.recovering_controller()
+        host = controller.host
+        root = self.enterContext(tempfile.TemporaryDirectory(prefix='writer-guard-test-'))
+        paths = state_guard.Paths.synthetic_tree(root)
+        paths.floor.parent.mkdir(parents=True)
+        (paths.root / 'etc/systemd/system').mkdir(parents=True)
+        gate = host.gate = service_gate.ServiceGate(paths, self.authority, self.events.append)
+        gate.install(self.permit)
+        gate.block(self.permit)
+        host.startup.verify.return_value = None
+        gate.release(self.permit, host_adapter.MAIN, host.startup)
+        self.events.clear()
+        del host._verify_primary_stopped
+        host.inventory = mock.Mock()
+        host.inventory.proc = paths.root / 'proc'
+        host.inventory.cgroup_members.return_value = []
+        host.inventory.listeners.return_value = [7865]
+        host.systemd.conditions.side_effect = lambda unit: ['ConditionPathExists=!' + str(gate.marker(unit))]
+        self.assertEqual(controller.run(self.permit)['phase'], 'complete')
+        self.assertEqual(self.events.count(['daemon-reload']), 1)
+        self.assertLess(self.events.index(['daemon-reload']), self.events.index(['start', host_adapter.MAIN]))
+        self.assertFalse(gate.marker(host_adapter.MAIN).exists())
+        self.assertTrue(gate.marker(host_adapter.JOB).exists())
+        effects.stop_primary_rolling.assert_not_called()
+
+    def test_interrupted_primary_stop_keeps_the_checkpoint_for_inspection(self):
+        self.record.update(phase='rolling-drained')
+        first, effects = self.primary_controller()
+        effects.stop_primary_rolling.side_effect = OSError('stop acknowledgement lost')
+        with self.assertRaisesRegex(OSError, 'acknowledgement lost'):
+            first.run(self.permit)
+        self.assert_primary_pending('rolling-stopping-primary')
+        retry, effects = self.primary_controller()
+        self.assertEqual(retry.run(self.permit)['phase'], 'complete')
+        effects.stop_primary_rolling.assert_called_once()
+        effects.start.assert_called_once()
+
+    def test_interrupted_resume_cannot_replay_a_possibly_accepted_job(self):
+        self.helper = {'MainPID': '0', 'ActiveState': 'inactive'}
+        for mode in ('rolling', 'fenced'):
+            with self.subTest(mode=mode):
+                self.record.update(mode=mode, phase='resuming', failure=None, compensation_confirmed=False)
+                for _ in range(2):
+                    controller = self.controller()
+                    controller.host.drain = mock.Mock()
+                    with self.assertRaises(host_adapter.Rejected):
+                        controller.run(self.permit)
+                    controller.host.drain.assert_not_called()
+                self.assertNotIn(['start', host_adapter.JOB], self.events)
+                self.assertNotIn('original', self.events)
+
+    def test_timer_acknowledgement_loss_never_reapplies_ingress_or_job(self):
+        self.helper = {'MainPID': '0', 'ActiveState': 'inactive'}
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                self.record.update(phase='rolling-helper-stopped', failure=None, compensation_confirmed=False)
+                self.events.clear()
+                controller = self.controller()
+                systemd = controller.host.systemd
+                show = systemd.show.side_effect
+                timer = {'ActiveState': 'inactive'}
+                systemd.show.side_effect = lambda unit: timer if unit == host_adapter.TIMER else show(unit)
+
+                def lose_ack(command):
+                    self.events.append(command)
+                    if command == ['start', host_adapter.TIMER]:
+                        if accepted:
+                            timer['ActiveState'] = 'active'
+                        raise TimeoutError('timer acknowledgement lost')
+
+                systemd.command.side_effect = lose_ack
+                with mock.patch.object(host_adapter.time, 'monotonic', side_effect=range(0, 2000, 100)), \
+                        mock.patch('builtins.open', mock.mock_open()):
+                    if accepted:
+                        self.assertEqual(controller.run(self.permit)['phase'], 'complete')
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, 'acknowledgement lost'):
+                            controller.run(self.permit)
+                        with self.assertRaises(host_adapter.Rejected):
+                            self.controller().run(self.permit)
+                self.assertEqual(self.events.count(['start', host_adapter.JOB]), 1)
+                self.assertEqual(self.events.count('original'), 1)
+                self.assertEqual(self.events.count(['start', host_adapter.TIMER]), 1)
+
+    def test_exited_candidate_with_unconfirmed_helper_cannot_restart(self):
+        self.record.update(phase='rolling-main-checking')
+        controller, effects = self.recovering_controller()
+        controller.host._serving_helper.side_effect = host_adapter.Rejected('helper unavailable')
+        with self.assertRaisesRegex(host_adapter.Rejected, 'helper unavailable'):
+            controller.run(self.permit)
+        controller.host.systemd.command.assert_not_called()
+        controller.host.gate.release.assert_not_called()
+        effects.route_main.assert_not_called()
+        effects.stop_helper.assert_not_called()
+        self.assert_primary_pending('rolling-main-checking')
 
     def test_drain_and_stop_timeouts_must_retry_retirement_before_reopening(self):
         self.helper = {'MainPID': '42', 'ActiveState': 'active', 'SubState': 'running',

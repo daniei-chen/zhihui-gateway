@@ -128,16 +128,26 @@ class LinuxInventory:
             return []
         if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
             raise Rejected('unsafe writer cgroup')
+        def unreadable(_error):
+            # os.walk silently skips unreadable subtrees by default. A partial
+            # inventory cannot establish that the service has no writers.
+            raise Rejected('writer cgroup traversal failed') from None
+
         members = set()
-        for parent, dirs, files in os.walk(root, followlinks=False):
+        for parent, dirs, files in os.walk(root, followlinks=False, onerror=unreadable):
             for child in dirs:
                 if (Path(parent) / child).is_symlink():
                     raise Rejected('unsafe nested writer cgroup')
-            if 'cgroup.procs' in files:
-                for value in (Path(parent) / 'cgroup.procs').read_text().split():
-                    if not value.isdigit():
-                        raise Rejected('invalid writer cgroup member')
-                    members.add(int(value))
+            if 'cgroup.procs' not in files:
+                raise Rejected('writer cgroup membership unavailable')
+            try:
+                entries = (Path(parent) / 'cgroup.procs').read_text().split()
+            except (OSError, UnicodeError):
+                raise Rejected('writer cgroup membership unreadable') from None
+            for value in entries:
+                if not value.isascii() or not value.isdecimal() or int(value) < 1:
+                    raise Rejected('invalid writer cgroup member')
+                members.add(int(value))
         return sorted(members)
 
     def listeners(self):

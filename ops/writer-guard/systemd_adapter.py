@@ -108,6 +108,23 @@ class Systemd:
             raise Rejected('systemd service identity mismatch')
         return value
 
+    def verify_primary_socket(self):
+        """Allow only the idle systemd listener while MAIN is fenced and stopped."""
+        expected = {'Id': 'workbuddy-web.socket', 'LoadState': 'loaded',
+                    'ActiveState': 'active', 'SubState': 'listening',
+                    'Accept': 'no', 'Listen': '127.0.0.1:7866 (Stream)',
+                    'Triggers': MAIN, 'NeedDaemonReload': 'no'}
+        raw = self._run(['/usr/bin/systemctl', 'show', expected['Id'], '--no-pager',
+                         '-p', ','.join(expected)])
+        if sorted(raw.splitlines()) != sorted((key + '=' + value).encode()
+                                               for key, value in expected.items()):
+            raise Rejected('primary activation socket contract differs')
+        rows = self._run(['/usr/bin/ss', '-H', '-lntp', 'sport = :7866']).splitlines()
+        fields = rows[0].split() if len(rows) == 1 else []
+        if (len(fields) != 6 or fields[0] != b'LISTEN' or fields[3] != b'127.0.0.1:7866'
+                or not re.fullmatch(rb'users:[(][(]"systemd",pid=1,fd=[0-9]+[)][)]', fields[5])):
+            raise Rejected('primary listener is not held solely by systemd')
+
     def verify_start(self, unit):
         value = self.show(unit)
         if (value['LoadState'] != 'loaded' or value['User'] != 'root' or value['Group'] != 'root'

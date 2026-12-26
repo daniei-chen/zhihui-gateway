@@ -18,7 +18,7 @@
     },
     "host_adapter.py": {
       "mode": 420,
-      "sha256": "6e08a60c3d59f1a6edb454251527783dda03da68b223165e42e593220aae6fc6"
+      "sha256": "4015e26883ab6e387c872559cd4afa25975d0d2502cd19f9747f6a3477f95688"
     },
     "ingress.py": {
       "mode": 420,
@@ -30,7 +30,7 @@
     },
     "migration.py": {
       "mode": 420,
-      "sha256": "29315effd93aa087c63465fa1d2fa8624def2e6d4516da781cf94127d6055ed8"
+      "sha256": "15e511712ff126a091c231e696b95930e7d4bb4128698576871c18c0d2089244"
     },
     "migration_entry.py": {
       "mode": 420,
@@ -58,7 +58,7 @@
     },
     "systemd_adapter.py": {
       "mode": 420,
-      "sha256": "d131972212ee524073378518e9d8e7bbcc28f2c8408f73afd255ec95eaa1fa65"
+      "sha256": "01dbd93e380eb73739da9c0a95b1253a8ef26c59a18a449199136691d00553b6"
     },
     "writer_entry.py": {
       "mode": 420,
@@ -66,7 +66,7 @@
     },
     "writer_inventory.py": {
       "mode": 420,
-      "sha256": "599c4477531af89824fabf4ce95c0be0c48463c59dede61686b373d03406fb43"
+      "sha256": "f3a989e829e0622f66ca256ff771a330dbdf9f561775afab3458711fe12a5596"
     }
   },
   "schema": "zhihui.writer-host-files",

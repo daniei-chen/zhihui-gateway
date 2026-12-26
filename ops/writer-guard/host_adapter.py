@@ -431,9 +431,21 @@ class Host:
 
     def route_main(self, record, candidate):
         self._bound(record, candidate)
-        if _switch_route('old')['target'] != 'old':
-            raise Rejected('relay main route was not committed')
+        self.ingress.verify(self.permit, fenced=True)
+        if self.current_release() != candidate.root:
+            raise Rejected('candidate pointer changed before main routing')
+        route = _read_route()
+        self.ready_identity = self._resume_ready(record, candidate)
+        if self.current_release() != candidate.root or _read_route() != route:
+            raise Rejected('candidate pointer or route changed during readiness')
+        if route['target'] != 'old':
+            committed = _switch_route('old')
+            if committed != {'target': 'old', 'epoch': route['epoch'] + 1}:
+                raise Rejected('unexpected main route generation')
+            route = committed
         self._probe_relay()
+        if _read_route() != route or self.current_release() != candidate.root:
+            raise Rejected('relay main route was not committed')
 
     def drain_old(self, record):
         """Drain the predecessor after the relay has moved to the helper."""
@@ -468,18 +480,59 @@ class Host:
                 raise Rejected('predecessor operations did not drain; never force-stop')
             time.sleep(.25)
 
-    def stop_primary_rolling(self, record):
+    def _serving_helper(self, record, candidate):
+        route = _read_route()
+        if route['target'] != 'new' or self.current_release() != candidate.root:
+            raise Rejected('candidate helper is not the selected release')
+        identity = self._helper_ready(record, candidate)
+        self._probe_relay()
+        self._retiring_helper(candidate, route, identity)
+        if self.current_release() != candidate.root or _read_route() != route:
+            raise Rejected('candidate or route changed while verifying helper')
+        return route, identity
+
+    def _predecessor_running(self, identity):
+        state = self.systemd.show(MAIN)
+        if state['MainPID'] == '0' and state['ActiveState'] in ('inactive', 'failed'):
+            return False
+        if (state['ActiveState'] != 'active' or state['SubState'] != 'running'
+                or state['ControlGroup'] != '/system.slice/' + MAIN
+                or state['KillMode'] != 'control-group' or state['MainPID'] != str(identity['pid'])
+                or process_identity(self.inventory.proc, identity['pid']) != identity):
+            raise Rejected('predecessor changed before rolling stop')
+        return True
+
+    def _verify_primary_stopped(self, identity):
+        # A stopped unit may still have children or a persistent activation
+        # socket. Never connect to 7866 here: a probe could start the service.
+        self.gate.verify_blocked(self.permit, self.systemd.conditions)
+        if process_identity(self.inventory.proc, identity['pid']) == identity:
+            raise Rejected('predecessor process still alive after rolling stop')
+        if self.inventory.cgroup_members('/system.slice/' + MAIN):
+            raise Rejected('primary cgroup still populated after rolling stop')
+        if 7866 in self.inventory.listeners():
+            self.systemd.verify_primary_socket()
+        if self._predecessor_running(identity):
+            raise Rejected('primary reappeared after rolling stop')
+
+    def stop_primary_rolling(self, record, candidate):
         """Stop only the old primary; the known helper remains the data plane."""
-        self._bound(record)
+        identity = self._bound(record, candidate)['original_process']
         self.ingress.verify(self.permit, fenced=True)
         self.gate.verify_blocked(self.permit, self.systemd.conditions)
-        value = self._load()
-        state = self.systemd.show(MAIN)
-        if state['MainPID'] != '0' and self.http.drain()['total_in_flight']:
-            raise Rejected('requests appeared after rolling drain')
+        route, helper = self._serving_helper(record, candidate)
+        running = self._predecessor_running(identity)
         self.systemd.command(['stop', TIMER])
         self.systemd.command(['stop', JOB])
-        self.systemd.command(['stop', MAIN])
+        if running and self._predecessor_running(identity):
+            self.http.listeners(identity, allow_helper=True, expected_port=7866)
+            current = self.http.drain()
+            if not current['draining'] or current['total_in_flight'] != 0:
+                raise Rejected('predecessor is no longer drained')
+            if self._serving_helper(record, candidate) != (route, helper):
+                raise Rejected('serving helper changed before rolling stop')
+            if self._predecessor_running(identity):
+                self.systemd.command(['stop', MAIN])
         deadline = time.monotonic() + 90
         while True:
             state = self.systemd.show(MAIN)
@@ -488,13 +541,9 @@ class Host:
             if time.monotonic() >= deadline:
                 raise Rejected('predecessor primary did not stop')
             time.sleep(.25)
-        helper = self.systemd.show(HELPER)
-        if helper['ActiveState'] != 'active' or helper['SubState'] != 'running':
-            raise Rejected('rolling helper disappeared while stopping predecessor')
-        helper_id = process_identity(self.inventory.proc, int(helper['MainPID']))
-        if helper_id is None:
-            raise Rejected('rolling helper identity unavailable')
-        self.http.listeners(helper_id, allow_helper=True, expected_port=7865)
+        if self._serving_helper(record, candidate) != (route, helper):
+            raise Rejected('serving helper changed during rolling stop')
+        self._verify_primary_stopped(identity)
         self.retirement.retire(self.permit)
         self.retirement.verify(self.permit)
 
@@ -556,18 +605,66 @@ class Host:
                 raise Rejected('rolling helper did not stop')
             time.sleep(.25)
 
-    def start(self, record, candidate):
+    @staticmethod
+    def _primary_inactive(state):
+        return (state['MainPID'] == '0' and (state['ActiveState'], state['SubState'])
+                in (('inactive', 'dead'), ('failed', 'failed')))
+
+    def primary_restart_required(self, record, candidate):
         self._bound(record, candidate)
+        if not self.rolling:
+            raise Rejected('rolling intent required for primary recovery')
+        state = self.systemd.show(MAIN)
+        if not self._primary_inactive(state):
+            # Includes a start in progress. The bounded readiness check can
+            # observe its completion without issuing another start command.
+            return False
+        self.ingress.verify(self.permit, fenced=True)
+        self._serving_helper(record, candidate)
+        return True
+
+    def start(self, record, candidate):
+        original = self._bound(record, candidate)
         self.retirement.verify(self.permit)
         self.ingress.verify(self.permit, fenced=True)
         self.startup.verify(MAIN)
+        if self.current_release() != candidate.root:
+            raise Rejected('primary startup requires the bound candidate pointer')
+        if self.rolling:
+            if record['phase'] != 'rolling-main-starting':
+                raise Rejected('missing durable primary start intent')
+            route, helper = self._serving_helper(record, candidate)
+            if _read_route() != route:
+                raise Rejected('route changed before primary startup')
         state = self.systemd.show(MAIN)
         if state['ActiveState'] == 'active' and state['SubState'] == 'running':
+            # The controller still runs the full candidate readiness check.
             return
-        if state['ActiveState'] not in ('inactive', 'failed'):
+        if not self._primary_inactive(state):
             raise Rejected('primary is transitioning before start')
+        if self.rolling:
+            # A previous invocation may have unlinked the gate, or the new
+            # process may have exited after its start was acknowledged.
+            marker = self.gate.marker(MAIN)
+            if not marker.exists() and not marker.is_symlink():
+                self.gate.block(self.permit)
+            self._verify_primary_stopped(original['original_process'])
+            if self._serving_helper(record, candidate) != (route, helper):
+                raise Rejected('serving helper changed before primary release')
+            state = self.systemd.show(MAIN)
+            if not self._primary_inactive(state):
+                raise Rejected('primary changed before release')
+        if state['ActiveState'] == 'failed':
+            self.systemd.command(['reset-failed', MAIN])
+            if self.rolling and not self._primary_inactive(self.systemd.show(MAIN)):
+                raise Rejected('primary changed during failure reset')
         self.gate.release(self.permit, MAIN, self.startup)
-        self.systemd.command(['reset-failed', MAIN])
+        if self.rolling and self._serving_helper(record, candidate) != (route, helper):
+            raise Rejected('serving helper changed during primary startup')
+        if self.current_release() != candidate.root:
+            raise Rejected('candidate changed during primary startup')
+        if self.rolling and not self._primary_inactive(self.systemd.show(MAIN)):
+            raise Rejected('primary changed after gate release')
         self.systemd.command(['start', MAIN])
 
     def _ready(self, record, candidate):
@@ -589,17 +686,26 @@ class Host:
             self.guard.require_launch(candidate, observed, floor)
             if observed.capabilities != candidate.capabilities:
                 raise Rejected('candidate startup migration incomplete')
+        # The HTTP response and capability read can outlive their process.
+        # Bind the result to the same listener, including same-PID replacement.
+        current = self.systemd.show(MAIN)
+        if (current['ActiveState'] != 'active' or current['SubState'] != 'running'
+                or current['ControlGroup'] != '/system.slice/' + MAIN
+                or current['MainPID'] != str(identity['pid'])
+                or self.identity.verify(identity['pid'], candidate, expected=identity) != identity):
+            raise Rejected('candidate primary changed during readiness')
+        self.http.listeners(identity, allow_helper=self.rolling, expected_port=7866)
         return identity
 
     def ready(self, record, candidate):
+        self._bound(record, candidate)
         self.ingress.verify(self.permit, fenced=True)
         if self.rolling:
-            helper = self.systemd.show(HELPER)
-            if helper['ActiveState'] != 'active' or helper['SubState'] != 'running':
-                raise Rejected('rolling helper disappeared before primary readiness')
-            helper_id = self.identity.verify(int(helper['MainPID']), candidate, helper=True)
-            self.http.listeners(helper_id, allow_helper=True, expected_port=7865)
-        self.ready_identity = self._retry_ready(record, candidate, 'candidate-ready')
+            serving = self._serving_helper(record, candidate)
+        identity = self._retry_ready(record, candidate, 'candidate-ready')
+        if self.rolling and self._serving_helper(record, candidate) != serving:
+            raise Rejected('serving helper changed during primary readiness')
+        self.ready_identity = identity
 
     def _retry_ready(self, record, candidate, label, expected=None):
         deadline = time.monotonic() + 90
@@ -663,10 +769,6 @@ class Host:
                     raise Rejected('candidate changed during scheduled verification')
                 if self.rolling:
                     self._require_retired_helper()
-                self.ingress.apply(self.permit, 'original')
-                self.ingress.verify(self.permit, fenced=False)
-                if original['timer_active']:
-                    self.systemd.command(['start', TIMER])
                 break
             except Exception as exc:
                 try:
@@ -677,6 +779,21 @@ class Host:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(.5)
+
+        # Only read-only evidence belongs in the retry loop. A timeout after
+        # an accepted timer start must not repeat the ingress reload or start.
+        self.ingress.apply(self.permit, 'original')
+        self.ingress.verify(self.permit, fenced=False)
+        if original['timer_active']:
+            state = self.systemd.show(TIMER)['ActiveState']
+            if state == 'inactive':
+                try:
+                    self.systemd.command(['start', TIMER])
+                except Exception:
+                    if self.systemd.show(TIMER)['ActiveState'] != 'active':
+                        raise
+            elif state != 'active':
+                raise Rejected('scheduled trigger is transitioning')
 
     def verify_complete(self, record, candidate):
         original = self._bound(record, candidate)
