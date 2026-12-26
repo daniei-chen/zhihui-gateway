@@ -801,6 +801,72 @@ class Host:
             elif state != 'active':
                 raise Rejected('scheduled trigger is transitioning')
 
+    def _legacy_helper_idle(self):
+        group = '/system.slice/' + HELPER
+        state = self.systemd.show(HELPER)
+        if (state['Id'] != HELPER or state['LoadState'] != 'loaded'
+                or state['NeedDaemonReload'] != 'no' or state['ActiveState'] != 'inactive'
+                or state['SubState'] != 'dead' or state['MainPID'] != '0'
+                or state['ControlGroup'] not in ('', group)
+                or self.inventory.cgroup_members(group) or 7865 in self.inventory.listeners()):
+            raise Rejected('legacy helper retirement is not confirmed')
+
+    def restore_legacy_helper(self, record, candidate):
+        """Reinstate a retired helper's start block during explicit legacy adoption."""
+        self.owned()
+        if (self.journal.transaction is None or record.get('mode') != 'rolling'
+                or record['phase'] != 'complete' or record['failure'] is not None
+                or record['compensation_confirmed'] or record != self.journal.load(self.permit)):
+            raise Rejected('clean named rolling completion required for helper restoration')
+        original = self._bound(record, candidate)
+        route = _read_route()
+        if route['target'] != 'old' or self.current_release() != candidate.root:
+            raise Rejected('legacy primary is not selected')
+
+        def require_unbound():
+            self.owned()
+            self.journal._check_witness(self.permit, absent=True)
+            try:
+                self.journal.current_path.lstat()
+            except FileNotFoundError:
+                return
+            raise Rejected('cannot restore helper after transaction binding')
+
+        require_unbound()
+        self._legacy_helper_idle()
+        ingress_intent = self.ingress.load(self.permit)
+        primary = self._ready(record, candidate)
+
+        def verify_environment():
+            self.ingress.verify(self.permit, fenced=False)
+            self.frontend.verify(candidate)
+            selected = self.guard.inspect_release(candidate.root)
+            if (selected.root != candidate.root or selected.release_id != record['candidate']
+                    or selected.manifest_sha256 != record['candidate_sha256']
+                    or selected.root != self.guard.paths.releases / record['candidate']):
+                raise Rejected('legacy release identity changed')
+            timer = self.systemd.show(TIMER)
+            job = self.systemd.show(JOB)
+            if (timer['LoadState'] != 'loaded' or timer['NeedDaemonReload'] != 'no'
+                    or timer['ActiveState'] != ('active' if original['timer_active'] else 'inactive')
+                    or job['ActiveState'] != 'inactive' or job['MainPID'] != '0'
+                    or job['SubState'] != 'dead'):
+                raise Rejected('scheduled reconciliation state differs during adoption')
+            if self._ready(record, candidate) != primary:
+                raise Rejected('primary changed during legacy helper restoration')
+            self.http.listeners(primary, allow_helper=False, expected_port=7866)
+            self._legacy_helper_idle()
+            require_unbound()
+            if (self.ingress.load(self.permit) != ingress_intent
+                    or self.journal.load(self.permit) != record or self._bound(record, candidate) != original
+                    or self.current_release() != candidate.root or _read_route() != route):
+                raise Rejected('legacy completion changed during helper restoration')
+
+        self.gate.restore_legacy_helper(self.permit, self.systemd.conditions, self.startup,
+                                        before_write=verify_environment)
+        verify_environment()
+        self.ready_identity = primary
+
     def verify_complete(self, record, candidate):
         original = self._bound(record, candidate)
         self.ingress.verify(self.permit, fenced=False)

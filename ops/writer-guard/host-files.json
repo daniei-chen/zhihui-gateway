@@ -18,7 +18,7 @@
     },
     "host_adapter.py": {
       "mode": 420,
-      "sha256": "26303de24b180deca09e817a536024c2d3baf8b91b09da4a5ca4814ae444a9cf"
+      "sha256": "4bca0c8431d7ebf5c0500a780c5419f910a2deef4922d2280e5ada44aa64faf6"
     },
     "ingress.py": {
       "mode": 420,
@@ -30,11 +30,11 @@
     },
     "migration.py": {
       "mode": 420,
-      "sha256": "c80b33b98b44b093863910563d55a3674011cae95d1f523c3d0420153d88dc03"
+      "sha256": "f8994c22630cc56d0f141184898a615c0f9b9178168d8326a5d14747964dcf5d"
     },
     "migration_entry.py": {
       "mode": 420,
-      "sha256": "1b2204478b48c789f56e637efa145b30d28f95d87ba87371a161766ddd498b1e"
+      "sha256": "10e549ff82ba51b23d657ce600e5d3453017cf60a631e6bccb617b59bb4b2f64"
     },
     "retire_legacy.py": {
       "mode": 420,
@@ -46,7 +46,7 @@
     },
     "service_gate.py": {
       "mode": 420,
-      "sha256": "f677b6056171f9b9544749a44a18e7cc067b32effd079c3bca051510477499ae"
+      "sha256": "62cf5eab1aa8eff0cb99691f6bfae28915f6d92b7b9c5bf517532a2abd87ae1c"
     },
     "startup.py": {
       "mode": 420,
@@ -66,7 +66,7 @@
     },
     "writer_inventory.py": {
       "mode": 420,
-      "sha256": "f3a989e829e0622f66ca256ff771a330dbdf9f561775afab3458711fe12a5596"
+      "sha256": "7b619e20495aa954bab1cb7cb639a44632d423e824caa7f7285aa7ef2b561250"
     }
   },
   "schema": "zhihui.writer-host-files",

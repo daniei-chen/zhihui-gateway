@@ -480,7 +480,7 @@ class Controller:
                 pass
             raise
 
-    def adopt_complete(self, authority):
+    def adopt_complete(self, authority, *, restore_helper=False):
         """Bind an explicitly selected, verified legacy release once under both locks."""
         journal = self.journal
         journal._authorized(authority)
@@ -509,13 +509,27 @@ class Controller:
         if (not record or record['phase'] != 'complete' or record['failure'] is not None
                 or record['compensation_confirmed']):
             raise Rejected('successful named migration required')
-        candidate = self._release(record, 'candidate')
-        if self.host.current_release() != candidate.root:
-            raise Rejected('completed release is no longer selected')
+        if type(restore_helper) is not bool or (restore_helper and record.get('mode') != 'rolling'):
+            raise Rejected('helper restoration requires explicit rolling adoption')
+
+        def selected_release():
+            release = self._release(record, 'candidate')
+            if (release.release_id != record['candidate']
+                    or release.root != self.guard.paths.releases / record['candidate']
+                    or self.host.current_release() != release.root):
+                raise Rejected('completed release is no longer selected')
+            return release
+
+        candidate = selected_release()
+        if restore_helper:
+            self._effect(self.host.restore_legacy_helper, record, candidate)
+            if check_history() != records:
+                raise Rejected('migration history changed during helper restoration')
+            candidate = selected_release()
         self._effect(self.host.verify_complete, record, candidate)
-        if (check_history() != records or self._release(record, 'candidate').root != candidate.root
-                or self.host.current_release() != candidate.root):
+        if check_history() != records:
             raise Rejected('migration history changed during adoption')
+        selected_release()
         journal.initialize_binding(authority, record)
         journal.require_current(authority, record)
         return record
