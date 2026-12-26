@@ -5,10 +5,10 @@ import contextlib
 import io
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import yaml
@@ -27,11 +27,20 @@ class EngineHandoffBuildTests(unittest.TestCase):
         for name, (asset, _, sha) in [('old', builder.BASELINE), ('new', builder.candidate_pin())]:
             binary = self.root / name
             binary.write_bytes(name.encode('ascii'))
-            self.manifest[name] = dict(asset=asset, source_sha256=sha,
-                                       binary_sha256=builder.digest(binary))
+            self.manifest[name] = {'asset': asset, 'source_sha256': sha,
+                                       'binary_sha256': builder.digest(binary)}
         self.index = self.root / 'builds.json'
         self.index.write_text(json.dumps(self.manifest), encoding='utf8')
         self.assertEqual(self.verify(self.root), self.manifest)
+
+    def test_handoff_fixture_is_discoverable_by_auth_loader(self):
+        from tools.verify_engine_handoff import prepare
+
+        prepare(self.root)
+        files = list((self.root / 'auths').glob('workbuddy*.json'))
+        self.assertEqual(len(files), 1)
+        record = json.loads(files[0].read_bytes())
+        self.assertEqual((record['uid'], record['realm']), ('synthetic-user', 'global'))
 
     def test_handoff_counts_only_final_usage_samples(self):
         from tools.verify_engine_handoff import terminal_samples

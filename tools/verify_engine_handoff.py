@@ -48,31 +48,30 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         try:
             for i in range(9):
-                frame = dict(
-                    id="chatcmpl-test",
-                    object="chat.completion.chunk",
-                    created=1753600000,
-                    model="glm-5.2",
-                    choices=[
-                        dict(
-                            index=0,
-                            delta={"content": str(i)} if i < 8 else {},
-                            finish_reason=None if i < 8 else "stop",
-                        )
+                frame = {
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "created": 1753600000,
+                    "model": "glm-5.2",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": str(i)} if i < 8 else {},
+                            "finish_reason": None if i < 8 else "stop",
+                        }
                     ],
-                )
+                }
                 if i == 8:
-                    frame["usage"] = dict(
-                        prompt_tokens=1,
-                        completion_tokens=8,
-                        total_tokens=9,
-                        credit=0.01,
-                    )
+                    frame["usage"] = {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 8,
+                        "total_tokens": 9,
+                        "credit": 0.01,
+                    }
                 self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
                 self.wfile.flush()
-                if i == 0:
-                    if not trial["finish"].wait(8):
-                        return
+                if i == 0 and not trial["finish"].wait(8):
+                    return
                 time.sleep(0.02)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
@@ -177,22 +176,29 @@ def invoke(port, trial, seq):
                 if text is not None:
                     trial["chunks"].append(text)
                     trial["started"].set()
-    except Exception as exc:
+    except (
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
         trial["exception"] = type(exc).__name__
     finally:
         c.close()
 
 
 def new_trial(seq):
-    return dict(
-        seq=seq,
-        calls=0,
-        started=threading.Event(),
-        finish=threading.Event(),
-        chunks=[],
-        done=0,
-        stop=0,
-    )
+    return {
+        "seq": seq,
+        "calls": 0,
+        "started": threading.Event(),
+        "finish": threading.Event(),
+        "chunks": [],
+        "done": 0,
+        "stop": 0,
+    }
 
 
 def start_engine(server, root, gen, prior, port=None):
@@ -205,7 +211,7 @@ def start_engine(server, root, gen, prior, port=None):
         "listen": f"{HOST}:{port}",
         "auth_dir": "./auths",
         "state_file": "./data/state.json",
-        "global": dict(enabled=True, chat_base=base, billing_base=base),
+        "global": {"enabled": True, "chat_base": base, "billing_base": base},
         "schedule": {
             k + "_enabled": False
             for k in ("activity", "keepalive", "checkin", "travel", "school", "cat")
@@ -529,14 +535,15 @@ def check_receipts(root, seq):
 def prepare(root):
     (root / "auths").mkdir(mode=0o700)
     (root / "data").mkdir(mode=0o700)
-    (root / "auths/fixture.json").write_text(
+    # Both pinned engines discover only workbuddy*.json in the auth directory.
+    (root / "auths/workbuddy-handoff.json").write_text(
         json.dumps(
-            dict(
-                uid="synthetic-user",
-                accessToken="test-only",
-                expiresAt=4102444800,
-                realm="global",
-            )
+            {
+                "uid": "synthetic-user",
+                "accessToken": "test-only",
+                "expiresAt": 4102444800,
+                "realm": "global",
+            }
         )
     )
 
