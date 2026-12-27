@@ -80,7 +80,7 @@ class RelayRestartScriptTests(unittest.TestCase):
         body = (Path(__file__).parents[2] / 'deploy' / 'relay-restart-safe.sh').read_text(encoding='utf-8')
         before, _ = body.split('systemctl restart "$UNIT"')
         self.assertEqual(before.count('switch_to "$RELAY"'), 1)
-        fallback = before.split('if ! direct_ready; then', 1)[1]
+        fallback = before.split('if ! direct_ready; then', 1)[1].split('    exit 1\nfi', 1)[0] + '    exit 1\nfi'
         guard = fallback.index('if ready && matches_config "$work/direct"; then')
         switch = fallback.index('switch_to "$RELAY"')
         self.assertLess(guard, switch)
