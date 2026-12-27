@@ -22,7 +22,7 @@
     },
     "ingress.py": {
       "mode": 420,
-      "sha256": "0fa3e2bb3b9974e2279d8c6d44825a096a24229bb68b054360b1aaea77fbd9a2"
+      "sha256": "ebb5cd0eacaf1a83fe9483fc8db6a10602372fa6b3efd79b0823f9ed16998bc6"
     },
     "launch_guard.py": {
       "mode": 420,
@@ -34,7 +34,7 @@
     },
     "migration_entry.py": {
       "mode": 420,
-      "sha256": "10e549ff82ba51b23d657ce600e5d3453017cf60a631e6bccb617b59bb4b2f64"
+      "sha256": "bf83a2e0efb3ed4ceb890091cf3de2693d1b140d1cb7de99c35299378feb389d"
     },
     "retire_legacy.py": {
       "mode": 420,

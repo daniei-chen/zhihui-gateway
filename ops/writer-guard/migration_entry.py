@@ -12,7 +12,7 @@ from types import SimpleNamespace
 INSTALL = Path('/opt/zhihui-release/writer-guard')
 CACHE = Path('/opt/zhihui-release/python-cache')
 MAINTENANCE = Path('/opt/zhihui-release/container-maintenance/maintenance.py')
-MAINTENANCE_SHA = '24797662be060ee827304848eaf57b68c385e070f44fbf6a21d21f85b25d799b'
+MAINTENANCE_SHA = '543a00e35f6598e9eb5cead60c8b9f4171cbc4122fea714ec09029d04e813b30'
 
 
 def arguments(argv):

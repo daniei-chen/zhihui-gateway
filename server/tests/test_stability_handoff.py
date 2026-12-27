@@ -2,12 +2,12 @@
 import ast
 import importlib.util
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,7 +43,7 @@ class RelayMaintenanceTest(unittest.TestCase):
             source = source.replace('/opt/zhihui-release/.relay-maintenance-', str(root / 'scratch-'))
             # The procfs proof is exercised below. Here the real shell driver
             # must respect its result before it may stop a service.
-            source = re.sub(r'(?ms)^workers\(\) \{.*?^}', '''workers() {
+            source, replaced = re.subn(r'(?ms)^workers\(\) \{.*?^}', '''workers() {
     if [ -f "$TEST_MAP.during" ]; then
         echo "direct-$1" >> "$TEST_EVENTS"
         if [ "$1" = capture ]; then
@@ -57,12 +57,23 @@ class RelayMaintenanceTest(unittest.TestCase):
     printf 'workers-%s\\n' "$1" >> "$TEST_EVENTS"
     if [ "$1" = drain ] && [ "$TEST_DRIFT" = 1 ]; then echo '# concurrent edit' >> "$TEST_MAP"; fi
     [ "$1" != drain ] || [ "${TEST_DRAIN_FAIL:-0}" != 1 ]
-}''', source, count=1)
+}''', source)
+            self.assertEqual(replaced, 1)
+            # Refuse to run the shell unless the live ingress probe is stubbed.
+            source, replaced = re.subn(r'(?ms)^ingress_proof\(\) \{.*?^}', '''ingress_proof() {
+    [ "$#" -eq 2 ] || return 1
+    echo "ingress $1 $2" >> "$TEST_EVENTS"
+    [ "$1" != "$TEST_MISROUTE" ] || return 1
+    touch "$TEST_MAP.proved-$1"
+}''', source)
+            self.assertEqual(replaced, 1)
             commands = {
                 'id': 'printf 0', 'flock': 'exit 0',
                 'nginx': '''printf 'nginx-%s\\n' "$*" >> "$TEST_EVENTS"
 if [ "$1" = -T ]; then
+    echo "# configuration file $TEST_MAP:"
     cat "$TEST_MAP"
+    echo '# configuration file /etc/nginx/snippets/zh-relay-inference.location.conf:'
     if [ -n "$TEST_GROUP" ]; then echo 'proxy_pass http://zhihui_relay;'; else echo 'proxy_pass $zhihui_relay_upstream;'; fi
     if [ "$TEST_HARDCODED" = 1 ]; then echo 'proxy_pass http://127.0.0.1:7867;'; fi
 fi
@@ -72,19 +83,30 @@ if [ -f "$TEST_MAP.during" ] && ! cmp -s "$TEST_MAP.during" "$TEST_MAP"; then
     if [ "$1" = -t ] && [ "$TEST_RETURN_FAIL" = config ]; then exit 1; fi
 fi
 if [ "$1" = -t ] && [ "${TEST_CONFIG_FAIL:-0}" = 1 ]; then exit 1; fi''',
-                'curl': '''case "$*" in
-    *7866*)
+                'curl': '''check_after_proof() {
+    [ -f "$TEST_MAP.proved-$1" ] || return 0
+    case "$TEST_POST_PROOF_FAIL" in
+        "$1-unready") printf 503; exit 0 ;;
+        "$1-transport") printf 200; exit 28 ;;
+    esac
+}
+case "$*" in
+    *7866/readyz*)
+        echo direct-probe >> "$TEST_EVENTS"
+        check_after_proof direct
         printf '%s' "${TEST_DIRECT_CODE:-200}"
         if [ -f "$TEST_MAP.probed" ]; then phase=second; else phase=first; fi
         touch "$TEST_MAP.probed"
         if [ "$TEST_DIRECT_TIMEOUT" = "$phase" ]; then exit 28; fi ;;
-    *)
+    *7867/v1/models*)
         echo relay-probe >> "$TEST_EVENTS"
+        check_after_proof relay-after
         if ! cmp -s "$TEST_MAP.during" "$TEST_MAP"; then
             if [ "$TEST_RETURN_FAIL" = unready ]; then printf 503; exit 0; fi
             if [ "$TEST_RETURN_FAIL" = transport ]; then printf 200; exit 28; fi
         fi
         printf '%s' "${TEST_RELAY_CODE:-401}" ;;
+    *) exit 1 ;;
 esac''',
                 'systemctl': '''printf 'restart\\n' >> "$TEST_EVENTS"
 cp -p "$TEST_MAP" "$TEST_MAP.during"
@@ -97,11 +119,12 @@ cp -p "$TEST_MAP" "$TEST_MAP.during"
                 command.chmod(0o700)
             script = root / 'maintenance.sh'
             script.write_text(source)
-            result = subprocess.run(['bash', str(script)], text=True, capture_output=True, timeout=10,
+            result = subprocess.run(['bash', str(script)], check=False, text=True, capture_output=True, timeout=10,
                                     env={**os.environ, 'PATH': str(root / 'bin') + ':' + os.environ['PATH'],
                                          'TEST_EVENTS': str(root / 'events'), 'TEST_MAP': str(mapping),
                                          'TEST_DRIFT': '0', 'TEST_RELOAD_FAIL': '0', 'TEST_HARDCODED': '0',
-                                         'TEST_RETURN_FAIL': '', 'TEST_DIRECT_TIMEOUT': '',
+                                         'TEST_RETURN_FAIL': '', 'TEST_DIRECT_TIMEOUT': '', 'TEST_MISROUTE': '',
+                                         'TEST_POST_PROOF_FAIL': '',
                                          'TEST_GROUP': '1' if 'upstream zhihui_relay' in initial else '', **overrides})
             if initial in (RELAY_GROUP, RELAY_MAP):
                 self.assertEqual(mapping.stat().st_mode & 0o777, 0o600)
@@ -128,11 +151,67 @@ cp -p "$TEST_MAP" "$TEST_MAP.during"
     def test_relay_restarts_only_after_the_old_connections_drain(self):
         result, events, mapping = self.run_maintenance()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(events, ['nginx--T', 'workers-capture', 'nginx--t', 'nginx--s reload',
-                                  'workers-drain', 'restart', 'relay-probe', 'relay-probe',
+        self.assertIn('完成：', result.stdout)
+        self.assertEqual(events, ['nginx--T', 'direct-probe', 'ingress relay-before 7867',
+                                  'workers-capture', 'nginx--t', 'nginx--s reload', 'workers-drain',
+                                  'direct-probe', 'ingress direct 7866', 'direct-probe',
+                                  'restart', 'relay-probe', 'relay-probe',
                                   'direct-capture', 'nginx--t', 'nginx--s reload', 'direct-drain',
-                                  'relay-probe'])
+                                  'relay-probe', 'ingress relay-after 7867', 'relay-probe'])
         self.assertEqual(mapping, RELAY_MAP)
+
+    def test_direct_readiness_lost_after_ingress_proof_keeps_direct_without_restart(self):
+        for initial in (RELAY_MAP, RELAY_GROUP):
+            for failure in ('unready', 'transport'):
+                with self.subTest(initial=initial, failure=failure):
+                    result, events, mapping = self.run_maintenance(
+                        initial=initial, TEST_POST_PROOF_FAIL=f'direct-{failure}')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('完成：', result.stdout)
+                    self.assertEqual(events[-4:], ['workers-drain', 'direct-probe',
+                                                   'ingress direct 7866', 'direct-probe'])
+                    self.assertNotIn('restart', events)
+                    self.assertEqual(events.count('nginx--s reload'), 1)
+                    self.assertEqual(mapping, initial.replace(':7867', ':7866'))
+
+    def test_relay_readiness_lost_after_final_ingress_proof_stops_rollout(self):
+        for initial in (RELAY_MAP, RELAY_GROUP):
+            for failure in ('unready', 'transport'):
+                with self.subTest(initial=initial, failure=failure):
+                    result, events, mapping = self.run_maintenance(
+                        initial=initial, TEST_POST_PROOF_FAIL=f'relay-after-{failure}')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('完成：', result.stdout)
+                    self.assertEqual(events[-4:], ['direct-drain', 'relay-probe',
+                                                   'ingress relay-after 7867', 'relay-probe'])
+                    self.assertEqual(events.count('restart'), 1)
+                    self.assertEqual(events.count('nginx--s reload'), 2)
+                    self.assertEqual(mapping, initial)
+
+    def test_misrouted_ingress_before_restart_preserves_relay_process(self):
+        for initial in (RELAY_MAP, RELAY_GROUP):
+            for phase, port in (('relay-before', 7867), ('direct', 7866)):
+                with self.subTest(initial=initial, phase=phase):
+                    result, events, mapping = self.run_maintenance(initial=initial, TEST_MISROUTE=phase)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f'ingress {phase} {port}', events)
+                    self.assertNotIn('restart', events)
+                    if phase == 'relay-before':
+                        self.assertNotIn('nginx--s reload', events)
+                        self.assertEqual(mapping, initial)
+                    else:
+                        self.assertLess(events.index('workers-drain'), events.index('ingress direct 7866'))
+
+    def test_misrouted_ingress_after_return_stops_without_second_restart(self):
+        for initial in (RELAY_MAP, RELAY_GROUP):
+            with self.subTest(initial=initial):
+                result, events, mapping = self.run_maintenance(initial=initial, TEST_MISROUTE='relay-after')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('完成：', result.stdout)
+                self.assertEqual(events.count('restart'), 1)
+                self.assertEqual(events.count('nginx--s reload'), 2)
+                self.assertLess(events.index('direct-drain'), events.index('ingress relay-after 7867'))
+                self.assertEqual(mapping, initial)
 
     def test_failed_return_to_relay_keeps_direct_and_stops_rollout(self):
         for failure in ('capture', 'config', 'reload'):
@@ -306,7 +385,7 @@ class RetiringWorkerTest(unittest.TestCase):
         self.sockets()
 
     def sockets(self, *, remote='0100007F:1F91', state='01', extra=False):
-        self.rows = ['0: 0100007F:9000 %s %s 0 0 0 0 0 101' % (remote, state),
+        self.rows = [f'0: 0100007F:9000 {remote} {state} 0 0 0 0 0 101',
                      '1: 0100007F:01BB 01020304:9001 01 0 0 0 0 0 102']
         (self.proc / 'net/tcp').write_text('header\n' + '\n'.join(self.rows))
         for descriptor, inode in (('10', '101'), ('11', '102')):
