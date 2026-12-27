@@ -29,7 +29,7 @@ trap 'rm -rf -- "$work"' EXIT
 # drained. The installed, pinned host verifier keeps unrelated DSH WebSockets
 # running and refuses any unclassified socket or live gateway connection.
 workers() {
-    /usr/bin/python3 -I -S -B - "$1" "$work/workers.json" <<'PY'
+    /usr/bin/python3 -I -S -B - "$1" "$work/workers.json" "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/relay_ingress_proof.py" "${2:-}" "${3:-}" <<'PY'
 import hashlib, json, re, runpy, sys
 from pathlib import Path
 entry = Path('/opt/zhihui-release/writer-guard/migration_entry.py')
@@ -47,9 +47,27 @@ journal = Path(sys.argv[2])
 if sys.argv[1] == 'capture':
     master, rows = host.workers()
     journal.write_text(json.dumps({'nginx_master': master, 'old_workers': rows}))
-else:
+elif sys.argv[1] == 'drain':
     host.barrier(json.loads(journal.read_text()), timeout=600)
+elif sys.argv[1] == 'proof':
+    stage, port = sys.argv[4:]
+    if {'relay-before': '7867', 'direct': '7866', 'relay-after': '7867'}.get(stage) != port:
+        raise SystemExit('invalid relay proof stage')
+    proof = Path(sys.argv[3])
+    for path in (proof, *proof.parents):
+        info = path.lstat()
+        if path.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError('unsafe relay proof dependency')
+    capture = None if stage == 'relay-before' else json.loads(journal.read_text())
+    runpy.run_path(str(proof))['verify_ingress'](host, capture, int(port))
+    print(f'{stage} 14/14 nginx upstream 127.0.0.1:{port}')
+else:
+    raise SystemExit('invalid maintenance operation')
 PY
+}
+
+ingress_proof() {
+    workers proof "$1" "$2"
 }
 
 # Preserve the deployed format and ownership. Limit edits to one recognized
@@ -58,7 +76,7 @@ test -f "$MAP" && test ! -L "$MAP" || exit 1
 cp -p -- "$MAP" "$work/original"
 cp -p -- "$MAP" "$work/direct"
 nginx -T 2>/dev/null > "$work/nginx.dump"
-/usr/bin/python3 -I -S -B - "$work" <<'PY'
+/usr/bin/python3 -I -S -B - "$work" "$MAP" <<'PY'
 from pathlib import Path
 import re, sys
 
@@ -68,22 +86,41 @@ dump = (root / 'nginx.dump').read_bytes()
 comments = re.compile(rb'#[^\r\n]*')
 clean = comments.sub(lambda m: b' ' * len(m[0]), config)
 active = comments.sub(b'', dump)
+# A matching directive in some other include cannot prove which file we edit.
+parts = re.split(rb'(?m)^# configuration file ([^\r\n]+):\r?\n', dump)
+def section(path):
+    matches = [body for name, body in zip(parts[1::2], parts[2::2]) if name == path.encode()]
+    if len(matches) != 1:
+        raise SystemExit('未找到唯一的 Nginx 配置文件段')
+    return matches[0]
+
+if section(sys.argv[2]).rstrip(b'\r\n') != config.rstrip(b'\r\n'):
+    raise SystemExit('当前转发配置与 Nginx 读取的配置不同')
+snippet = comments.sub(b'', section('/etc/nginx/snippets/zh-relay-inference.location.conf'))
+passes = re.findall(rb'(?:^|;)\s*proxy_pass\s+([^;]+);', snippet, re.M)
+if len(passes) != 1:
+    raise SystemExit('推理片段必须仅有一条 proxy_pass')
+target = passes[0].strip()
 address = rb'127\.0\.0\.1:(7867)'
 if re.fullmatch(rb'\s*upstream\s+zhihui_relay\s*\{[^{}]*\}\s*', clean):
     match = re.search(rb'(?:\{|;)\s*server\s+' + address + rb'(?=\s|;)', clean)
     if (not match or len(re.findall(rb'\bserver\s+', clean)) != 1
-            or re.search(rb'\binclude\s+', clean)
-            or not re.search(rb'\bproxy_pass\s+http://zhihui_relay(?:/|;|\s)', active)):
+            or re.search(rb'\binclude\s+|\b(?:down|backup)\b', clean)
+            or target != b'http://zhihui_relay'):
         raise SystemExit('无法确认唯一中继上游')
 elif re.fullmatch(rb'\s*map\s+\$host\s+\$zhihui_relay_upstream\s*\{\s*default\s+http://'
                   + address + rb'\s*;\s*\}\s*', clean):
     match = re.search(address, clean)
-    if not re.search(rb'\bproxy_pass\s+\$zhihui_relay_upstream(?:/|;|\s)', active):
+    if target != b'$zhihui_relay_upstream':
         raise SystemExit('未找到中继变量引用')
 else:
     raise SystemExit('无法识别中继配置，保留原文件')
-if active.count(b':7867') != 1 or clean.strip() not in comments.sub(lambda m: b' ' * len(m[0]), dump):
+if active.count(b':7867') != 1:
     raise SystemExit('中继配置未生效或存在其他中继端口引用')
+# A non-zero worker shutdown timeout can turn a graceful reload into a hard cut.
+timeouts = list(re.finditer(rb'\bworker_shutdown_timeout\b', active))
+if len(timeouts) > 1 or (timeouts and not re.match(rb'\s+0(?:ms|s)?\s*;', active[timeouts[0].end():])):
+    raise SystemExit('worker_shutdown_timeout 必须未配置或明确为零')
 start, end = match.span(1)
 (root / 'direct').write_bytes(config[:start] + b'7866' + config[end:])
 PY
@@ -137,6 +174,7 @@ ready() {
     [ "$code" = "401" ] || [ "$code" = "200" ]
 }
 
+ingress_proof relay-before 7867 || { echo '无法确认中继入口，未开始维护' >&2; exit 1; }
 echo "1/4 把入站流量切到主服务（直连 $DIRECT）"
 workers capture
 switch_to "$DIRECT"
@@ -154,6 +192,9 @@ if ! direct_ready; then
     fi
     exit 1
 fi
+ingress_proof direct 7866 || { echo '无法确认入口已直连，保留中继进程并中止发布' >&2; exit 1; }
+direct_ready || { echo '入口核验后主网关未就绪，保持直连并保留中继进程' >&2; exit 1; }
+matches_config "$work/direct" || { echo '入口核验期间配置发生变化，保留中继进程' >&2; exit 1; }
 systemctl restart "$UNIT"
 
 echo "3/4 等转发层就绪"
@@ -183,4 +224,7 @@ if ! ready; then
     echo '直连排空后中继未就绪，停止发布，请检查推理入口' >&2
     exit 1
 fi
+ingress_proof relay-after 7867 || { echo '无法确认入口已回到中继，保留两端服务并停止发布' >&2; exit 1; }
+ready || { echo '入口核验后中继未就绪，保留两端服务并停止发布' >&2; exit 1; }
+matches_config "$work/original" || { echo '入口核验期间配置发生变化，停止发布' >&2; exit 1; }
 echo "完成：转发层已重启，入站已回到转发层"

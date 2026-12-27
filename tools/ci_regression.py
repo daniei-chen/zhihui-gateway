@@ -25,6 +25,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
     "server.tests.test_stability_handoff",
+    "server.tests.test_relay_config_proof",
+    "server.tests.test_relay_ingress_proof",
+    "server.tests.test_relay_ingress_workers",
+    "server.tests.test_relay_probe_transport",
+    "server.tests.test_relay_proof_journal",
+    "server.tests.test_relay_nginx_live",
     "server.tests.test_stability_recovery",
     "server.tests.test_desktop_auth_session",
     "server.tests.test_static_mime",
