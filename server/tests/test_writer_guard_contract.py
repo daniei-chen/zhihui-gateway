@@ -944,7 +944,7 @@ class IngressCompatTests(unittest.TestCase):
         rule = maint.PUBLIC_RULE
         raw = (b'server {\n    listen 443;\n}\n'
                b'server {\n    listen 80;\n'
-               b'    location ~ ^/wb/(v1/chat/completions)$ { rewrite ^/wb(/.*)$ $1 break; }\n}\n')
+               b'    location ~ ^/wb/(v1/chat/completions|v2/chat/completions|v1/responses|v1/messages|v1/messages/count_tokens|v1/models|responses)$ { rewrite ^/wb(/.*)$ $1 break; }\n}\n')
         compat = ing._fenced_bytes(raw, rule, 2)
         legacy = maint.fenced_bytes(raw, rule, 2)
         expected_rule = (b'if ($uri ~ ^/(api|qoder|trae|wb(?!/(?:v1/chat/completions|v2/chat/completions|'
@@ -953,4 +953,3 @@ class IngressCompatTests(unittest.TestCase):
         self.assertEqual(compat.count(b'\n    ' + expected_rule + b'\n'), 2)
         self.assertEqual(legacy.count(b'\n    ' + rule + b'\n'), 2)
         self.assertEqual(compat.replace(b'\n    ' + expected_rule + b'\n', b'\n    ' + rule + b'\n'), legacy)
-

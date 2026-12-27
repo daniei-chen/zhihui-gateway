@@ -272,7 +272,7 @@
     "server/tests/test_windows_scripts.py": "92a4dc74be058a51fe986f560df33ca4dcd3eab4f68dad9153a42a10cbe9648b",
     "server/tests/test_wirebody.py": "6a2f86e4bd41b171d5510a0ff7a795590dbd4ae11da1f60fd618e19f6539b2a6",
     "server/tests/test_workbuddy_account_diagnostics.py": "49db2c95d41b270ea4a5200aa4ccb1ead4e955d8319cff1db5e0ecf61f6a8d12",
-    "server/tests/test_writer_guard_contract.py": "75a050913233e11f9ad60e18d3b496ed2858209fe4b5300e348ae98f15985291",
+    "server/tests/test_writer_guard_contract.py": "02fa4ce5455e0d45a99d623adb7b1a307833a106c1f8e4e92681871c7b4e8cec",
     "server/traffic.py": "91cb5603ccf111dbae595e5a22f1d92acdf070039d72db63a3717639056b26bc",
     "server/upstreamsvc.py": "d581ecc5c056d12045806d1fb478be3ae33c31e4626d785110332eecafb92573",
     "server/wirebody.py": "92f51bd582aba7a0106d767ffdd0666bc0f50051a271bf01f286451f315688f5",
