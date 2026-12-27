@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 from pathlib import Path
 
 from state_guard import Rejected, _json
@@ -27,6 +28,58 @@ class Ingress:
 
     def _save(self, value):
         self.m.atomic(self.path, (json.dumps(value, sort_keys=True, indent=2) + '\n').encode(), 0o600)
+
+    def _fenced_bytes(self, original, rule, count):
+        fenced = self.m.fenced_bytes(original, rule, count)
+        alias = b'location ~ ^/wb/(v1/chat/completions|v2/chat/completions|v1/responses|v1/messages|v1/messages/count_tokens|v1/models|responses)$ {'
+        if rule == self.m.PUBLIC_RULE and alias in original:
+            paths = b'v1/chat/completions|v2/chat/completions|v1/responses|v1/messages|v1/messages/count_tokens|v1/models|responses'
+            compatible_rule = b'if ($uri ~ ^/(api|qoder|trae|wb(?!/(?:' + paths + b')$)|workbuddy|zpush)(/|$)) { return 503; }'
+            inserted = b'\n    ' + rule + b'\n'
+            if fenced.count(inserted) != count:
+                raise Rejected('maintenance fence insertion is ambiguous')
+            fenced = fenced.replace(inserted, b'\n    ' + compatible_rule + b'\n')
+        return fenced
+
+    def _resumed_generation(self, value, timeout=10):
+        # Resuming does not retire a writer. Retain established connections while
+        # proving fresh requests can only enter the newly loaded configuration.
+        # Fencing still uses the strict drain barrier before stopping any writer.
+        deadline = time.monotonic() + timeout
+        previous = {(row['pid'], row['starttime']) for row in value['old_workers']}
+        while True:
+            master, workers = self.host.workers()
+            if master != value['master']:
+                raise Rejected('Nginx master changed during ingress resume')
+            active = [row for row in workers if not row['shutting_down']]
+            fresh = active and all((row['pid'], row['starttime']) not in previous for row in active)
+            retired = [row for row in workers if (row['pid'], row['starttime']) in previous]
+            listeners = set()
+            for table in ('tcp', 'tcp6'):
+                for line in (Path('/proc/net') / table).read_text().splitlines()[1:]:
+                    fields = line.split()
+                    if fields[3] == '0A':
+                        listeners.add(fields[9])
+            safe = fresh
+            for row in retired:
+                process = Path('/proc') / str(row['pid'])
+                try:
+                    command = (process / 'cmdline').read_bytes()
+                    sockets = set()
+                    for descriptor in (process / 'fd').iterdir():
+                        target = os.readlink(descriptor)
+                        if target.startswith('socket:['):
+                            sockets.add(target[8:-1])
+                    if (not command.startswith(b'nginx: worker process is shutting down')
+                            or sockets & listeners):
+                        safe = False
+                except FileNotFoundError:
+                    pass
+            if safe:
+                return
+            if time.monotonic() >= deadline:
+                raise Rejected('new ingress generation or retired listener closure unconfirmed')
+            time.sleep(.1)
 
     def load(self, permit):
         self._authorized(permit)
@@ -56,7 +109,8 @@ class Ingress:
                 raise Rejected('ingress config binding mismatch')
             original, fenced = (base64.b64decode(item[k], validate=True) for k in ('original', 'fenced'))
             if (digest(original) != item['original_sha'] or digest(fenced) != item['fenced_sha']
-                    or self.m.fenced_bytes(original, rule, count) != fenced):
+                    or fenced not in (self.m.fenced_bytes(original, rule, count),
+                                      self._fenced_bytes(original, rule, count))):
                 raise Rejected('ingress snapshot bytes changed')
         identities = [value['master'], *value['old_workers']]
         if any(type(row) is not dict or not {'pid', 'starttime'} <= row.keys()
@@ -89,7 +143,7 @@ class Ingress:
                                   (self.m.LOOPBACK, self.m.LOCAL_RULE, 1)):
             self.m.trusted(path)
             original = path.read_bytes()
-            fenced = self.m.fenced_bytes(original, rule, count)
+            fenced = self._fenced_bytes(original, rule, count)
             files.append({'path': str(path), 'mode': path.stat().st_mode & 0o777,
                           'original': base64.b64encode(original).decode(),
                           'fenced': base64.b64encode(fenced).decode(),
@@ -136,7 +190,10 @@ class Ingress:
         self._save(value)
         self._authorized(permit)
         self.host.command('nginx_reload')
-        self.host.barrier({'nginx_master': value['master'], 'old_workers': value['old_workers']})
+        if variant == 'original':
+            self._resumed_generation(value)
+        else:
+            self.host.barrier({'nginx_master': value['master'], 'old_workers': value['old_workers']})
         self._check_files(value, variant)
         value['phase'] = 'resumed' if variant == 'original' else 'fenced'
         self._save(value)
@@ -147,4 +204,7 @@ class Ingress:
             raise Rejected('ingress phase not confirmed')
         self._check_files(value, 'fenced' if fenced else 'original')
         self.host.upstream()
-        self.host.barrier({'nginx_master': value['master'], 'old_workers': value['old_workers']}, timeout=0)
+        if fenced:
+            self.host.barrier({'nginx_master': value['master'], 'old_workers': value['old_workers']}, timeout=0)
+        else:
+            self._resumed_generation(value, timeout=0)

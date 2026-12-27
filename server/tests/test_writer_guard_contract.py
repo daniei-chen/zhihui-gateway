@@ -914,3 +914,43 @@ class WriterGuardContractTests(unittest.TestCase):
         self.assertNotIn('_effect(self.host.helper_ready', source)
         self.assertIn('if self.host.helper_ready(record, candidate) is None:', source)
         self.assertIn('helper readiness returned no process identity', source)
+
+class IngressCompatTests(unittest.TestCase):
+    def test_wb_inference_alias_is_exempt_and_legacy_bytes_remain_compatible(self):
+        import importlib.util
+        repo = Path(__file__).resolve().parents[2]
+        wg = repo / 'ops/writer-guard'
+        sys.path.insert(0, str(wg))
+        try:
+            spec = importlib.util.spec_from_file_location('ingress_under_test', wg / 'ingress.py')
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            import types
+            fcntl_stub = None
+            if 'fcntl' not in sys.modules:
+                fcntl_stub = types.ModuleType('fcntl')
+                sys.modules['fcntl'] = fcntl_stub
+            try:
+                mspec = importlib.util.spec_from_file_location('maint_under_test', repo / 'ops/container-maintenance/maintenance.py')
+                maint = importlib.util.module_from_spec(mspec)
+                mspec.loader.exec_module(maint)
+            finally:
+                if fcntl_stub is not None:
+                    sys.modules.pop('fcntl', None)
+        finally:
+            sys.path.remove(str(wg))
+        ing = module.Ingress.__new__(module.Ingress)
+        ing.m = maint
+        rule = maint.PUBLIC_RULE
+        raw = (b'server {\n    listen 443;\n}\n'
+               b'server {\n    listen 80;\n'
+               b'    location ~ ^/wb/(v1/chat/completions)$ { rewrite ^/wb(/.*)$ $1 break; }\n}\n')
+        compat = ing._fenced_bytes(raw, rule, 2)
+        legacy = maint.fenced_bytes(raw, rule, 2)
+        expected_rule = (b'if ($uri ~ ^/(api|qoder|trae|wb(?!/(?:v1/chat/completions|v2/chat/completions|'
+                         b'v1/responses|v1/messages|v1/messages/count_tokens|v1/models|responses)$)'
+                         b'|workbuddy|zpush)(/|$)) { return 503; }')
+        self.assertEqual(compat.count(b'\n    ' + expected_rule + b'\n'), 2)
+        self.assertEqual(legacy.count(b'\n    ' + rule + b'\n'), 2)
+        self.assertEqual(compat.replace(b'\n    ' + expected_rule + b'\n', b'\n    ' + rule + b'\n'), legacy)
+

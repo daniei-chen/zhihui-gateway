@@ -415,7 +415,7 @@ class Host:
             raw = json.dumps(body).encode(); headers['Content-Type'] = 'application/json'
         if authenticated:
             headers['Cookie'] = 'wb_session=' + self.cookie()
-            headers['Origin'] = f'http://127.0.0.1:{port}'
+            headers['Origin'] = 'https://zhihui.kaogong.art'
         connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
         try:
             connection.request(method, path, body=raw, headers=headers)
